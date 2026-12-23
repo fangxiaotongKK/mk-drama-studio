@@ -146,7 +146,8 @@ def _fetch_github_commits_public(client: httpx.Client) -> list[dict[str, str]]:
         for entry in root.findall("a:entry", ns)[:20]:
             raw_id = entry.findtext("a:id", "", ns) or ""
             sha = raw_id.rsplit("/", 1)[-1].strip()
-            title = (entry.findtext("a:title", "", ns) or "").splitlines()[0].strip()
+            raw_title = (entry.findtext("a:title", "", ns) or "").strip()
+            title = raw_title.splitlines()[0].strip() if raw_title else ""
             upd = (entry.findtext("a:updated", "", ns) or "").replace("T", " ")[:16]
             if sha:
                 out.append({"hash": sha[:7], "full_hash": sha, "message": title, "date": upd})
