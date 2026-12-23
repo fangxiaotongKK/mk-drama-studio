@@ -1,0 +1,222 @@
+export interface ProjectStats {
+  episodes: number
+  assets_ready: number
+  assets_total: number
+  shots_ready: number
+  shots_total: number
+}
+
+export interface ProjectSummary {
+  synopsis?: string
+  genre?: string
+  tone?: string
+  era?: string
+  total_episodes?: number
+  estimated_duration?: string
+  main_characters?: Array<{
+    name: string
+    alias?: string
+    desire?: string
+    arc?: string
+  }>
+  relationships?: string[]
+}
+
+export interface Project {
+  id: string
+  name: string
+  region: string
+  style_type: string
+  style_name: string
+  style_prompt: string
+  video_ratio: string
+  scene_ratio: string
+  image_resolution: string
+  video_resolution: string
+  optimize_script_format: boolean
+  summary: ProjectSummary
+  storyboard_rules?: string
+  cover_url?: string | null
+  stats: ProjectStats
+  created_at: string
+  updated_at: string
+}
+
+export interface Episode {
+  id: string
+  project_id: string
+  episode_number: number
+  title: string
+  script_content: string
+  status: string
+  deleted_at?: string | null
+  shots_total: number
+  shots_ready: number
+  total_duration: number
+  asset_counts: {
+    character: number
+    scene: number
+    prop: number
+  }
+  created_at: string
+  updated_at: string
+}
+
+export interface AssetVersion {
+  id: string
+  version_number: number
+  label: string
+  image_url: string
+  prompt: string
+  model_id?: string | null
+  resolution?: string
+  quality?: string
+  is_selected: boolean
+  created_at: string
+}
+
+export interface VoiceConfig {
+  name?: string
+  mode?: 'ai' | 'upload'
+  description?: string
+  sample_audio_url?: string
+  provider_id?: string
+  sync_all_variants?: boolean
+}
+
+export interface Asset {
+  id: string
+  project_id: string
+  category: 'character' | 'scene' | 'prop' | 'material' | 'audio'
+  parent_id?: string | null
+  name: string
+  role_type?: string | null
+  description: string
+  prompt: string
+  episode_tags: number[]
+  image_url?: string | null
+  reference_images: string[]
+  voice_config: VoiceConfig
+  status: 'pending' | 'generating' | 'ready'
+  versions: AssetVersion[]
+  created_at: string
+  updated_at: string
+}
+
+export interface BoundAsset {
+  slot: number
+  asset_id: string
+  name: string
+  category: string
+  image_url?: string
+}
+
+export interface ShotVersion {
+  id: string
+  version_number: number
+  kind: 'video' | 'first_frame' | 'last_frame' | 'upscale' | 'de_subtitle'
+  label: string
+  media_url: string
+  prompt: string
+  model_id?: string | null
+  resolution?: string
+  duration?: number
+  is_selected: boolean
+  created_at: string
+}
+
+export interface Shot {
+  id: string
+  episode_id: string
+  project_id: string
+  order_index: number
+  scene_code: string
+  scene_title: string
+  prompt: string
+  bound_assets: BoundAsset[]
+  generation_mode: 'multi_ref' | 'first_last_frame'
+  first_frame_url?: string | null
+  last_frame_url?: string | null
+  staging_image_url?: string | null
+  staging_config: Record<string, any>
+  video_model_id?: string | null
+  image_model_id?: string | null
+  resolution: string
+  duration: number
+  video_url?: string | null
+  audio_url?: string | null
+  status: 'pending' | 'generating' | 'ready'
+  deleted_at?: string | null
+  versions: ShotVersion[]
+  created_at: string
+  updated_at: string
+}
+
+export type CapabilityType = 'llm' | 'image' | 'video'
+
+export interface ModelProvider {
+  id: string
+  capability: CapabilityType
+  name: string
+  protocol: string
+  base_url: string
+  api_key: string
+  model_name: string
+  is_enabled: boolean
+  is_default: boolean
+  cost_label: string
+  config: Record<string, any>
+  created_at: string
+  updated_at: string
+}
+
+export interface CatalogModelItem {
+  key: string
+  provider_id: string
+  provider_name: string
+  model_id: string
+  name: string
+  resolutions: string[]
+  resolution_options: Array<{ value: string; price: number }>
+  allowed_durations: number[]
+  allowed_ratios: string[]
+  max_images: number
+  billing_mode: string
+  price_label: string
+  reference_mode: string
+}
+
+export interface StudioTask {
+  id: string
+  project_id?: string | null
+  episode_id?: string | null
+  target_type: string
+  target_id?: string | null
+  task_type: string
+  title: string
+  provider_id?: string | null
+  status: 'queued' | 'running' | 'succeeded' | 'failed'
+  progress: number
+  payload: Record<string, any>
+  result: Record<string, any>
+  error_message?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ScheduledVideoJob {
+  id: string
+  project_id: string
+  episode_id: string
+  scope: 'shot' | 'episode'
+  shot_ids: string[]
+  provider_id?: string | null
+  model_name?: string | null
+  resolution?: string | null
+  interval_sec: number
+  scheduled_label: string
+  scheduled_ts: number
+  status: 'pending' | 'triggered' | 'cancelled'
+  created_at: string
+  triggered_at?: string | null
+}

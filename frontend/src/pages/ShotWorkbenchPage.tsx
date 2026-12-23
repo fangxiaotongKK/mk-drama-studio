@@ -1,0 +1,2362 @@
+import {
+  BookOpen,
+  Camera,
+  Check,
+  CheckSquare,
+  Clock,
+  Copy,
+  Download,
+  Eye,
+  FileText,
+  Film,
+  History,
+  Loader2,
+  Mic,
+  Minus,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Sparkles,
+  Trash2,
+  Upload,
+  Volume2,
+} from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { api } from '../api/client'
+import { AppLayout } from '../components/AppLayout'
+import { ExportModal } from '../components/ExportModal'
+import { FrameLabelerModal } from '../components/FrameLabelerModal'
+import { Drawer, Modal } from '../components/OverlayPrimitives'
+import { BatchScheduleModal, SingleShotScheduleModal } from '../components/ScheduleVideoModal'
+import { SlateContinuityModal } from '../components/SlateContinuityModal'
+import { VoiceExtractModal } from '../components/VoiceExtractModal'
+import {
+  extractAssetIdsFromPrompt,
+  RichPromptEditor,
+  type RichPromptEditorHandle,
+  upgradeLegacyPromptTokens,
+} from '../components/RichPromptEditor'
+import { useStudio } from '../context/StudioContext'
+import type { Asset, BoundAsset, CatalogModelItem, Episode, Project, ScheduledVideoJob, Shot, ShotVersion } from '../types'
+
+const DURATION_PRESETS = [4, 5, 8, 10, 15, 20, 25, 30]
+
+type LeftAssetTab = 'character' | 'scene' | 'prop' | 'material' | 'audio'
+
+const LEFT_TABS: Array<{ key: LeftAssetTab; label: string }> = [
+  { key: 'character', label: '人物' },
+  { key: 'scene', label: '场景' },
+  { key: 'prop', label: '道具' },
+  { key: 'material', label: '截帧' },
+  { key: 'audio', label: '音频' },
+]
+
+export function ShotWorkbenchPage() {
+  const { projectId, episodeId } = useParams<{ projectId: string; episodeId: string }>()
+  const [searchParams] = useSearchParams()
+  const navigate = useNavigate()
+  const { notify, confirmDelete, refreshTasks, taskVersion, providers, tasks } = useStudio()
+
+  const [project, setProject] = useState<Project | null>(null)
+  const [episodes, setEpisodes] = useState<Episode[]>([])
+  const [assets, setAssets] = useState<Asset[]>([])
+  const [shots, setShots] = useState<Shot[]>([])
+  const [deletedShots, setDeletedShots] = useState<Shot[]>([])
+  const [selectedShotId, setSelectedShotId] = useState<string>(searchParams.get('shotId') || '')
+
+  // Left 5 Horizontal Tabs (人物 / 场景 / 道具 / 截帧 / 音频) + Episode Scope
+  const [leftTab, setLeftTab] = useState<LeftAssetTab>('character')
+  const [assetScope, setAssetScope] = useState<'episode' | 'all'>('episode')
+  const [assetSearch, setAssetSearch] = useState('')
+
+  const [sceneFilter, setSceneFilter] = useState('all')
+  const [multiSelectMode, setMultiSelectMode] = useState(false)
+  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([])
+
+  const [draftShotId, setDraftShotId] = useState('')
+  const [draftSceneTitle, setDraftSceneTitle] = useState('')
+  const [draftPrompt, setDraftPrompt] = useState('')
+  const [draftVideoModel, setDraftVideoModel] = useState('') // composite key: provider_id::model_id
+  const [draftRes, setDraftRes] = useState('720P')
+  const [draftRatio, setDraftRatio] = useState('9:16')
+  const [draftDuration, setDraftDuration] = useState(5)
+  const [excludedVoiceIds, setExcludedVoiceIds] = useState<string[]>([])
+  const [videoCatalog, setVideoCatalog] = useState<CatalogModelItem[]>([])
+  const [refreshingModels, setRefreshingModels] = useState(false)
+  const [showDurationPopover, setShowDurationPopover] = useState(false)
+
+  const [showVersionDrawer, setShowVersionDrawer] = useState(false)
+  const [inspectingVersion, setInspectingVersion] = useState<ShotVersion | null>(null)
+  const [expandedVersionPrompts, setExpandedVersionPrompts] = useState<Record<string, boolean>>({})
+  const [showScriptDrawer, setShowScriptDrawer] = useState(false)
+  const [showLedgerDrawer, setShowLedgerDrawer] = useState(false)
+  const [showSlateModal, setShowSlateModal] = useState(searchParams.get('openSlate') === '1')
+  const [showExportModal, setShowExportModal] = useState(false)
+  const [showTrashModal, setShowTrashModal] = useState(false)
+  const [showLabelerModal, setShowLabelerModal] = useState(false)
+  const [showVoiceExtractModal, setShowVoiceExtractModal] = useState(false)
+  const [voicePreviewAssetId, setVoicePreviewAssetId] = useState<string | null>(null)
+  const [voiceBusy, setVoiceBusy] = useState(false)
+  const voiceReplaceInputRef = useRef<HTMLInputElement | null>(null)
+  const [singleScheduleShot, setSingleScheduleShot] = useState<Shot | null>(null)
+  const [showBatchScheduleModal, setShowBatchScheduleModal] = useState(false)
+  const [schedules, setSchedules] = useState<ScheduledVideoJob[]>([])
+  const [labelerFrameUrl, setLabelerFrameUrl] = useState<string | null>(null)
+  const [labelerTimestamp, setLabelerTimestamp] = useState(0)
+  const [autoChainPlay, setAutoChainPlay] = useState(false)
+  const [submittingShotIds, setSubmittingShotIds] = useState<string[]>([])
+
+  const activeTaskByShotId = useMemo(() => {
+    const m = new Map<string, (typeof tasks)[number]>()
+    for (const t of tasks) {
+      if (
+        t.target_type === 'shot' &&
+        t.target_id &&
+        (t.status === 'queued' || t.status === 'running')
+      ) {
+        m.set(t.target_id, t)
+      }
+    }
+    return m
+  }, [tasks])
+
+  const activeAssetIdsGenerating = useMemo(() => {
+    const s = new Set<string>()
+    for (const t of tasks) {
+      if (
+        t.target_type === 'asset' &&
+        t.target_id &&
+        (t.status === 'queued' || t.status === 'running')
+      ) {
+        s.add(t.target_id)
+      }
+    }
+    return s
+  }, [tasks])
+
+  const isShotGenerating = (shot: Shot | null | undefined) =>
+    Boolean(
+      shot &&
+        (submittingShotIds.includes(shot.id) ||
+          shot.status === 'generating' ||
+          activeTaskByShotId.has(shot.id)),
+    )
+
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const richEditorRef = useRef<RichPromptEditorHandle | null>(null)
+  const durPopoverRef = useRef<HTMLDivElement | null>(null)
+  const [autoSaveState, setAutoSaveState] = useState<'idle' | 'saving' | 'saved'>('idle')
+  const savedSnapshotRef = useRef<string>('')
+  const autoSaveTimerRef = useRef<number | null>(null)
+  const pendingPayloadRef = useRef<{
+    shotId: string
+    payload: {
+      scene_title: string
+      prompt: string
+      bound_assets: BoundAsset[]
+      generation_mode: 'multi_ref' | 'first_last_frame'
+      video_model_id?: string
+      resolution: string
+      duration: number
+    }
+    snapshot: string
+  } | null>(null)
+
+  const loadVideoCatalog = async (forceRefresh = false) => {
+    setRefreshingModels(true)
+    try {
+      const list = await api.listModelCatalog('video', forceRefresh)
+      setVideoCatalog(list)
+      if (forceRefresh) notify(`已刷新 ${list.length} 款可用视频模型`, 'success')
+    } catch {
+      // ignore
+    } finally {
+      setRefreshingModels(false)
+    }
+  }
+
+  useEffect(() => {
+    loadVideoCatalog(false)
+  }, [providers])
+
+  useEffect(() => {
+    if (!showDurationPopover) return
+    const onDown = (e: MouseEvent) => {
+      if (durPopoverRef.current && !durPopoverRef.current.contains(e.target as Node)) {
+        setShowDurationPopover(false)
+      }
+    }
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [showDurationPopover])
+
+  const loadSchedules = async () => {
+    if (!projectId || !episodeId) return
+    try {
+      setSchedules(await api.listShotSchedules(projectId, episodeId))
+    } catch {
+      // ignore
+    }
+  }
+
+  const loadData = async () => {
+    if (!projectId || !episodeId) return
+    try {
+      const [proj, eps, asts, allShots, schs] = await Promise.all([
+        api.getProject(projectId),
+        api.listEpisodes(projectId),
+        api.listAssets(projectId),
+        api.listShots(projectId, episodeId, true),
+        api.listShotSchedules(projectId, episodeId).catch(() => [] as ScheduledVideoJob[]),
+      ])
+      setProject(proj)
+      setDraftRatio(proj.video_ratio || '9:16')
+      setEpisodes(eps)
+      setAssets(asts)
+      setSchedules(schs)
+      const activeShots = allShots.filter((s) => !s.deleted_at)
+      setShots(activeShots)
+      setDeletedShots(allShots.filter((s) => Boolean(s.deleted_at)))
+      if (activeShots.length > 0) {
+        setSelectedShotId((prev) =>
+          activeShots.some((s) => s.id === prev) ? prev : activeShots[0].id,
+        )
+      }
+    } catch (e: any) {
+      notify(e.message, 'error')
+    }
+  }
+
+  useEffect(() => {
+    setSceneFilter('all')
+  }, [episodeId])
+
+  useEffect(() => {
+    loadData()
+  }, [projectId, episodeId, taskVersion])
+
+  // Poll schedules gently when there are pending scheduled jobs so UI reflects exact trigger immediately
+  const pendingSchedulesCount = useMemo(
+    () => schedules.filter((s) => s.status === 'pending').length,
+    [schedules],
+  )
+  const scheduledTimeByShotId = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const sch of schedules) {
+      if (sch.status !== 'pending') continue
+      const hhmm = (sch.scheduled_label.split(' ')[1] || sch.scheduled_label).slice(0, 5)
+      for (const sid of sch.shot_ids) {
+        if (!map.has(sid)) map.set(sid, hhmm)
+      }
+    }
+    return map
+  }, [schedules])
+
+  useEffect(() => {
+    if (pendingSchedulesCount === 0) return
+    const timer = window.setInterval(() => {
+      loadSchedules()
+      refreshTasks()
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [pendingSchedulesCount, projectId, episodeId])
+
+  const currentEp = episodes.find((e) => e.id === episodeId) || episodes[0]
+  const currentShot = shots.find((s) => s.id === selectedShotId) || shots[0] || null
+
+  useEffect(() => {
+    if (!currentShot) return
+    const upgradedPrompt = upgradeLegacyPromptTokens(currentShot.prompt, currentShot.bound_assets)
+    const nextRes = currentShot.resolution || project?.video_resolution || '720P'
+    const nextDur = Math.min(30, Math.max(4, currentShot.duration || 5))
+    const preferredModel =
+      videoCatalog.find((m) => m.key === currentShot.video_model_id)?.key ||
+      currentShot.video_model_id ||
+      videoCatalog[0]?.key ||
+      ''
+    setDraftShotId(currentShot.id)
+    setDraftSceneTitle(currentShot.scene_title)
+    setDraftPrompt(upgradedPrompt)
+    setDraftRes(nextRes)
+    setDraftDuration(nextDur)
+    setExcludedVoiceIds([])
+    setDraftVideoModel(preferredModel)
+    savedSnapshotRef.current = JSON.stringify({
+      id: currentShot.id,
+      scene_title: currentShot.scene_title,
+      prompt: upgradedPrompt,
+      resolution: nextRes,
+      duration: nextDur,
+      video_model_id: preferredModel,
+    })
+    pendingPayloadRef.current = null
+    setAutoSaveState('idle')
+  }, [currentShot?.id])
+
+  // Fill default video model once catalog loads without ever overwriting prompt/title
+  useEffect(() => {
+    if (!currentShot || videoCatalog.length === 0) return
+    setDraftVideoModel((prev) => {
+      if (prev && videoCatalog.some((m) => m.key === prev)) return prev
+      return (
+        videoCatalog.find((m) => m.key === currentShot.video_model_id)?.key ||
+        videoCatalog[0]?.key ||
+        prev
+      )
+    })
+  }, [videoCatalog.length, currentShot?.id])
+
+  const flushPendingSave = (useKeepalive = false) => {
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current)
+      autoSaveTimerRef.current = null
+    }
+    const pending = pendingPayloadRef.current
+    if (!pending || !projectId) return
+    pendingPayloadRef.current = null
+    savedSnapshotRef.current = pending.snapshot
+
+    if (useKeepalive) {
+      fetch(`/api/projects/${projectId}/shots/${pending.shotId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pending.payload),
+        keepalive: true,
+      }).catch(() => {})
+      return
+    }
+
+    setAutoSaveState('saving')
+    api
+      .updateShot(projectId, pending.shotId, pending.payload)
+      .then((updated) => {
+        setShots((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
+        setAutoSaveState('saved')
+      })
+      .catch(() => {
+        setAutoSaveState('idle')
+      })
+  }
+
+  const handleSelectShot = (nextShotId: string) => {
+    if (nextShotId === selectedShotId) return
+    flushPendingSave(false)
+    setSelectedShotId(nextShotId)
+  }
+
+  // Auto-save whenever prompt, scene title, model, resolution, or duration changes (500ms debounce)
+  // Strictly gated by `draftShotId === currentShot.id` so switching shots or initial mount can NEVER overwrite another shot!
+  useEffect(() => {
+    if (!projectId || !currentShot || draftShotId !== currentShot.id) return
+    const snap = JSON.stringify({
+      id: currentShot.id,
+      scene_title: draftSceneTitle,
+      prompt: draftPrompt,
+      resolution: draftRes,
+      duration: draftDuration,
+      video_model_id: draftVideoModel,
+    })
+    if (!savedSnapshotRef.current || snap === savedSnapshotRef.current) {
+      return
+    }
+    const bound = buildBoundAssetsFromPrompt(draftPrompt)
+    const genMode: 'multi_ref' | 'first_last_frame' =
+      activeCatalogModel?.reference_mode === 'first_last_frame' ? 'first_last_frame' : 'multi_ref'
+    pendingPayloadRef.current = {
+      shotId: currentShot.id,
+      payload: {
+        scene_title: draftSceneTitle,
+        prompt: draftPrompt,
+        bound_assets: bound,
+        generation_mode: genMode,
+        video_model_id: draftVideoModel || undefined,
+        resolution: draftRes,
+        duration: draftDuration,
+      },
+      snapshot: snap,
+    }
+    setAutoSaveState('saving')
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current)
+    }
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      flushPendingSave(false)
+    }, 500)
+    return () => {
+      if (autoSaveTimerRef.current) {
+        window.clearTimeout(autoSaveTimerRef.current)
+        autoSaveTimerRef.current = null
+      }
+    }
+  }, [draftShotId, draftPrompt, draftSceneTitle, draftRes, draftDuration, draftVideoModel, currentShot?.id, projectId])
+
+  // Flush unsaved edits immediately on page refresh / close / unmount
+  useEffect(() => {
+    const onUnload = () => flushPendingSave(true)
+    window.addEventListener('beforeunload', onUnload)
+    return () => {
+      window.removeEventListener('beforeunload', onUnload)
+      flushPendingSave(true)
+    }
+  }, [projectId])
+
+  const activeCatalogModel = videoCatalog.find((m) => m.key === draftVideoModel) || videoCatalog[0]
+  const supportedResolutions: string[] = activeCatalogModel?.resolutions || ['720P', '1080P']
+  const allowedDurations: number[] =
+    activeCatalogModel?.allowed_durations?.filter((d) => d <= 30) ||
+    Array.from({ length: 27 }, (_, i) => i + 4)
+  const minDur = allowedDurations[0] || 4
+  const maxDur = Math.min(30, allowedDurations[allowedDurations.length - 1] || 30)
+
+  const estimatedVideoCost = useMemo(() => {
+    if (!activeCatalogModel) return ''
+    const opts = activeCatalogModel.resolution_options || []
+    const resOpt = opts.find((o) => String(o.value).toUpperCase() === draftRes.toUpperCase()) || opts[0]
+    const label = activeCatalogModel.price_label || ''
+    const unit = label.includes('算力') ? '算力' : label.includes('积分') ? '积分' : label.includes('$') ? '$' : ''
+    if (resOpt && typeof resOpt.price === 'number' && resOpt.price > 0) {
+      if (activeCatalogModel.billing_mode === 'per_second') {
+        const total = resOpt.price * draftDuration
+        const formatted = total < 1 ? total.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') : total.toFixed(2).replace(/\.?0+$/, '')
+        return `预估 ${formatted}${unit || '元'}`
+      }
+      const p = resOpt.price
+      const formatted = p < 1 ? p.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') : p.toFixed(2).replace(/\.?0+$/, '')
+      return `${formatted}${unit || ''}/次`
+    }
+    return label
+  }, [activeCatalogModel, draftRes, draftDuration])
+
+  const handleModelChange = (nextKey: string) => {
+    setDraftVideoModel(nextKey)
+    const found = videoCatalog.find((m) => m.key === nextKey)
+    if (!found) return
+    if (found.resolutions.length > 0 && !found.resolutions.includes(draftRes)) {
+      setDraftRes(found.resolutions[0])
+    }
+    const validDurs = found.allowed_durations.filter((d) => d <= 30)
+    if (validDurs.length > 0 && !validDurs.includes(draftDuration)) {
+      const clamped = Math.min(validDurs[validDurs.length - 1], Math.max(validDurs[0], draftDuration))
+      setDraftDuration(clamped)
+    }
+  }
+
+  const scriptScenes = useMemo(() => {
+    const text = currentEp?.script_content || ''
+    const found: Array<{ code: string; title: string }> = []
+    const seen = new Set<string>()
+    const re = /^(?:\s*【场次\s*)?(\d{1,3}-\d{1,3})(?:】)?[\s:：]+([^\n]+)$/gm
+    let m
+    while ((m = re.exec(text))) {
+      const code = m[1].trim()
+      const rest = m[2].trim()
+      const title = `${code} ${rest}`.trim()
+      if (!seen.has(title)) {
+        seen.add(title)
+        found.push({ code, title })
+      }
+    }
+    return found
+  }, [currentEp?.script_content])
+
+  const sceneGroups = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const sc of scriptScenes) {
+      map.set(sc.title, 0)
+    }
+    for (const s of shots) {
+      map.set(s.scene_title, (map.get(s.scene_title) || 0) + 1)
+    }
+    return Array.from(map.entries())
+  }, [scriptScenes, shots])
+
+  const filteredTimelineShots = useMemo(
+    () => (sceneFilter === 'all' ? shots : shots.filter((s) => s.scene_title === sceneFilter)),
+    [shots, sceneFilter],
+  )
+
+  // Scope assets strictly to current episode by default (while keeping material/audio accessible)
+  const scopedAssets = useMemo(() => {
+    const epNum = currentEp?.episode_number
+    if (assetScope === 'all' || !epNum) return assets
+    return assets.filter((a) => {
+      if (a.category === 'material' || a.category === 'audio') {
+        return a.episode_tags.length === 0 || a.episode_tags.includes(epNum)
+      }
+      // Characters, scenes, props: strictly show those tagged for current episode (or untagged custom uploads)
+      return a.episode_tags.length === 0 || a.episode_tags.includes(epNum)
+    })
+  }, [assets, assetScope, currentEp?.episode_number])
+
+  const tabCounts = useMemo(() => {
+    const c: Record<LeftAssetTab, number> = { character: 0, scene: 0, prop: 0, material: 0, audio: 0 }
+    for (const a of scopedAssets) {
+      if (a.category in c) c[a.category as LeftAssetTab] += 1
+    }
+    return c
+  }, [scopedAssets])
+
+  const leftFilteredAssets = useMemo(() => {
+    return scopedAssets.filter((a) => {
+      if (a.category !== leftTab) return false
+      if (assetSearch.trim() && !a.name.toLowerCase().includes(assetSearch.trim().toLowerCase())) {
+        return false
+      }
+      return true
+    })
+  }, [scopedAssets, leftTab, assetSearch])
+
+  const buildBoundAssetsFromPrompt = (promptText: string): BoundAsset[] => {
+    const ids = extractAssetIdsFromPrompt(promptText)
+    const out: BoundAsset[] = []
+    ids.forEach((id) => {
+      const a = assets.find((x) => x.id === id)
+      if (a) {
+        out.push({
+          slot: out.length + 1,
+          asset_id: a.id,
+          name: a.name,
+          category: a.category,
+          image_url: a.image_url || undefined,
+        })
+      }
+    })
+    return out
+  }
+
+  const handleSaveShot = async (silent = false, promptOverride?: string) => {
+    if (!projectId || !currentShot) return
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current)
+      autoSaveTimerRef.current = null
+    }
+    pendingPayloadRef.current = null
+    const nextPrompt = promptOverride !== undefined ? promptOverride : draftPrompt
+    const bound = buildBoundAssetsFromPrompt(nextPrompt)
+    setAutoSaveState('saving')
+    try {
+      const updated = await api.updateShot(projectId, currentShot.id, {
+        scene_title: draftSceneTitle,
+        prompt: nextPrompt,
+        bound_assets: bound,
+        generation_mode:
+          activeCatalogModel?.reference_mode === 'first_last_frame'
+            ? 'first_last_frame'
+            : 'multi_ref',
+        video_model_id: draftVideoModel || undefined,
+        resolution: draftRes,
+        duration: draftDuration,
+      })
+      savedSnapshotRef.current = JSON.stringify({
+        id: currentShot.id,
+        scene_title: draftSceneTitle,
+        prompt: nextPrompt,
+        resolution: draftRes,
+        duration: draftDuration,
+        video_model_id: draftVideoModel,
+      })
+      setShots((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
+      setAutoSaveState('saved')
+      if (!silent) notify('分镜已保存', 'success')
+    } catch (e: any) {
+      setAutoSaveState('idle')
+      notify(e.message, 'error')
+    }
+  }
+
+  const handleInsertAssetIntoPrompt = (asset: Asset) => {
+    if (!currentShot) return
+    richEditorRef.current?.insertAsset(asset)
+    const withVoice = asset.category === 'character' && Boolean(asset.voice_config?.sample_audio_url)
+    notify(
+      withVoice
+        ? `已引用无损图 + 人物音色：${asset.name}`
+        : `已引用无损资产：${asset.name}`,
+      'success',
+    )
+  }
+
+  const handleGenerateVideo = async () => {
+    if (!projectId || !currentShot) return
+    const sid = currentShot.id
+    setSubmittingShotIds((prev) => (prev.includes(sid) ? prev : [...prev, sid]))
+    try {
+      await handleSaveShot(true)
+      await api.generateShotVideo(projectId, sid, {
+        provider_id: activeCatalogModel?.provider_id || draftVideoModel || undefined,
+        model_name: activeCatalogModel?.model_id || undefined,
+        prompt: draftPrompt,
+        resolution: draftRes,
+        ratio: draftRatio,
+        duration: draftDuration,
+        generation_mode:
+          activeCatalogModel?.reference_mode === 'first_last_frame'
+            ? 'first_last_frame'
+            : 'multi_ref',
+        excluded_voice_asset_ids: excludedVoiceIds,
+      })
+      await refreshTasks()
+      await loadData()
+      notify(`已提交片段 ${currentShot.order_index} 视频生成任务`, 'success')
+    } catch (e: any) {
+      notify(e.message, 'error')
+    } finally {
+      setSubmittingShotIds((prev) => prev.filter((x) => x !== sid))
+    }
+  }
+
+  const handleOpenFrameLabeler = async () => {
+    if (!projectId || !currentShot || !currentShot.video_url) return
+    const v = videoRef.current
+    const ts = v?.currentTime || 0
+    setLabelerTimestamp(ts)
+
+    if (v && v.videoWidth > 0 && v.videoHeight > 0) {
+      try {
+        v.pause()
+        const canvas = document.createElement('canvas')
+        canvas.width = v.videoWidth
+        canvas.height = v.videoHeight
+        const ctx = canvas.getContext('2d')!
+        ctx.drawImage(v, 0, 0, canvas.width, canvas.height)
+        setLabelerFrameUrl(canvas.toDataURL('image/png'))
+        setShowLabelerModal(true)
+        return
+      } catch {
+        // Fallback to backend ffmpeg frame extraction
+      }
+    }
+
+    try {
+      const res = await api.captureShotFrame(projectId, currentShot.id, {
+        timestamp_sec: ts,
+        set_as_next_first_frame: false,
+      })
+      const resp = await fetch(res.image_url)
+      const blob = await resp.blob()
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result || ''))
+        reader.readAsDataURL(blob)
+      })
+      setLabelerFrameUrl(dataUrl)
+      setShowLabelerModal(true)
+    } catch (e: any) {
+      notify(e.message || '截取当前帧失败', 'error')
+    }
+  }
+
+  const handleAddShot = async (orderIndex?: number, explicitSceneTitle?: string) => {
+    if (!projectId || !episodeId) return
+    const fallbackCode = `${currentEp?.episode_number || 1}-1`
+    const targetTitle =
+      explicitSceneTitle ||
+      (sceneFilter !== 'all' ? sceneFilter : '') ||
+      currentShot?.scene_title ||
+      scriptScenes[0]?.title ||
+      `${fallbackCode} 场次`
+    const matchedScene = scriptScenes.find((sc) => sc.title === targetTitle)
+    const targetCode =
+      matchedScene?.code ||
+      targetTitle.match(/^(\d{1,3}-\d{1,3})/)?.[1] ||
+      currentShot?.scene_code ||
+      fallbackCode
+    try {
+      const created = await api.createShot(projectId, {
+        episode_id: episodeId,
+        order_index: orderIndex,
+        scene_code: targetCode,
+        scene_title: targetTitle,
+        prompt: '',
+        generation_mode: 'multi_ref',
+        resolution: project?.video_resolution || '720P',
+        duration: 5,
+      })
+      await loadData()
+      setSelectedShotId(created.id)
+      notify(`已插入片段 #${created.order_index}`, 'success')
+    } catch (e: any) {
+      notify(e.message, 'error')
+    }
+  }
+
+  const handleBatchGenerate = async () => {
+    if (!projectId || selectedBatchIds.length === 0) return
+    try {
+      const res = await api.batchGenerateShots(projectId, {
+        shot_ids: selectedBatchIds,
+        provider_id: draftVideoModel || undefined,
+        resolution: draftRes,
+      })
+      await refreshTasks()
+      setMultiSelectMode(false)
+      setSelectedBatchIds([])
+      notify(`已批量提交 ${res.count} 个视频任务`, 'success')
+    } catch (e: any) {
+      notify(e.message, 'error')
+    }
+  }
+
+  const currentVideoVersions = useMemo(
+    () =>
+      (currentShot?.versions || []).filter(
+        (v) => v.kind === 'video' || v.kind === 'upscale' || v.kind === 'de_subtitle',
+      ),
+    [currentShot],
+  )
+
+  const activeVideoVersion = useMemo(
+    () => currentVideoVersions.find((v) => v.is_selected) || currentVideoVersions[0] || null,
+    [currentVideoVersions],
+  )
+
+  const renderReadablePrompt = (raw: string) => {
+    const text = (raw || '').trim()
+    if (!text) {
+      return <span className="text-[var(--text-muted)]">（该版本未记录提示词）</span>
+    }
+    const parts: React.ReactNode[] = []
+    const re = /\[\[asset:([^|\]]+)\|([^\]]+)\]\]/g
+    let lastIdx = 0
+    let m: RegExpExecArray | null
+    let keyIdx = 0
+    while ((m = re.exec(text))) {
+      if (m.index > lastIdx) {
+        parts.push(<span key={`t-${keyIdx++}`}>{text.slice(lastIdx, m.index)}</span>)
+      }
+      const aid = m[1]
+      const fallbackName = m[2]
+      const matched = assets.find((a) => a.id === aid)
+      const displayName = matched?.name || fallbackName
+      const isAudio = matched?.category === 'audio'
+      parts.push(
+        <span
+          key={`c-${keyIdx++}`}
+          className={`inline-flex items-center gap-1 align-middle mx-0.5 my-0.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
+            isAudio
+              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+              : 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+          }`}
+        >
+          {isAudio ? (
+            <span>🔊</span>
+          ) : matched?.image_url ? (
+            <img
+              src={matched.image_url}
+              alt={displayName}
+              className="h-3.5 w-3.5 rounded object-cover"
+            />
+          ) : null}
+          <span>@{displayName}</span>
+        </span>,
+      )
+      lastIdx = re.lastIndex
+    }
+    if (lastIdx < text.length) {
+      parts.push(<span key={`t-${keyIdx++}`}>{text.slice(lastIdx)}</span>)
+    }
+    return parts
+  }
+
+  const copyVersionPromptText = async (raw: string) => {
+    const clean = (raw || '').replace(/\[\[asset:[^|\]]+\|([^\]]+)\]\]/g, '@$1').trim()
+    if (!clean) {
+      notify('该版本暂无可复制的提示词', 'info')
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(clean)
+      notify('已复制该版本提示词', 'success')
+    } catch {
+      notify('复制失败，请手动选中复制', 'error')
+    }
+  }
+
+  const applyVersionPromptToEditor = (v: ShotVersion) => {
+    if (!v.prompt || !v.prompt.trim()) {
+      notify('该版本未记录提示词', 'info')
+      return
+    }
+    setDraftPrompt(v.prompt)
+    setInspectingVersion(null)
+    setShowVersionDrawer(false)
+    notify(`已将「${v.label}」当时的提示词填入编辑框`, 'success')
+  }
+
+  const materialAssets = useMemo(
+    () =>
+      assets
+        .filter((a) => a.category === 'material')
+        .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || '')),
+    [assets],
+  )
+
+  const currentContinuityLedger = String(
+    currentShot?.staging_config?.continuity_ledger || '',
+  ).trim()
+  const currentSlateCode = String(currentShot?.staging_config?.slate_code || '').trim()
+
+  const totalEpSec = shots.reduce((acc, s) => acc + (s.duration || 0), 0)
+
+  return (
+    <AppLayout
+      project={project}
+      backTo={`/projects/${projectId}/episodes`}
+      backLabel="全集"
+      onRatioChange={async (ratio) => {
+        if (!projectId) return
+        const p = await api.updateProject(projectId, { video_ratio: ratio })
+        setProject(p)
+        setDraftRatio(p.video_ratio || ratio)
+      }}
+      topRight={
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => {
+              flushPendingSave(true)
+              setShowSlateModal(true)
+            }}
+            className="studio-btn text-xs"
+            title="v4.4.20 逐镜接戏：复制本集备料给 Gemini / 粘贴单条母带自动绑图建镜"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" /> 逐镜拆镜
+          </button>
+
+          <button
+            onClick={() => setShowExportModal(true)}
+            disabled={shots.every((s) => !s.video_url)}
+            className="studio-btn-primary text-xs"
+          >
+            <Download className="h-3.5 w-3.5" /> 导出
+          </button>
+        </div>
+      }
+    >
+      {/* Far-Left Compact Episode Rail + Main 3-Column Console & Bottom Shot Strip */}
+      <div className="flex h-full overflow-hidden">
+        <nav
+          aria-label="分集切换"
+          className="flex w-[68px] shrink-0 flex-col border-r border-[var(--hairline)] bg-[var(--bg-surface)]/80"
+        >
+          <div className="border-b border-[var(--hairline)] py-2.5 text-center text-[10px] font-semibold tracking-wider text-[var(--text-muted)]">
+            分集
+          </div>
+          <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
+            {episodes.map((ep) => {
+              const active = ep.id === episodeId
+              return (
+                <button
+                  key={ep.id}
+                  type="button"
+                  onClick={() => {
+                    if (active) return
+                    flushPendingSave(true)
+                    navigate(`/projects/${projectId}/episodes/${ep.id}/video`)
+                  }}
+                  title={`第${ep.episode_number}集 · ${ep.title}（${ep.shots_ready}/${ep.shots_total} 镜）`}
+                  className={`w-full rounded-xl py-2 px-1 text-center text-[11px] leading-tight transition cursor-pointer ${
+                    active
+                      ? 'bg-[var(--accent)] text-white font-semibold shadow-sm'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] font-medium'
+                  }`}
+                >
+                  第{ep.episode_number}集
+                </button>
+              )
+            })}
+          </div>
+        </nav>
+
+        <div className="flex flex-1 min-w-0 flex-col overflow-hidden">
+          <div className="flex flex-1 min-h-0 overflow-x-auto overflow-y-hidden">
+            {/* Left Column: 5 Horizontal Category Tabs (人物 / 场景 / 道具 / 截帧 / 音频) */}
+            <aside className="flex w-[308px] shrink-0 flex-col border-r border-[var(--hairline)] bg-[var(--bg-surface)]/55">
+              <div className="p-3.5 space-y-2.5 border-b border-[var(--hairline)]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-xs font-semibold text-[var(--text-primary)] whitespace-nowrap">
+                      资产与音频
+                    </span>
+                    <div className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => setAssetScope('episode')}
+                        className={`rounded-md px-1.5 py-0.5 font-medium transition ${
+                          assetScope === 'episode'
+                            ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                        title="仅显示当前分集出现的资产"
+                      >
+                        本集
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAssetScope('all')}
+                        className={`rounded-md px-1.5 py-0.5 font-medium transition ${
+                          assetScope === 'all'
+                            ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                        title="查看全剧所有资产"
+                      >
+                        全部
+                      </button>
+                    </div>
+                  </div>
+                  <label className="studio-btn cursor-pointer px-2 py-1 text-[11px] shrink-0">
+                    <Upload className="h-3 w-3 text-[var(--accent)]" /> 上传
+                    <input
+                      type="file"
+                      accept={leftTab === 'audio' ? 'audio/*' : 'image/*,audio/*'}
+                      className="hidden"
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0]
+                        e.target.value = ''
+                        if (!f || !projectId) return
+                        try {
+                          const created = await api.uploadMaterial(projectId, f, f.name, leftTab)
+                          await loadData()
+                          if (created.category === 'audio') {
+                            setLeftTab('audio')
+                            notify(`音频「${created.name}」已上传至「音频」分区`, 'success')
+                          } else {
+                            notify('图片已上传至当前分区', 'success')
+                          }
+                        } catch (err: any) {
+                          notify(err.message || '上传失败', 'error')
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+
+                {/* 5 Horizontal Category Partition Tabs */}
+                <div className="grid grid-cols-5 gap-0.5 rounded-xl bg-[var(--bg-subtle)] p-1 text-[10.5px]">
+                  {LEFT_TABS.map((t) => {
+                    const active = leftTab === t.key
+                    return (
+                      <button
+                        key={t.key}
+                        onClick={() => setLeftTab(t.key)}
+                        className={`rounded-lg py-1.5 font-medium transition text-center whitespace-nowrap ${
+                          active
+                            ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {t.label}
+                        <span className="ml-0.5 text-[9.5px] opacity-65">{tabCounts[t.key]}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <input
+                    className="studio-input py-1.5 pl-9 text-xs"
+                    placeholder={`搜索${LEFT_TABS.find((t) => t.key === leftTab)?.label || '资产'}...`}
+                    value={assetSearch}
+                    onChange={(e) => setAssetSearch(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              {/* Active Partition Grid Only */}
+              <div className="flex-1 overflow-y-auto p-3">
+                {leftFilteredAssets.length === 0 ? (
+                  <div className="flex h-44 flex-col items-center justify-center text-center text-xs text-[var(--text-muted)] gap-1.5">
+                    <span>
+                      当前「{LEFT_TABS.find((t) => t.key === leftTab)?.label}」分区暂无内容
+                    </span>
+                    {leftTab === 'material' && (
+                      <span className="text-[11px] opacity-75">
+                        点击右侧「截帧自动标人」将自动存到这里
+                      </span>
+                    )}
+                    {leftTab === 'audio' && (
+                      <span className="text-[11px] opacity-75">
+                        点击右上角「上传」可添加独立音色 / 音效，并在提示词中 @ 引用
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {leftFilteredAssets.map((a) => {
+                      const assetGen = a.status === 'generating' || activeAssetIdsGenerating.has(a.id)
+                      const isAudio = a.category === 'audio'
+                      const hasVoice =
+                        (a.category === 'character' || isAudio) &&
+                        Boolean(a.voice_config?.sample_audio_url)
+                      return (
+                        <div
+                          key={a.id}
+                          className="group relative overflow-hidden rounded-xl bg-[var(--bg-subtle)] transition hover:shadow-md"
+                        >
+                          <div
+                            className="relative h-20 w-full"
+                            style={{
+                              backgroundColor: isAudio ? 'var(--success-soft)' : 'var(--bg-media)',
+                            }}
+                          >
+                            {isAudio ? (
+                              <div className="flex h-full flex-col items-center justify-center gap-1 text-[var(--success)]">
+                                <Volume2 className="h-6 w-6" />
+                                <span className="text-[10px] font-medium opacity-80">参考音频</span>
+                              </div>
+                            ) : a.image_url ? (
+                              <img
+                                src={a.image_url}
+                                alt={a.name}
+                                className="h-full w-full object-cover"
+                              />
+                            ) : !assetGen ? (
+                              <div className="flex h-full items-center justify-center text-[10px] text-[var(--text-muted)]">
+                                待出图
+                              </div>
+                            ) : null}
+                            {assetGen && (
+                              <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/45 text-[10px] font-medium text-white backdrop-blur-[1px]">
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                                <span>生成中...</span>
+                              </div>
+                            )}
+                          </div>
+                        <div className="truncate px-2 py-1.5 text-[11px] font-medium text-[var(--text-primary)]">
+                          {a.name}
+                        </div>
+                        <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-black/62 opacity-0 backdrop-blur-[2px] transition group-hover:opacity-100 p-2">
+                          <button
+                            type="button"
+                            onClick={async (e) => {
+                              e.stopPropagation()
+                              if (!projectId) return
+                              const kindLabel =
+                                a.category === 'audio'
+                                  ? '音频'
+                                  : a.category === 'material'
+                                    ? '截帧/上传素材'
+                                    : '资产'
+                              const ok = await confirmDelete({
+                                title: `删除${kindLabel}「${a.name}」？`,
+                                message: `删除后该${kindLabel}将从项目中永久移除，不可恢复。`,
+                                confirmLabel: '确认删除',
+                              })
+                              if (!ok) return
+                              try {
+                                await api.deleteAsset(projectId, a.id)
+                                await loadData()
+                                notify(`已删除：${a.name}`, 'info')
+                              } catch (err: any) {
+                                notify(err.message || '删除失败', 'error')
+                              }
+                            }}
+                            className="absolute left-1.5 top-1.5 rounded-lg bg-black/65 p-1 text-white/85 hover:bg-rose-600 hover:text-white transition"
+                            title={`删除${a.category === 'audio' ? '该音频' : a.category === 'material' ? '该截帧/素材' : '该资产'}`}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+
+                          {currentShot && !a.image_url && a.category !== 'material' && !isAudio && (
+                            <button
+                              onClick={() => {
+                                const returnPath = `/projects/${projectId}/episodes/${episodeId}/video?shotId=${currentShot.id}`
+                                const epParam = currentEp?.episode_number
+                                  ? `&episode=${currentEp.episode_number}`
+                                  : ''
+                                navigate(
+                                  `/projects/${projectId}/assets?category=${a.category}&assetId=${a.id}${epParam}&returnTo=${encodeURIComponent(returnPath)}`,
+                                )
+                              }}
+                              className="w-full rounded-xl bg-amber-500 py-1.5 text-[11px] font-medium text-white shadow hover:bg-amber-400 active:scale-95 transition inline-flex items-center justify-center gap-1"
+                            >
+                              <Sparkles className="h-3 w-3" /> 去生图
+                            </button>
+                          )}
+                          {currentShot && (
+                            <button
+                              onClick={() => handleInsertAssetIntoPrompt(a)}
+                              className={`w-full rounded-xl py-1.5 text-[11px] font-medium text-white shadow hover:opacity-90 active:scale-95 transition inline-flex items-center justify-center gap-1 ${
+                                hasVoice ? 'bg-emerald-600' : 'bg-[var(--accent)]'
+                              }`}
+                            >
+                              {isAudio ? (
+                                <>
+                                  <Volume2 className="h-3 w-3" /> 引用音频
+                                </>
+                              ) : hasVoice ? (
+                                <>
+                                  <Volume2 className="h-3 w-3" /> 引用图+音色
+                                </>
+                              ) : (
+                                '+ 引用到提示词'
+                              )}
+                            </button>
+                          )}
+                        </div>
+                        {hasVoice && !assetGen && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setVoicePreviewAssetId(a.id)
+                            }}
+                            className="absolute right-1 top-1 z-20 inline-flex items-center gap-0.5 rounded-full bg-emerald-600/95 px-1.5 py-0.5 text-[9px] font-medium text-white shadow-sm backdrop-blur-sm hover:bg-emerald-500 active:scale-95 transition cursor-pointer"
+                            title={`点击试听：${a.voice_config?.name || a.name}`}
+                          >
+                            <Volume2 className="h-2.5 w-2.5" /> {isAudio ? '试听' : '音色'}
+                          </button>
+                        )}
+                      </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            </aside>
+
+            {/* Center Column: Ultra-Clean Full-Space Rich Prompt Editor (No Keyframes / No Staging / No Redundant Strip) */}
+            <section className="flex flex-1 flex-col min-w-[440px] overflow-hidden">
+              {!currentShot ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-3 text-xs text-[var(--text-muted)]">
+                  <Film className="h-10 w-10 opacity-35" />
+                  <span>当前分集暂无分镜</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setShowSlateModal(true)}
+                      className="studio-btn-primary text-xs"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" /> 逐镜拆镜导入
+                    </button>
+                    <button onClick={() => handleAddShot(1)} className="studio-btn text-xs">
+                      <Plus className="h-3.5 w-3.5" /> 手动新增片段
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {/* Clean Shot Header (Only Scene Title + Version History + Script Preview) */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hairline)] px-5 py-2.5">
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span className="pill-badge pill-accent font-mono shrink-0">
+                        片段 {currentShot.order_index}
+                      </span>
+                      <input
+                        list="script-scenes-datalist"
+                        className="w-full max-w-md rounded-lg bg-transparent px-2 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] focus:bg-[var(--bg-input)] focus:outline-none"
+                        value={draftSceneTitle}
+                        onChange={(e) => setDraftSceneTitle(e.target.value)}
+                        onBlur={() => handleSaveShot(true)}
+                        placeholder="输入或选择场次名称..."
+                      />
+                      {scriptScenes.length > 0 && (
+                        <datalist id="script-scenes-datalist">
+                          {scriptScenes.map((sc) => (
+                            <option key={sc.title} value={sc.title} />
+                          ))}
+                        </datalist>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {currentContinuityLedger && (
+                        <button
+                          onClick={() => setShowLedgerDrawer(true)}
+                          className="studio-btn text-xs py-1.5 px-2.5"
+                          title="查看本镜裁掉的【连戏锚点 / 账本终态】"
+                        >
+                          <BookOpen className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> 接戏账本
+                        </button>
+                      )}
+                      <button
+                        onClick={() => setShowVersionDrawer(true)}
+                        className="studio-btn text-xs py-1.5 px-2.5"
+                      >
+                        <History className="h-3.5 w-3.5 text-[var(--accent)]" /> 版本 (
+                        {currentShot.versions.length})
+                      </button>
+                      <button
+                        onClick={() => setShowScriptDrawer(true)}
+                        className="studio-icon-btn"
+                        title="剧本对照"
+                      >
+                        <FileText className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Full-Height Rich Prompt Editor with Inline Lossless Image Chips & @ Mention Menu */}
+                  <div className="flex flex-1 flex-col min-h-0 p-5">
+                    <div className="card-surface flex flex-1 flex-col min-h-0 p-4 gap-3">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                            分镜提示词
+                          </span>
+                          {autoSaveState === 'saving' && (
+                            <span className="text-[11px] text-[var(--accent-text)]">自动保存中...</span>
+                          )}
+                          {autoSaveState === 'saved' && (
+                            <span className="text-[11px] text-[var(--success)]">已自动保存</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            onClick={async () => {
+                              const ok = await richEditorRef.current?.copyAll()
+                              if (ok) {
+                                notify('已复制完整提示词（含资产图与音色引用），粘贴到其他分镜自动还原', 'success')
+                              }
+                            }}
+                            className="studio-icon-btn"
+                            title="复制完整提示词（含资产与音色引用）"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            onClick={() => handleSaveShot(false)}
+                            className="studio-icon-btn"
+                            title="保存分镜"
+                          >
+                            <Save className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <RichPromptEditor
+                        ref={richEditorRef}
+                        value={draftPrompt}
+                        onChange={(nextVal) => setDraftPrompt(nextVal)}
+                        assets={assets}
+                        mentionAssets={scopedAssets}
+                        showSyncedVoices={true}
+                        excludedVoiceAssetIds={excludedVoiceIds}
+                        onExcludedVoiceAssetIdsChange={setExcludedVoiceIds}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Bottom Video Model Bar */}
+                  <div className="glass-bar border-t border-[var(--hairline)] px-5 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {/* Concrete Live Video Model Selector */}
+                      <div className="flex items-center gap-1">
+                        <select
+                          className="max-w-[300px] rounded-xl bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] focus:outline-none"
+                          value={draftVideoModel}
+                          onChange={(e) => handleModelChange(e.target.value)}
+                          title="选择具体视频生成模型"
+                        >
+                          {videoCatalog.map((m) => (
+                            <option key={m.key} value={m.key}>
+                              {m.name} · {m.price_label}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => loadVideoCatalog(true)}
+                          disabled={refreshingModels}
+                          className="studio-icon-btn bg-[var(--bg-subtle)] p-1.5"
+                          title="刷新 API 模型列表"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${refreshingModels ? 'animate-spin' : ''}`}
+                          />
+                        </button>
+                      </div>
+
+                      {/* Dynamic Model Resolution Selector */}
+                      <select
+                        className="rounded-xl bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] focus:outline-none"
+                        value={draftRes}
+                        onChange={(e) => setDraftRes(e.target.value)}
+                        title="视频清晰度"
+                      >
+                        {supportedResolutions.map((r) => (
+                          <option key={r} value={r}>
+                            {r}
+                          </option>
+                        ))}
+                      </select>
+
+                      {/* Video Aspect Ratio Selector */}
+                      <select
+                        className="rounded-xl bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] focus:outline-none"
+                        value={draftRatio}
+                        onChange={(e) => setDraftRatio(e.target.value)}
+                        title="视频尺寸比例（默认跟随项目比例，可单镜修改）"
+                      >
+                        {['9:16', '16:9', '1:1', '3:4', '4:3', '21:9'].map((r) => (
+                          <option key={r} value={r}>
+                            {r}
+                          </option>
+                        ))}
+                      </select>
+
+                      {/* Clean 4–30s Stepper + Popover Slider */}
+                      <div ref={durPopoverRef} className="relative">
+                        <div className="inline-flex items-center rounded-xl bg-[var(--bg-subtle)] p-0.5 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => setDraftDuration((d) => Math.max(minDur, d - 1))}
+                            disabled={draftDuration <= minDur}
+                            className="studio-icon-btn h-7 w-7 p-0"
+                            title="减 1 秒"
+                          >
+                            <Minus className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowDurationPopover((v) => !v)}
+                            className="min-w-[54px] rounded-lg px-2 py-1 text-center font-mono text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition"
+                            title="点击展开 4–30s 滑块设置"
+                          >
+                            {draftDuration}s
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDraftDuration((d) => Math.min(maxDur, d + 1))}
+                            disabled={draftDuration >= maxDur}
+                            className="studio-icon-btn h-7 w-7 p-0"
+                            title="加 1 秒"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        </div>
+
+                        {showDurationPopover && (
+                          <div
+                            style={{
+                              backgroundColor: 'var(--bg-elevated)',
+                              boxShadow: 'var(--shadow-modal)',
+                            }}
+                            className="absolute bottom-11 left-0 z-40 w-72 rounded-2xl border border-[var(--hairline)] p-4 space-y-3 backdrop-blur-xl"
+                          >
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-semibold text-[var(--text-primary)]">
+                                片段时长
+                              </span>
+                              <span className="font-mono font-semibold text-[var(--accent-text)]">
+                                {draftDuration} 秒（{minDur}–{maxDur}s）
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={minDur}
+                              max={maxDur}
+                              step={1}
+                              value={draftDuration}
+                              onChange={(e) => setDraftDuration(Number(e.target.value))}
+                              className="w-full accent-[var(--accent)]"
+                            />
+                            <div className="grid grid-cols-4 gap-1.5">
+                              {DURATION_PRESETS.map((d) => {
+                                const disabled = d < minDur || d > maxDur
+                                return (
+                                  <button
+                                    key={d}
+                                    type="button"
+                                    disabled={disabled}
+                                    onClick={() => {
+                                      setDraftDuration(d)
+                                      setShowDurationPopover(false)
+                                    }}
+                                    className={`rounded-lg py-1.5 text-xs font-medium transition ${
+                                      draftDuration === d
+                                        ? 'bg-[var(--accent)] text-white'
+                                        : 'bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                                    } disabled:opacity-35 disabled:cursor-not-allowed`}
+                                  >
+                                    {d}s
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {estimatedVideoCost && (
+                        <span
+                          className="rounded-lg bg-amber-500/12 px-2 py-1 font-mono text-[11px] font-semibold text-amber-700 dark:text-amber-300 whitespace-nowrap"
+                          title="按当前所选模型、分辨率与秒数实时估算的费用"
+                        >
+                          {estimatedVideoCost}
+                        </span>
+                      )}
+
+                      <div className="ml-auto flex items-center gap-2">
+                        <label
+                          className="studio-icon-btn cursor-pointer bg-[var(--bg-subtle)]"
+                          title="上传本地视频片段"
+                        >
+                          <Upload className="h-4 w-4" />
+                          <input
+                            type="file"
+                            accept="video/*"
+                            className="hidden"
+                            onChange={async (e) => {
+                              const f = e.target.files?.[0]
+                              if (!f || !projectId) return
+                              await api.uploadShotVideo(projectId, currentShot.id, f)
+                              await loadData()
+                              notify('本地视频已导入', 'success')
+                            }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            flushPendingSave(false)
+                            if (currentShot) setSingleScheduleShot(currentShot)
+                          }}
+                          className="studio-btn text-xs px-2.5 py-1.5"
+                          title="单个分镜定时生成"
+                        >
+                          <Clock className="h-3.5 w-3.5 text-[var(--accent)]" /> 定时
+                        </button>
+                        <button
+                          onClick={handleGenerateVideo}
+                          disabled={isShotGenerating(currentShot)}
+                          className="studio-btn-primary text-xs px-4 py-1.5 disabled:opacity-75"
+                        >
+                          {isShotGenerating(currentShot) ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" /> 生成中...
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles className="h-3.5 w-3.5" /> 生成视频
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+            </section>
+
+            {/* Right Column: Large Full-Height Video Preview + Frame Capture & Voice Extract */}
+            <aside className="flex w-[420px] xl:w-[460px] 2xl:w-[500px] shrink-0 flex-col border-l border-[var(--hairline)] bg-[var(--bg-surface)]/55">
+              <div className="flex items-center justify-between border-b border-[var(--hairline)] px-4 py-2.5 shrink-0">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">画面预览</span>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoChainPlay}
+                    onChange={(e) => setAutoChainPlay(e.target.checked)}
+                    className="rounded accent-[var(--accent)]"
+                  />
+                  连播
+                </label>
+              </div>
+
+              <div className="flex flex-1 min-h-0 flex-col p-3.5 gap-3 overflow-hidden">
+                <div
+                  className="relative flex flex-1 min-h-0 w-full items-center justify-center overflow-hidden rounded-2xl"
+                  style={{ backgroundColor: 'var(--bg-media)', boxShadow: 'var(--shadow-card)' }}
+                >
+                  {currentShot?.video_url ? (
+                    <video
+                      ref={videoRef}
+                      key={currentShot.video_url}
+                      src={currentShot.video_url}
+                      controls
+                      onEnded={() => {
+                        if (!autoChainPlay || !currentShot) return
+                        const idx = shots.findIndex((s) => s.id === currentShot.id)
+                        if (idx >= 0 && idx + 1 < shots.length) {
+                          handleSelectShot(shots[idx + 1].id)
+                        }
+                      }}
+                      className={`h-full w-full bg-black object-contain transition ${
+                        isShotGenerating(currentShot) ? 'opacity-40' : ''
+                      }`}
+                    />
+                  ) : !isShotGenerating(currentShot) ? (
+                    <div className="text-center text-xs text-[var(--text-muted)] space-y-1.5">
+                      <Film className="mx-auto h-8 w-8 opacity-35" />
+                      <div>暂无视频画面</div>
+                    </div>
+                  ) : null}
+
+                  {isShotGenerating(currentShot) && (
+                    <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-black/35 backdrop-blur-[3px] px-4 text-center">
+                      <div
+                        className="flex h-12 w-12 items-center justify-center rounded-2xl shadow-lg"
+                        style={{ backgroundColor: 'var(--bg-elevated)' }}
+                      >
+                        <Loader2 className="h-6 w-6 animate-spin text-[var(--accent)]" />
+                      </div>
+                      <div className="rounded-full bg-black/65 px-3.5 py-1 text-xs font-medium text-white backdrop-blur-md">
+                        {currentShot && activeTaskByShotId.get(currentShot.id)?.status === 'queued'
+                          ? '视频排队生成中...'
+                          : '视频正在生成中...'}
+                      </div>
+                      <span className="text-[11px] text-white/80">
+                        完成后将自动载入最新成片
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {currentShot && (
+                  <div className="grid grid-cols-2 gap-2 shrink-0">
+                    <button
+                      disabled={!currentShot.video_url}
+                      onClick={handleOpenFrameLabeler}
+                      className="studio-btn w-full py-2 text-xs font-medium"
+                      title="截取当前画面帧并离线自动识别标人"
+                    >
+                      <Camera className="h-3.5 w-3.5 text-[var(--accent)]" /> 截帧自动标人
+                    </button>
+                    <button
+                      disabled={!currentShot.video_url}
+                      onClick={() => {
+                        videoRef.current?.pause()
+                        setShowVoiceExtractModal(true)
+                      }}
+                      className="studio-btn w-full py-2 text-xs font-medium"
+                      title="裁剪当前视频指定片段的人声，支持下载或直接绑定给本集人物作为音色参考"
+                    >
+                      <Mic className="h-3.5 w-3.5 text-[var(--success)]" /> 提取人物音色
+                    </button>
+                  </div>
+                )}
+
+                {currentVideoVersions.length > 0 && currentShot && (
+                  <div className="shrink-0 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+                      <span>抽卡版本 · {currentVideoVersions.length}</span>
+                      <div className="flex items-center gap-2.5">
+                        {activeVideoVersion && (
+                          <button
+                            type="button"
+                            onClick={() => setInspectingVersion(activeVideoVersion)}
+                            className="inline-flex items-center gap-1 font-medium text-[var(--text-secondary)] hover:text-[var(--accent-text)] transition"
+                            title="查看当前成片生成时使用的完整提示词"
+                          >
+                            <Eye className="h-3 w-3" /> 查看提示词
+                          </button>
+                        )}
+                        {currentShot.video_url && (
+                          <a
+                            href={currentShot.video_url}
+                            download={`${
+                              activeVideoVersion?.label ||
+                              `${currentEp?.episode_number || 1}-${currentShot.order_index}`
+                            }.mp4`}
+                            className="font-medium text-[var(--accent-text)] hover:underline"
+                          >
+                            下载当前
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                    <div className="max-h-24 overflow-y-auto space-y-1 pr-0.5">
+                      {currentVideoVersions.map((v) => (
+                        <div
+                          key={v.id}
+                          onClick={async () => {
+                            if (!projectId) return
+                            const updated = await api.selectShotVersion(
+                              projectId,
+                              currentShot.id,
+                              v.id,
+                            )
+                            setShots((p) => p.map((s) => (s.id === updated.id ? updated : s)))
+                            notify(`已切换：${v.label}`, 'success')
+                          }}
+                          className={`row-item flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left text-xs ${
+                            v.is_selected
+                              ? 'bg-[var(--success-soft)] text-[var(--success)] font-medium'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <span className="truncate">{v.label}</span>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setInspectingVersion(v)
+                              }}
+                              className="rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--accent-text)] transition"
+                              title="查看该版本当时使用的提示词"
+                            >
+                              提示词
+                            </button>
+                            <span className="text-[10px]">
+                              {v.resolution} {v.is_selected ? '✓' : ''}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </aside>
+          </div>
+
+          {/* Bottom Shot Timeline Strip */}
+          <div className="glass-bar flex h-40 shrink-0 flex-col border-t border-[var(--hairline)]">
+            <div className="flex items-center justify-between border-b border-[var(--hairline)] px-5 py-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto">
+                <button
+                  onClick={() => setSceneFilter('all')}
+                  className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                    sceneFilter === 'all'
+                      ? 'bg-[var(--accent)] text-white'
+                      : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  全部 {shots.length} 镜 · {totalEpSec}s
+                </button>
+                {sceneGroups.map(([title, count]) => (
+                  <button
+                    key={title}
+                    onClick={() => {
+                      setSceneFilter(title)
+                      const firstInScene = shots.find((s) => s.scene_title === title)
+                      if (firstInScene) {
+                        handleSelectShot(firstInScene.id)
+                      }
+                    }}
+                    className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] transition ${
+                      sceneFilter === title
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                        : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {title} ({count})
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0 pl-3">
+                {deletedShots.length > 0 && (
+                  <button
+                    onClick={() => setShowTrashModal(true)}
+                    className="studio-btn text-[11px] py-1 px-2.5"
+                  >
+                    <History className="h-3 w-3" /> 找回 ({deletedShots.length})
+                  </button>
+                )}
+
+                {multiSelectMode ? (
+                  <>
+                    <button
+                      onClick={() => setSelectedBatchIds(shots.map((s) => s.id))}
+                      className="studio-btn text-[11px] py-1 px-2.5"
+                    >
+                      全选
+                    </button>
+                    <button
+                      onClick={handleBatchGenerate}
+                      disabled={selectedBatchIds.length === 0}
+                      className="studio-btn-primary text-[11px] py-1 px-2.5"
+                    >
+                      批量生成 ({selectedBatchIds.length})
+                    </button>
+                    <button
+                      onClick={() => {
+                        setMultiSelectMode(false)
+                        setSelectedBatchIds([])
+                      }}
+                      className="studio-btn text-[11px] py-1 px-2.5"
+                    >
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        flushPendingSave(false)
+                        setShowBatchScheduleModal(true)
+                      }}
+                      className={`studio-btn text-[11px] py-1 px-2.5 ${
+                        pendingSchedulesCount > 0
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                          : ''
+                      }`}
+                      title="批量定时生成分镜视频"
+                    >
+                      <Clock className="h-3 w-3 text-[var(--accent)]" />
+                      批量定时{pendingSchedulesCount > 0 ? ` (${pendingSchedulesCount})` : ''}
+                    </button>
+                    <button
+                      onClick={() => setMultiSelectMode(true)}
+                      className="studio-btn text-[11px] py-1 px-2.5"
+                    >
+                      <CheckSquare className="h-3 w-3 text-[var(--accent)]" /> 批量生成
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-1 items-center gap-2 overflow-x-auto px-5 py-2.5">
+              <button
+                onClick={() =>
+                  handleAddShot(
+                    sceneFilter === 'all' ? 1 : shots.length + 1,
+                    sceneFilter === 'all' ? undefined : sceneFilter,
+                  )
+                }
+                className="studio-btn h-24 w-10 shrink-0 p-0"
+                title={
+                  sceneFilter === 'all' ? '在开头插入分镜' : `在「${sceneFilter}」新建分镜`
+                }
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+
+              {filteredTimelineShots.length === 0 && sceneFilter !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => handleAddShot(shots.length + 1, sceneFilter)}
+                  className="flex h-24 shrink-0 items-center gap-1.5 rounded-xl border border-dashed border-[var(--hairline-strong)] px-4 text-xs text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent-text)] transition"
+                >
+                  <Plus className="h-3.5 w-3.5" /> 在「{sceneFilter}」新建第 1 条分镜
+                </button>
+              )}
+
+              {filteredTimelineShots.map((s) => {
+                const active = s.id === currentShot?.id
+                const batchChecked = selectedBatchIds.includes(s.id)
+                const shotGen = isShotGenerating(s)
+                return (
+                  <div key={s.id} className="flex items-center gap-1.5 shrink-0">
+                    <div
+                      onClick={() => {
+                        if (multiSelectMode) {
+                          setSelectedBatchIds((prev) =>
+                            batchChecked ? prev.filter((x) => x !== s.id) : [...prev, s.id],
+                          )
+                        } else {
+                          handleSelectShot(s.id)
+                        }
+                      }}
+                      className={`group relative flex h-24 w-36 cursor-pointer flex-col overflow-hidden rounded-xl transition-all duration-150 ${
+                        active && !multiSelectMode
+                          ? 'border-2 border-[var(--accent)] -translate-y-0.5 bg-[var(--bg-surface)] z-10'
+                          : batchChecked
+                            ? 'border-2 border-[var(--success)] bg-[var(--success-soft)]'
+                            : 'border border-transparent opacity-80 hover:opacity-100 bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                      style={{
+                        boxShadow:
+                          active && !multiSelectMode
+                            ? '0 0 0 3px var(--accent-soft), 0 8px 18px rgba(79, 70, 229, 0.22)'
+                            : 'var(--shadow-card)',
+                      }}
+                    >
+                      <div
+                        className="relative flex-1 overflow-hidden"
+                        style={{ backgroundColor: 'var(--bg-media)' }}
+                      >
+                        {s.video_url ? (
+                          <video src={s.video_url} muted className="h-full w-full object-cover" />
+                        ) : !shotGen ? (
+                          <div className="flex h-full items-center justify-center text-[10px] text-[var(--text-muted)]">
+                            待生成
+                          </div>
+                        ) : null}
+                        {shotGen && (
+                          <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/45 text-[10px] font-medium text-white backdrop-blur-[1px]">
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                            <span>生成中...</span>
+                          </div>
+                        )}
+                        <span
+                          className={`absolute left-1.5 top-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] backdrop-blur-sm ${
+                            active && !multiSelectMode
+                              ? 'bg-[var(--accent)] text-white font-bold shadow-sm'
+                              : 'bg-black/65 text-white'
+                          }`}
+                        >
+                          {active && !multiSelectMode ? `当前 #${s.order_index}` : `#${s.order_index}`}
+                        </span>
+                        <span className="absolute right-1.5 top-1 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] text-white/90 backdrop-blur-sm">
+                          {s.duration}s
+                        </span>
+                        {!multiSelectMode && !shotGen && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              flushPendingSave(false)
+                              setSingleScheduleShot(s)
+                            }}
+                            className={`absolute bottom-1 left-1.5 inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 font-mono text-[9px] font-semibold shadow-sm backdrop-blur-sm transition ${
+                              scheduledTimeByShotId.has(s.id)
+                                ? 'bg-amber-500/95 text-white hover:bg-amber-600'
+                                : 'bg-black/65 text-white/85 opacity-0 hover:bg-[var(--accent)] hover:text-white group-hover:opacity-100'
+                            }`}
+                            title={
+                              scheduledTimeByShotId.has(s.id)
+                                ? `已定时于 ${scheduledTimeByShotId.get(s.id)}（点击修改或取消）`
+                                : `定时生成片段 #${s.order_index}`
+                            }
+                          >
+                            <Clock className="h-2.5 w-2.5" />
+                            {scheduledTimeByShotId.get(s.id) || ''}
+                          </button>
+                        )}
+                        {multiSelectMode && batchChecked && (
+                          <span className="absolute bottom-1 right-1 rounded-full bg-[var(--success)] p-0.5 text-white">
+                            <Check className="h-3 w-3" />
+                          </span>
+                        )}
+                        {!multiSelectMode && (
+                          <button
+                            onClick={async (e) => {
+                              e.stopPropagation()
+                              if (!projectId) return
+                              const ok = await confirmDelete({
+                                title: `删除片段 #${s.order_index}？`,
+                                message: `片段「${s.scene_title}」将移入回收站（可从底部「找回」按钮恢复）。`,
+                                confirmLabel: '确认删除',
+                              })
+                              if (!ok) return
+                              await api.deleteShot(projectId, s.id)
+                              await loadData()
+                              notify(`已删除 #${s.order_index}`, 'info')
+                            }}
+                            className="absolute bottom-1 right-1 rounded-lg bg-black/65 p-1 text-white/80 opacity-0 transition hover:bg-rose-600 hover:text-white group-hover:opacity-100"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                      <div
+                        className={`flex items-center justify-between px-2 py-1 text-[10px] ${
+                          active && !multiSelectMode
+                            ? 'bg-[var(--accent)] text-white font-semibold'
+                            : ''
+                        }`}
+                      >
+                        <span
+                          className={`truncate ${
+                            active && !multiSelectMode ? 'text-white' : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {s.scene_code}
+                        </span>
+                        <span
+                          style={
+                            active && !multiSelectMode
+                              ? { color: '#FFFFFF' }
+                              : {
+                                  color: shotGen
+                                    ? 'var(--accent)'
+                                    : s.status === 'ready'
+                                      ? 'var(--success)'
+                                      : 'var(--warning)',
+                                }
+                          }
+                        >
+                          {shotGen
+                            ? '生成中...'
+                            : s.status === 'ready'
+                              ? `${s.versions.filter((v) => v.kind !== 'first_frame' && v.kind !== 'last_frame').length}版`
+                              : '待出片'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <button
+                      onClick={() => handleAddShot(s.order_index + 1)}
+                      className="studio-icon-btn h-10 w-6 p-0"
+                      title="插入分镜"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Version History Drawer */}
+      <Drawer
+        open={showVersionDrawer && Boolean(currentShot)}
+        onClose={() => setShowVersionDrawer(false)}
+        title={`片段 #${currentShot?.order_index || ''} 版本历史`}
+        subtitle={`共 ${currentShot?.versions.length || 0} 个历史记录（含各版本生成时提示词）`}
+      >
+        <div className="space-y-3">
+          {(currentShot?.versions || []).map((v) => {
+            const expanded = Boolean(expandedVersionPrompts[v.id])
+            return (
+              <div
+                key={v.id}
+                className={`card-subtle p-3 space-y-2.5 ${
+                  v.is_selected ? 'ring-1 ring-[var(--success)]' : ''
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="font-semibold text-[var(--text-primary)] truncate">
+                      {v.label}
+                    </span>
+                    <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                      {v.resolution || ''}
+                      {v.duration ? ` · ${v.duration}s` : ''}
+                    </span>
+                  </div>
+                  <button
+                    onClick={async () => {
+                      if (!projectId || !currentShot) return
+                      const updated = await api.selectShotVersion(projectId, currentShot.id, v.id)
+                      setShots((p) => p.map((s) => (s.id === updated.id ? updated : s)))
+                      notify(`已采纳 ${v.label}`, 'success')
+                    }}
+                    className="shrink-0 font-medium text-[var(--accent-text)] hover:underline"
+                  >
+                    {v.is_selected ? '当前使用' : '切换使用'}
+                  </button>
+                </div>
+                {v.kind === 'first_frame' || v.kind === 'last_frame' ? (
+                  <img src={v.media_url} className="max-h-40 rounded-xl object-contain bg-black" />
+                ) : (
+                  <video src={v.media_url} controls className="max-h-44 w-full rounded-xl bg-black" />
+                )}
+
+                <div className="rounded-xl bg-[var(--bg-surface)]/80 p-2.5 space-y-1.5 border border-[var(--hairline)]">
+                  <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                    <span className="font-medium text-[var(--text-secondary)]">当时提示词</span>
+                    <div className="flex items-center gap-2">
+                      {v.prompt && v.prompt.length > 90 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedVersionPrompts((prev) => ({
+                              ...prev,
+                              [v.id]: !prev[v.id],
+                            }))
+                          }
+                          className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        >
+                          {expanded ? '收起' : '展开全文'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => copyVersionPromptText(v.prompt)}
+                        className="text-[var(--text-muted)] hover:text-[var(--accent-text)]"
+                      >
+                        复制
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyVersionPromptToEditor(v)}
+                        className="font-medium text-[var(--accent-text)] hover:underline"
+                      >
+                        填入编辑框
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    className={`whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-[var(--text-primary)] ${
+                      expanded ? 'max-h-72 overflow-y-auto pr-1' : 'line-clamp-4'
+                    }`}
+                  >
+                    {renderReadablePrompt(v.prompt)}
+                  </div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      </Drawer>
+
+      {/* Single Video Version Prompt Inspector Modal */}
+      <Modal
+        open={Boolean(inspectingVersion)}
+        onClose={() => setInspectingVersion(null)}
+        title={`视频提示词 · ${inspectingVersion?.label || ''}`}
+        subtitle={
+          inspectingVersion
+            ? `${inspectingVersion.resolution || '720P'}${inspectingVersion.duration ? ` · ${inspectingVersion.duration}s` : ''}${inspectingVersion.created_at ? ` · ${inspectingVersion.created_at.replace('T', ' ').slice(0, 16)}` : ''}`
+            : ''
+        }
+        maxWidthClass="max-w-2xl"
+        footer={
+          inspectingVersion ? (
+            <div className="flex w-full items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => copyVersionPromptText(inspectingVersion.prompt)}
+                className="studio-btn text-xs"
+              >
+                <Copy className="h-3.5 w-3.5 text-[var(--accent)]" /> 复制提示词
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => applyVersionPromptToEditor(inspectingVersion)}
+                  className="studio-btn text-xs"
+                >
+                  填入当前编辑框
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectingVersion(null)}
+                  className="studio-btn-primary text-xs"
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+          ) : null
+        }
+      >
+        {inspectingVersion && (
+          <div className="max-h-[60vh] overflow-y-auto rounded-2xl bg-[var(--bg-subtle)] p-4 whitespace-pre-wrap break-words text-xs leading-7 text-[var(--text-primary)]">
+            {renderReadablePrompt(inspectingVersion.prompt)}
+          </div>
+        )}
+      </Modal>
+
+      {/* Script Preview Drawer */}
+      <Drawer
+        open={showScriptDrawer && Boolean(currentEp)}
+        onClose={() => setShowScriptDrawer(false)}
+        title={currentEp?.title || '剧本对照'}
+        subtitle="单集原剧本"
+      >
+        <pre className="whitespace-pre-wrap font-mono text-xs leading-7 text-[var(--text-secondary)]">
+          {currentEp?.script_content}
+        </pre>
+      </Drawer>
+
+      {/* Deleted Shots Restore Modal */}
+      <Modal
+        open={showTrashModal}
+        onClose={() => setShowTrashModal(false)}
+        title="已删除分镜"
+        subtitle="点击恢复至时间轴"
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-1.5">
+          {deletedShots.map((s) => (
+            <div key={s.id} className="row-item flex items-center justify-between px-3 py-2 text-xs">
+              <span className="truncate text-[var(--text-primary)]">
+                #{s.order_index} · {s.scene_title}
+              </span>
+              <button
+                onClick={async () => {
+                  if (!projectId) return
+                  await api.restoreShot(projectId, s.id)
+                  await loadData()
+                  notify('已恢复分镜', 'success')
+                }}
+                className="inline-flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline"
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> 恢复
+              </button>
+            </div>
+          ))}
+        </div>
+      </Modal>
+
+      {currentShot && projectId && (
+        <FrameLabelerModal
+          open={showLabelerModal}
+          onClose={() => setShowLabelerModal(false)}
+          frameDataUrl={labelerFrameUrl}
+          timestampSec={labelerTimestamp}
+          shotOrderIndex={currentShot.order_index}
+          shotPrompt={draftPrompt}
+          episodeNumber={currentEp?.episode_number}
+          characters={assets.filter((a) => a.category === 'character')}
+          onSave={async (payload) => {
+            const res = await api.saveLabeledFrame(projectId, currentShot.id, payload)
+            await loadData()
+            setLeftTab('material')
+            notify(
+              res.applied_to_next_shot_id
+                ? '高清标人图已存入「截帧」分区，并挂入下一镜参考！'
+                : '高清标人图已存入「截帧」分区',
+              'success',
+            )
+          }}
+        />
+      )}
+
+      {currentShot && currentShot.video_url && projectId && (
+        <VoiceExtractModal
+          open={showVoiceExtractModal}
+          onClose={() => setShowVoiceExtractModal(false)}
+          projectId={projectId}
+          shotId={currentShot.id}
+          shotOrderIndex={currentShot.order_index}
+          videoUrl={currentShot.video_url}
+          episodeNumber={currentEp?.episode_number}
+          characters={assets.filter((a) => a.category === 'character')}
+          onBound={loadData}
+          onNotify={notify}
+        />
+      )}
+
+      {currentEp && projectId && (
+        <SingleShotScheduleModal
+          open={Boolean(singleScheduleShot)}
+          onClose={() => setSingleScheduleShot(null)}
+          projectId={projectId}
+          episodeId={currentEp.id}
+          shot={singleScheduleShot}
+          videoCatalog={videoCatalog}
+          defaultModelKey={draftVideoModel}
+          defaultRes={draftRes}
+          excludedVoiceIds={singleScheduleShot?.id === currentShot?.id ? excludedVoiceIds : []}
+          schedules={schedules}
+          onChanged={loadSchedules}
+          onNotify={notify}
+        />
+      )}
+
+      {currentEp && projectId && (
+        <BatchScheduleModal
+          open={showBatchScheduleModal}
+          onClose={() => setShowBatchScheduleModal(false)}
+          projectId={projectId}
+          episodeId={currentEp.id}
+          shots={shots}
+          videoCatalog={videoCatalog}
+          defaultModelKey={draftVideoModel}
+          defaultRes={draftRes}
+          schedules={schedules}
+          onChanged={loadSchedules}
+          onNotify={notify}
+        />
+      )}
+
+      {(() => {
+        const previewAsset = voicePreviewAssetId
+          ? assets.find((x) => x.id === voicePreviewAssetId) || null
+          : null
+        const sampleUrl = previewAsset?.voice_config?.sample_audio_url || ''
+        return (
+          <Modal
+            open={Boolean(previewAsset && sampleUrl)}
+            onClose={() => setVoicePreviewAssetId(null)}
+            title="音色预览"
+            maxWidthClass="max-w-md"
+            footer={
+              previewAsset ? (
+                <div className="flex items-center justify-between w-full gap-2">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={voiceBusy}
+                      onClick={() => voiceReplaceInputRef.current?.click()}
+                      className="studio-btn text-xs"
+                    >
+                      <Upload className="h-3.5 w-3.5" /> 替换音频
+                    </button>
+                    <button
+                      type="button"
+                      disabled={voiceBusy}
+                      onClick={async () => {
+                        if (!projectId || !previewAsset) return
+                        const isAudio = previewAsset.category === 'audio'
+                        const ok = await confirmDelete({
+                          title: isAudio
+                            ? `删除音频「${previewAsset.name}」？`
+                            : `删除「${previewAsset.name}」的绑定音色？`,
+                          message: isAudio
+                            ? '删除后该独立参考音频将从音频分区永久移除。'
+                            : '删除后该角色及换装形态绑定的参考音色将被清除。',
+                          confirmLabel: isAudio ? '确认删除音频' : '确认删除音色',
+                        })
+                        if (!ok) return
+                        setVoiceBusy(true)
+                        try {
+                          if (isAudio) {
+                            await api.deleteAsset(projectId, previewAsset.id)
+                          } else {
+                            await api.deleteVoiceSample(projectId, previewAsset.id, true)
+                          }
+                          await loadData()
+                          setVoicePreviewAssetId(null)
+                          notify(isAudio ? `已删除音频「${previewAsset.name}」` : `已删除「${previewAsset.name}」的音色`, 'info')
+                        } catch (err: any) {
+                          notify(err.message || '删除失败', 'error')
+                        } finally {
+                          setVoiceBusy(false)
+                        }
+                      }}
+                      className="studio-btn text-xs text-[var(--danger)] hover:bg-[var(--danger-soft)]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" /> {previewAsset.category === 'audio' ? '删除音频' : '删除音色'}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setVoicePreviewAssetId(null)}
+                    className="studio-btn-primary text-xs px-4"
+                  >
+                    完成
+                  </button>
+                </div>
+              ) : null
+            }
+          >
+            {previewAsset && sampleUrl && (
+              <div className="space-y-4">
+                <div className="flex items-center gap-3">
+                  <div
+                    className="h-12 w-12 shrink-0 overflow-hidden rounded-xl flex items-center justify-center"
+                    style={{ backgroundColor: 'var(--bg-media)' }}
+                  >
+                    {previewAsset.image_url ? (
+                      <img
+                        src={previewAsset.image_url}
+                        alt={previewAsset.name}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <Volume2 className="h-5 w-5 text-[var(--success)]" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                      {previewAsset.name}
+                    </div>
+                    <div className="truncate text-xs text-[var(--text-secondary)] inline-flex items-center gap-1 mt-0.5">
+                      <Volume2 className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
+                      {previewAsset.voice_config?.name || `${previewAsset.name}·原声音色`}
+                    </div>
+                  </div>
+                </div>
+
+                <audio
+                  key={sampleUrl}
+                  controls
+                  autoPlay
+                  src={sampleUrl}
+                  className="h-10 w-full"
+                />
+
+                <input
+                  ref={voiceReplaceInputRef}
+                  type="file"
+                  accept="audio/*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0]
+                    e.target.value = ''
+                    if (!file || !projectId || !previewAsset) return
+                    setVoiceBusy(true)
+                    try {
+                      const fd = new FormData()
+                      fd.append('file', file)
+                      fd.append(
+                        'voice_name',
+                        previewAsset.voice_config?.name || `${previewAsset.name}·原声音色`,
+                      )
+                      fd.append('sync_all_variants', 'true')
+                      await api.uploadVoiceSample(projectId, previewAsset.id, fd)
+                      await loadData()
+                      notify(`已替换「${previewAsset.name}」的音色音频`, 'success')
+                    } catch (err: any) {
+                      notify(err.message || '替换音色失败', 'error')
+                    } finally {
+                      setVoiceBusy(false)
+                    }
+                  }}
+                />
+              </div>
+            )}
+          </Modal>
+        )
+      })()}
+
+      {currentEp && projectId && (
+        <ExportModal
+          open={showExportModal}
+          onClose={() => setShowExportModal(false)}
+          projectId={projectId}
+          episode={currentEp}
+          shots={shots}
+        />
+      )}
+
+      {currentEp && projectId && (
+        <SlateContinuityModal
+          open={showSlateModal}
+          onClose={() => setShowSlateModal(false)}
+          projectId={projectId}
+          project={project}
+          episode={currentEp}
+          shots={shots}
+          currentShot={currentShot}
+          materialAssets={materialAssets}
+          onImported={async (savedShot) => {
+            await loadData()
+            setSelectedShotId(savedShot.id)
+            const upgradedPrompt = upgradeLegacyPromptTokens(
+              savedShot.prompt,
+              savedShot.bound_assets,
+            )
+            const nextDur = Math.min(30, Math.max(4, savedShot.duration || 15))
+            const nextRes = savedShot.resolution || draftRes || '720P'
+            setDraftShotId(savedShot.id)
+            setDraftSceneTitle(savedShot.scene_title)
+            setDraftPrompt(upgradedPrompt)
+            setDraftDuration(nextDur)
+            setDraftRes(nextRes)
+            savedSnapshotRef.current = JSON.stringify({
+              id: savedShot.id,
+              scene_title: savedShot.scene_title,
+              prompt: upgradedPrompt,
+              resolution: nextRes,
+              duration: nextDur,
+              video_model_id: draftVideoModel,
+            })
+            pendingPayloadRef.current = null
+            setAutoSaveState('idle')
+          }}
+        />
+      )}
+
+      <Drawer
+        open={showLedgerDrawer}
+        onClose={() => setShowLedgerDrawer(false)}
+        title={`接戏账本 · 片段 ${currentShot?.order_index || ''}${currentSlateCode ? ` (${currentSlateCode})` : ''}`}
+        subtitle="已从视频提示词中自动裁掉，仅供下镜接戏核对或喂回 Gemini 续镜"
+      >
+        <div className="space-y-3">
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={async () => {
+                if (!currentContinuityLedger) return
+                await navigator.clipboard.writeText(currentContinuityLedger)
+                notify('已复制本镜接戏账本', 'success')
+              }}
+              className="studio-btn text-xs"
+            >
+              <Copy className="h-3.5 w-3.5 text-[var(--accent)]" /> 复制账本
+            </button>
+          </div>
+          <pre className="whitespace-pre-wrap rounded-2xl bg-[var(--bg-subtle)] p-4 font-mono text-xs leading-7 text-[var(--text-primary)]">
+            {currentContinuityLedger || '暂无接戏账本'}
+          </pre>
+        </div>
+      </Drawer>
+    </AppLayout>
+  )
+}

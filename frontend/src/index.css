@@ -1,0 +1,338 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* =====================================================================
+   MK 短剧工坊 · 白天/黑夜低饱和莫兰迪双主题设计系统
+   遵循 MK_软件UI设计规范：
+   - 低饱和护眼色阶，严禁刺眼高饱和荧光与生硬黑/白框线
+   - 真实磨砂玻璃（透色而不糊字）+ 柔和收敛紧贴阴影
+   - 统一 Q 弹弹簧动效曲线，退场与入场同样丝滑可打断
+   ===================================================================== */
+
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+  --bg-canvas: #f2f4f8;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #eaeef5;
+  --bg-hover: #e3e8f2;
+  --bg-input: #f6f8fb;
+  --bg-glass: rgba(255, 255, 255, 0.78);
+  --bg-sidebar: rgba(248, 250, 253, 0.84);
+  --bg-media: #e7ebf2;
+
+  --text-primary: #1c2230;
+  --text-secondary: #535f75;
+  --text-muted: #8490a6;
+
+  --hairline: rgba(20, 30, 50, 0.065);
+  --hairline-strong: rgba(20, 30, 50, 0.11);
+
+  --accent: #5264c7;
+  --accent-hover: #4455b5;
+  --accent-soft: rgba(82, 100, 199, 0.11);
+  --accent-text: #4455b5;
+
+  --success: #2a8f6f;
+  --success-soft: rgba(42, 143, 111, 0.12);
+  --warning: #b97d28;
+  --warning-soft: rgba(185, 125, 40, 0.13);
+  --danger: #c25260;
+  --danger-soft: rgba(194, 82, 96, 0.11);
+
+  --shadow-card: 0 2px 10px -2px rgba(20, 32, 58, 0.055), 0 1px 2px rgba(20, 32, 58, 0.03);
+  --shadow-hover: 0 8px 22px -6px rgba(20, 32, 58, 0.09), 0 2px 6px rgba(20, 32, 58, 0.04);
+  --shadow-modal: 0 18px 46px -12px rgba(18, 28, 48, 0.16), 0 4px 14px rgba(18, 28, 48, 0.06);
+  --overlay-backdrop: rgba(20, 28, 44, 0.24);
+  --ambient-glow: radial-gradient(640px circle at 12% 0%, rgba(102, 122, 224, 0.075), transparent 65%),
+    radial-gradient(520px circle at 88% 8%, rgba(86, 178, 166, 0.065), transparent 65%);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-canvas: #0f1218;
+  --bg-surface: #161b24;
+  --bg-elevated: #1c222e;
+  --bg-subtle: #1b212c;
+  --bg-hover: #232b3a;
+  --bg-input: #12161f;
+  --bg-glass: rgba(21, 26, 35, 0.78);
+  --bg-sidebar: rgba(18, 22, 30, 0.84);
+  --bg-media: #0a0d12;
+
+  --text-primary: #e8edf6;
+  --text-secondary: #98a4ba;
+  --text-muted: #68748b;
+
+  --hairline: rgba(255, 255, 255, 0.055);
+  --hairline-strong: rgba(255, 255, 255, 0.1);
+
+  --accent: #6c7ee0;
+  --accent-hover: #7f90ec;
+  --accent-soft: rgba(108, 126, 224, 0.16);
+  --accent-text: #a5b3f8;
+
+  --success: #45b38c;
+  --success-soft: rgba(69, 179, 140, 0.15);
+  --warning: #d49c48;
+  --warning-soft: rgba(212, 156, 72, 0.15);
+  --danger: #d96c79;
+  --danger-soft: rgba(217, 108, 121, 0.15);
+
+  --shadow-card: 0 2px 10px -2px rgba(0, 0, 0, 0.28), 0 1px 2px rgba(0, 0, 0, 0.18);
+  --shadow-hover: 0 10px 26px -8px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.22);
+  --shadow-modal: 0 22px 54px -14px rgba(0, 0, 0, 0.56), 0 4px 16px rgba(0, 0, 0, 0.3);
+  --overlay-backdrop: rgba(6, 9, 15, 0.42);
+  --ambient-glow: radial-gradient(640px circle at 14% 0%, rgba(108, 126, 224, 0.085), transparent 65%),
+    radial-gradient(520px circle at 86% 6%, rgba(82, 182, 168, 0.065), transparent 65%);
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family:
+      'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable', -apple-system, BlinkMacSystemFont,
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    transition:
+      background-color 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  * {
+    border-color: var(--hairline);
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--hairline-strong);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--text-muted);
+  }
+}
+
+@layer components {
+  .studio-canvas {
+    background-color: var(--bg-canvas);
+    background-image: var(--ambient-glow);
+  }
+
+  .glass-sidebar {
+    background-color: var(--bg-sidebar);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+  }
+
+  .glass-bar {
+    background-color: var(--bg-glass);
+    backdrop-filter: blur(16px) saturate(140%);
+    -webkit-backdrop-filter: blur(16px) saturate(140%);
+  }
+
+  .card-surface {
+    background-color: var(--bg-surface);
+    box-shadow: var(--shadow-card);
+    border-radius: 1rem;
+    transition:
+      transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 200ms ease;
+  }
+
+  .card-surface-interactive:hover {
+    box-shadow: var(--shadow-hover);
+    transform: translateY(-1px);
+  }
+
+  .card-subtle {
+    background-color: var(--bg-subtle);
+    border-radius: 0.875rem;
+  }
+
+  .row-item {
+    border-radius: 0.75rem;
+    transition:
+      background-color 180ms ease,
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 160ms ease;
+  }
+  .row-item:hover {
+    background-color: var(--bg-hover);
+  }
+
+  .studio-input {
+    width: 100%;
+    border-radius: 0.75rem;
+    background-color: var(--bg-input);
+    color: var(--text-primary);
+    padding: 0.5rem 0.8rem;
+    font-size: 0.875rem;
+    border: 1px solid var(--hairline);
+    transition:
+      border-color 180ms ease,
+      box-shadow 180ms ease,
+      background-color 180ms ease;
+  }
+  .studio-input::placeholder {
+    color: var(--text-muted);
+  }
+  .studio-input:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .studio-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    border-radius: 0.75rem;
+    background-color: var(--bg-subtle);
+    color: var(--text-primary);
+    padding: 0.45rem 0.85rem;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    transition:
+      background-color 180ms ease,
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease;
+  }
+  .studio-btn:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+  }
+  .studio-btn:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+  .studio-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .studio-btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    border-radius: 0.75rem;
+    background-color: var(--accent);
+    color: #ffffff;
+    padding: 0.48rem 0.95rem;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    box-shadow: 0 4px 12px -4px rgba(82, 100, 199, 0.38);
+    transition:
+      background-color 180ms ease,
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 180ms ease,
+      opacity 180ms ease;
+  }
+  .studio-btn-primary:hover:not(:disabled) {
+    background-color: var(--accent-hover);
+  }
+  .studio-btn-primary:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+  .studio-btn-primary:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+    box-shadow: none;
+  }
+
+  .studio-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 0.65rem;
+    padding: 0.42rem;
+    color: var(--text-secondary);
+    transition:
+      background-color 180ms ease,
+      color 160ms ease,
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .studio-icon-btn:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+  }
+  .studio-icon-btn:active:not(:disabled) {
+    transform: scale(0.94);
+  }
+  .studio-icon-btn:disabled {
+    opacity: 0.38;
+    cursor: not-allowed;
+  }
+
+  .pill-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    border-radius: 999px;
+    padding: 0.16rem 0.55rem;
+    font-size: 0.6875rem;
+    font-weight: 500;
+    background-color: var(--bg-subtle);
+    color: var(--text-secondary);
+  }
+
+  .pill-accent {
+    background-color: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .pill-success {
+    background-color: var(--success-soft);
+    color: var(--success);
+  }
+
+  .pill-warning {
+    background-color: var(--warning-soft);
+    color: var(--warning);
+  }
+
+  .pill-danger {
+    background-color: var(--danger-soft);
+    color: var(--danger);
+  }
+
+  /* Smooth Progress Track */
+  .progress-track {
+    height: 6px;
+    width: 100%;
+    overflow: hidden;
+    border-radius: 999px;
+    background-color: var(--bg-subtle);
+  }
+  .progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), var(--success));
+    transition: width 360ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+/* Unified Symmetric Spring Animations for Modals & Drawers */
+.overlay-fade {
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.modal-spring {
+  transition:
+    opacity 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.drawer-spring {
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}

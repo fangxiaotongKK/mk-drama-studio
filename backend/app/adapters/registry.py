@@ -1,0 +1,1410 @@
+"""
+统一模型提供商注册中心（支持 Mock 模拟引擎 + 真实 OpenAI 兼容文本/生图 + 自定义第三方适配器插槽）。
+"""
+
+import asyncio
+import base64
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from ..database import db_session, loads
+from ..services.prompt_rules import (
+    build_character_prompt,
+    build_prop_prompt,
+    build_scene_prompt,
+)
+from .base import (
+    BaseImageAdapter,
+    BaseLLMAdapter,
+    BaseTTSAdapter,
+    BaseVideoAdapter,
+    ImageGenRequest,
+    ProviderConfig,
+    TTSGenRequest,
+    VideoGenRequest,
+)
+from .mock_media import (
+    render_mock_audio,
+    render_mock_image,
+    render_mock_video,
+)
+
+
+def load_provider_config(capability: str, provider_id: str | None = None) -> ProviderConfig:
+    with db_session() as conn:
+        row = None
+        if provider_id:
+            row = conn.execute(
+                "SELECT * FROM model_providers WHERE id = ? AND capability = ?",
+                (provider_id, capability),
+            ).fetchone()
+        if not row:
+            row = conn.execute(
+                "SELECT * FROM model_providers WHERE capability = ? AND is_enabled = 1 ORDER BY is_default DESC, created_at ASC LIMIT 1",
+                (capability,),
+            ).fetchone()
+        if not row:
+            return ProviderConfig(
+                id=f"fallback-{capability}",
+                capability=capability,
+                name=f"Mock {capability.upper()}",
+                protocol="mock",
+                base_url="",
+                api_key="",
+                model_name="mock-v1",
+                config={},
+            )
+        return ProviderConfig(
+            id=row["id"],
+            capability=row["capability"],
+            name=row["name"],
+            protocol=row["protocol"],
+            base_url=row["base_url"],
+            api_key=row["api_key"],
+            model_name=row["model_name"],
+            config=loads(row["config_json"], {}),
+        )
+
+
+# =========================
+# 1. LLM Adapters
+# =========================
+
+
+class MockLLMAdapter(BaseLLMAdapter):
+    async def generate_text(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
+        await asyncio.sleep(0.45)
+        if "优化剧本格式" in system_prompt:
+            lines = [ln.strip() for ln in user_prompt.splitlines() if ln.strip()]
+            formatted = []
+            scene_idx = 1
+            for ln in lines:
+                if re.match(r"^(第\d+场|场\d+|SCENE|\d+-\d+)", ln, re.IGNORECASE):
+                    formatted.append(f"\n【场次 {scene_idx}】{ln}")
+                    scene_idx += 1
+                elif "：" in ln or ":" in ln:
+                    formatted.append(f"  {ln.replace(':', '：', 1)}")
+                else:
+                    formatted.append(f"△ {ln}")
+            return "\n".join(formatted).strip() or user_prompt
+
+        if "剧本摘要" in system_prompt:
+            names = list(dict.fromkeys(re.findall(r"([\u4e00-\u9fa5]{2,4})[：:]", user_prompt)))[:5]
+            if not names:
+                names = ["主角A", "主角B"]
+            summary = {
+                "synopsis": "围绕主角在危机与秘密交织的都市/架空世界中逆袭破局展开的高能短剧故事，每集设置强情绪钩子与视觉反转。",
+                "genre": "悬疑逆袭 · 漫剧",
+                "tone": "高燃反转 · 电影质感",
+                "era": "近未来都市 / 架空世界",
+                "estimated_duration": "每集约 1.5 - 2 分钟",
+                "main_characters": [
+                    {
+                        "name": n,
+                        "alias": f"{n}（核心人物）",
+                        "desire": "揭开真相并守护珍视之人",
+                        "arc": "从隐忍潜伏到强势反击",
+                    }
+                    for n in names
+                ],
+                "relationships": [
+                    f"{names[0]} 与 {names[i]}：表面试探博弈，实则命运深度绑定"
+                    for i in range(1, len(names))
+                ],
+            }
+            return json.dumps(summary, ensure_ascii=False)
+
+        if "提取资产" in system_prompt or "资产清单" in system_prompt:
+            names = list(dict.fromkeys(re.findall(r"([\u4e00-\u9fa5]{2,4})[：:]", user_prompt)))[:6]
+            if not names:
+                names = ["林晚", "顾沉"]
+            scene_matches = re.findall(r"(?:地点|场景|场次)[^\n：:]*[：:]\s*([^\n，。]+)", user_prompt)
+            scenes = list(dict.fromkeys(scene_matches))[:4] or ["雨夜海岸露台", "复古庄园大厅", "秘密地下档案室"]
+            style_hint = "电影级高质感漫剧写实"
+            data = {
+                "characters": [
+                    {
+                        "name": f"人物_{n}_最早出场装_第1集",
+                        "role_type": "主角" if idx < 2 else "配角",
+                        "description": f"{n}，五官立体精致，辨识度极高，服饰剪裁考究、细节利落。",
+                        "voice_desc": "清冷干练、富有情绪层次的电影感配音" if idx % 2 == 0 else "低沉磁性、自带压迫感的质感声线",
+                        "episodes": [1],
+                        "prompt": build_character_prompt(
+                            n,
+                            style_hint,
+                            f"{n}，25岁左右，五官立体精致、眉眼富有戏剧张力，哑光自然妆容，利落贴身常服造型，站姿挺拔，双手空手",
+                        ),
+                    }
+                    for idx, n in enumerate(names)
+                ],
+                "scenes": [
+                    {
+                        "name": f"场景_第1集_{s}_夜_雨_室外" if idx == 0 else f"场景_第1集_{s}_日_晴_室内",
+                        "description": f"{s}，空间纵深层次清晰，材质真实，氛围贴合剧情。",
+                        "episodes": [1],
+                        "prompt": build_scene_prompt(
+                            s,
+                            style_hint,
+                            f"{s}，戏剧化主副光影布局，材质纹理细腻真实，氛围收敛高级",
+                            "夜" if idx == 0 else "日",
+                            "雨" if idx == 0 else "晴",
+                            "室外" if idx == 0 else "室内",
+                        ),
+                    }
+                    for idx, s in enumerate(scenes)
+                ],
+                "props": [
+                    {
+                        "name": "道具_加密怀表_第1集",
+                        "description": "雕花黄铜与暗蓝微光结合的关键线索道具。",
+                        "episodes": [1],
+                        "prompt": build_prop_prompt(
+                            "加密怀表",
+                            style_hint,
+                            "复古雕花黄铜翻盖怀表，表盘内嵌幽蓝微光刻度，金属拉丝质感细腻",
+                        ),
+                    }
+                ],
+            }
+            return json.dumps(data, ensure_ascii=False)
+
+        if "拆解分镜" in system_prompt:
+            # Parse lines to create 4-6 dynamic storyboard shots
+            chunks = [c.strip() for c in re.split(r"\n{2,}", user_prompt) if c.strip()]
+            if len(chunks) < 3:
+                chunks = [ln.strip() for ln in user_prompt.splitlines() if len(ln.strip()) > 6][:5]
+            if not chunks:
+                chunks = [user_prompt[:120] or "主角在雨夜回眸，镜头缓缓推进。"]
+            shots = []
+            for idx, chunk in enumerate(chunks[:6], start=1):
+                clean = chunk.replace("\n", " ")[:180]
+                shots.append(
+                    {
+                        "scene_code": f"1-{(idx - 1) // 2 + 1}",
+                        "scene_title": f"1-{(idx - 1) // 2 + 1} 核心场景 {'夜 外' if idx % 2 else '日 内'}",
+                        "duration": 5 if idx % 2 else 8,
+                        "prompt": (
+                            f"【全局设定】高质感漫剧电影分镜，光影层次分明，镜头运动丝滑。\n"
+                            f"S{idx:02d} {5 if idx % 2 else 8}秒\n"
+                            f"c01, 2.5秒：中近景推镜，参考 @图片1 角色形象与 @图片2 场景氛围，演绎：{clean}\n"
+                            f"c02, 2.5秒：情绪特写定格，人物微表情与眼神光清晰，背景纵深虚化。"
+                        ),
+                    }
+                )
+            return json.dumps({"shots": shots}, ensure_ascii=False)
+
+        # Prompt rewrite
+        return (
+            f"{user_prompt.strip()}\n"
+            f"【AI 精修增强】电影级主副光打光，人物面部细节与服装材质锐利，镜头稳定推进并保留呼吸感，氛围粒子与环境反射层次丰富。"
+        )
+
+
+class OpenAICompatibleLLMAdapter(BaseLLMAdapter):
+    async def generate_text(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
+        if not self.provider.base_url or not self.provider.api_key:
+            raise ValueError(f"模型 [{self.provider.name}] 尚未配置 Base URL 或 API Key，请前往「模型与API配置中心」填写。")
+        url = self.provider.base_url.rstrip("/") + "/chat/completions"
+        payload: dict[str, Any] = {
+            "model": self.provider.model_name or "gpt-4o-mini",
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": float(self.provider.config.get("temperature", 0.7)),
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        headers = {
+            "Authorization": f"Bearer {self.provider.api_key}",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+            return data["choices"][0]["message"]["content"]
+
+
+class GoogleGeminiAPIAdapter(BaseLLMAdapter):
+    """官方 Google AI Studio Gemini REST API（支持免费层 Gemini 2.5 Flash / Pro）"""
+
+    async def generate_text(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
+        if not self.provider.api_key:
+            raise ValueError(
+                f"模型 [{self.provider.name}] 尚未填写 Google AI Studio API Key。"
+                "请用 Google 账号访问 https://aistudio.google.com/apikey 免费创建并填入「模型与 API」。"
+            )
+        base = (self.provider.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        model = self.provider.model_name or "gemini-2.5-flash"
+        url = f"{base}/models/{model}:generateContent"
+        gen_cfg: dict[str, Any] = {
+            "temperature": float(self.provider.config.get("temperature", 0.5)),
+        }
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+        payload: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": gen_cfg,
+        }
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            resp = await client.post(
+                url,
+                params={"key": self.provider.api_key},
+                json=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Gemini API 请求失败 ({resp.status_code}): {resp.text[:320]}")
+            data = resp.json()
+            parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if not text:
+                raise RuntimeError("Gemini API 返回为空，请检查提示词或配额。")
+            return text
+
+
+class GeminiCLIAdapter(BaseLLMAdapter):
+    """官方 @google/gemini-cli 本地直连（直接用 Google 账号 OAuth 登录，免 API Key）"""
+
+    async def generate_text(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
+        cli = shutil.which("gemini") or shutil.which("gemini.cmd")
+        if not cli:
+            raise RuntimeError(
+                "本机尚未安装官方 Gemini CLI。请在终端执行 `npm install -g @google/gemini-cli` 后运行一次 `gemini` 完成 Google 账号登录；"
+                "或者改用「Google AI Studio 免费 API」/「Gemini Pro 网页版一键桥接」。"
+            )
+        model = self.provider.model_name or "gemini-2.5-pro"
+        combined = f"{system_prompt}\n\n{user_prompt}"
+        if json_mode:
+            combined += "\n\n请仅输出严格合法的 JSON，不要附带任何额外解释。"
+
+        def _run():
+            cmd = [cli, "-m", model, "-p", "请严格按标准输入中的指令完成任务并输出结果。"]
+            res = subprocess.run(
+                cmd,
+                input=combined,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=240,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"Gemini CLI 执行失败: {(res.stderr or res.stdout)[-360:]}")
+            return res.stdout.strip()
+
+        out = await asyncio.to_thread(_run)
+        if not out:
+            raise RuntimeError("Gemini CLI 未返回文本内容。")
+        return out
+
+
+# =========================
+# 2. Image Adapters
+# =========================
+
+
+class MockImageAdapter(BaseImageAdapter):
+    async def generate_image(self, req: ImageGenRequest) -> Path:
+        await asyncio.sleep(0.6)
+        badge = f"{self.provider.name} · {req.resolution}"
+        return render_mock_image(
+            output_path=req.output_path,
+            title=req.title or "AI 资产图",
+            subtitle=req.prompt or req.style_prompt,
+            category=req.category,
+            ratio=req.ratio,
+            badge=badge,
+            seed_extra=req.output_path.stem,
+        )
+
+
+class OpenAICompatibleImageAdapter(BaseImageAdapter):
+    async def generate_image(self, req: ImageGenRequest) -> Path:
+        if not self.provider.base_url or not self.provider.api_key:
+            raise ValueError(f"生图模型 [{self.provider.name}] 尚未配置 Base URL 或 API Key。")
+        url = self.provider.base_url.rstrip("/") + "/images/generations"
+        full_prompt = f"{req.style_prompt}。{req.prompt}".strip("。")
+        payload = {
+            "model": self.provider.model_name,
+            "prompt": full_prompt,
+            "size": self.provider.config.get("default_size", "1024x1024"),
+            "response_format": "b64_json",
+        }
+        headers = {
+            "Authorization": f"Bearer {self.provider.api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "MK-Drama-Studio/1.0",
+        }
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            item = resp.json()["data"][0]
+            req.output_path.parent.mkdir(parents=True, exist_ok=True)
+            if "b64_json" in item and item["b64_json"]:
+                req.output_path.write_bytes(base64.b64decode(item["b64_json"]))
+            elif "url" in item and item["url"]:
+                img_resp = await client.get(item["url"])
+                img_resp.raise_for_status()
+                req.output_path.write_bytes(img_resp.content)
+            return req.output_path
+
+
+def _resolve_manju_api_key(current_key: str) -> str:
+    if (current_key or "").strip():
+        return current_key.strip()
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT api_key FROM model_providers WHERE protocol IN ('manju_image', 'manju_video') AND api_key != '' LIMIT 1"
+        ).fetchone()
+    return str(row["api_key"]).strip() if row and row["api_key"] else ""
+
+
+def _resolve_dingdang_api_key(current_key: str) -> str:
+    if (current_key or "").strip():
+        return current_key.strip()
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT api_key FROM model_providers WHERE protocol IN ('dingdang_image', 'dingdang_video') AND api_key != '' LIMIT 1"
+        ).fetchone()
+    return str(row["api_key"]).strip() if row and row["api_key"] else ""
+
+
+def _encode_media_as_data_uri(path: Path, kind: str = "image", max_bytes: int = 8_500_000) -> str:
+    """Encode local lossless image or audio into a data URI, staying safely within Dingdang's 10MB/file limit."""
+    ext = path.suffix.lower()
+    mime_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+        ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
+        ".aac": "audio/aac",
+    }
+    mime = mime_map.get(ext, "image/png" if kind == "image" else "audio/mpeg")
+    raw = path.read_bytes()
+    if kind == "image" and len(raw) > max_bytes:
+        try:
+            import io
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw)) as img:
+                rgb = img.convert("RGB")
+                # Gently cap longest side to 2560px if huge, and encode high-quality JPEG
+                if max(rgb.size) > 2560:
+                    rgb.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=92, optimize=True)
+                raw = buf.getvalue()
+                mime = "image/jpeg"
+        except Exception:
+            pass
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _encode_media_batch_under_budget(
+    paths: list[str], kind: str = "image", max_count: int = 16, total_budget_bytes: int = 26_000_000
+) -> list[str]:
+    """Encode up to max_count local files into data URIs while keeping total decoded bytes safely under Dingdang's 30MB cap."""
+    valid_paths = [Path(p) for p in paths if p and Path(p).is_file()][:max_count]
+    if not valid_paths:
+        return []
+    per_file_cap = min(8_500_000, max(1_200_000, total_budget_bytes // max(1, len(valid_paths))))
+    out: list[str] = []
+    used_bytes = 0
+    for p in valid_paths:
+        uri = _encode_media_as_data_uri(p, kind=kind, max_bytes=per_file_cap)
+        approx_bytes = (len(uri) * 3) // 4
+        if used_bytes + approx_bytes > total_budget_bytes and out:
+            break
+        used_bytes += approx_bytes
+        out.append(uri)
+    return out
+
+
+class ManjuImageAdapter(BaseImageAdapter):
+    """
+    manju.my 免费生图适配器（gpt-image-2.6）：
+    - 支持本地无损参考图通过 POST /v1/uploads?kind=image 换取临时直链（最多 15 张，单张 ≤ 15MB）
+    - 同步调用 POST /v1/images/generations 直接返回出图直链或 b64_json，立刻下载原图落盘
+    """
+
+    RATIO_TO_SIZE = {
+        "16:9": "1536x864",
+        "9:16": "864x1536",
+        "1:1": "1024x1024",
+        "4:3": "1536x1152",
+        "3:4": "1152x1536",
+        "3:2": "1536x1024",
+        "2:3": "1024x1536",
+    }
+
+    async def _upload_ref(self, client: httpx.AsyncClient, base: str, api_key: str, path: Path) -> str:
+        ext = path.suffix.lower()
+        mime = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+        }.get(ext, "image/png")
+        with path.open("rb") as fh:
+            resp = await client.post(
+                f"{base}/v1/uploads?kind=image",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "MK-Drama-Studio/1.0",
+                },
+                files={"file": (path.name, fh, mime)},
+            )
+        if resp.status_code == 401:
+            raise RuntimeError("manju.my API Key 无效或已失效 (401)，请检查「模型与 API」中的密钥。")
+        if resp.status_code >= 400:
+            raise RuntimeError(f"manju.my 上传参考图失败 ({resp.status_code}): {resp.text[:240]}")
+        body = resp.json()
+        url = (body.get("data") or {}).get("url") if isinstance(body.get("data"), dict) else body.get("url")
+        if not url:
+            raise RuntimeError(f"manju.my 上传参考图未返回 URL: {body}")
+        return str(url)
+
+    async def generate_image(self, req: ImageGenRequest) -> Path:
+        api_key = _resolve_manju_api_key(self.provider.api_key)
+        if not api_key:
+            raise ValueError("请先在「模型与 API」中为 manju.my 通道填入 API Key (sk-...)。")
+
+        base = (self.provider.base_url or "https://manju.my").rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        model = (self.provider.model_name or "gpt-image-2.6").strip()
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "MK-Drama-Studio/1.0",
+        }
+
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
+            # 1. Upload up to 15 local lossless reference images
+            ref_urls: list[str] = []
+            for rp in req.reference_paths[:15]:
+                p = Path(rp)
+                if p.is_file():
+                    ref_urls.append(await self._upload_ref(client, base, api_key, p))
+
+            # 2. Compose prompt cleanly
+            raw_prompt = (req.prompt or "").strip()
+            if req.style_prompt and req.style_prompt[:8] not in raw_prompt and "图片尺寸为：" not in raw_prompt and "画幅" not in raw_prompt:
+                full_prompt = f"{req.style_prompt}。{raw_prompt}".strip("。")
+            else:
+                full_prompt = raw_prompt or req.title or "高质量漫剧设定图"
+
+            ratio = req.ratio or ("1:1" if req.category == "prop" else "16:9")
+            size_str = self.RATIO_TO_SIZE.get(ratio, "1024x1024" if req.category == "prop" else "1536x864")
+
+            payload: dict[str, Any] = {
+                "model": model,
+                "prompt": full_prompt,
+                "size": size_str,
+                "n": 1,
+                "response_format": "url",
+            }
+            if ref_urls:
+                payload["reference_images"] = ref_urls
+
+            # 3. Synchronous generation call
+            resp = await client.post(f"{base}/v1/images/generations", json=payload, headers=headers)
+            if resp.status_code == 401:
+                raise RuntimeError("manju.my API Key 鉴权失败 (401)，请检查密钥是否正确。")
+            if resp.status_code == 403:
+                raise RuntimeError(f"manju.my 权限不足或余额受限 (403): {resp.text[:240]}")
+            if resp.status_code in (429, 503):
+                raise RuntimeError(f"manju.my 通道当前繁忙或触发限流 ({resp.status_code})，请稍后重试。")
+            if resp.status_code >= 400:
+                raise RuntimeError(f"manju.my 生图请求失败 ({resp.status_code}): {resp.text[:300]}")
+
+            data = resp.json()
+            items = data.get("data") or []
+            if not items or not isinstance(items, list):
+                raise RuntimeError(f"manju.my 未返回图片数据: {data}")
+            first = items[0]
+            req.output_path.parent.mkdir(parents=True, exist_ok=True)
+            if first.get("url"):
+                img_resp = await client.get(first["url"], headers={"User-Agent": "MK-Drama-Studio/1.0"})
+                img_resp.raise_for_status()
+                req.output_path.write_bytes(img_resp.content)
+            elif first.get("b64_json"):
+                req.output_path.write_bytes(base64.b64decode(first["b64_json"]))
+            else:
+                raise RuntimeError(f"manju.my 响应中缺少图片地址或数据: {first}")
+            return req.output_path
+
+
+class ZZAIImageAdapter(BaseImageAdapter):
+    """
+    ZZAI (https://api.seedance.nz) 异步生图适配器：
+    - 自动通过免费 POST /v1/files/upload 上传本机无损参考图换取 24h 直链
+    - 提交 POST /v1/image/generations（非 OpenAI 复数路径）
+    - 轮询 GET /v1/image/generations/{task_id} 直至 SUCCESS 并立刻下载原图落盘
+    """
+
+    async def _upload_local_file(self, client: httpx.AsyncClient, base: str, headers: dict[str, str], path: Path) -> str:
+        ext = path.suffix.lower()
+        mime = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+        }.get(ext, "image/png")
+        with path.open("rb") as fh:
+            files = {"file": (path.name, fh, mime)}
+            resp = await client.post(
+                f"{base}/v1/files/upload",
+                headers={
+                    "Authorization": headers["Authorization"],
+                    "User-Agent": headers["User-Agent"],
+                },
+                files=files,
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"ZZAI 上传参考图失败 ({resp.status_code}): {resp.text[:240]}")
+        data = resp.json()
+        url = data.get("url") or data.get("data", {}).get("url")
+        if not url:
+            raise RuntimeError(f"ZZAI 上传参考图未返回直链: {data}")
+        return str(url)
+
+    async def generate_image(self, req: ImageGenRequest) -> Path:
+        if not self.provider.api_key:
+            raise ValueError("请先在「模型与 API → 生图模型」填入 ZZAI API Key。")
+
+        base = (self.provider.base_url or "https://api.seedance.nz").rstrip("/")
+        model = (self.provider.model_name or "zhenzhen-image-g-v2.5-lowprice").strip()
+        headers = {
+            "Authorization": f"Bearer {self.provider.api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "MK-Drama-Studio/1.0",
+        }
+
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
+            # 1. Upload local lossless reference images via free /v1/files/upload
+            uploaded_urls: list[str] = []
+            for rp in req.reference_paths[:15]:
+                p = Path(rp)
+                if p.is_file():
+                    uploaded_urls.append(await self._upload_local_file(client, base, headers, p))
+
+            # 2. Compose prompt cleanly (avoid duplicating style if prompt already carries full spec)
+            raw_prompt = (req.prompt or "").strip()
+            if req.style_prompt and req.style_prompt[:8] not in raw_prompt and "图片尺寸为：" not in raw_prompt and "画幅" not in raw_prompt:
+                full_prompt = f"{req.style_prompt}。{raw_prompt}".strip("。")
+            else:
+                full_prompt = raw_prompt or req.title or "高质量漫剧设定图"
+            full_prompt = full_prompt[:4900]
+
+            res_lower = (req.resolution or "2K").lower()
+            if res_lower not in ("1k", "1.5k", "2k", "4k"):
+                res_lower = "2k"
+
+            ratio = req.ratio or ("1:1" if req.category == "prop" else "16:9")
+            quality_map = {"低画质": "low", "标准画质": "medium", "高清画质": "high"}
+            q_val = quality_map.get(req.quality, "medium")
+
+            # 3. Build model-specific payload strictly matching ZZAI docs
+            payload: dict[str, Any]
+            if model.startswith("seedream-") or model.startswith("dola-seedream-"):
+                # Auto-switch -t2i / -i2i based on whether reference images are present
+                if uploaded_urls and model.endswith("-t2i"):
+                    model = model[:-4] + "-i2i"
+                elif not uploaded_urls and model.endswith("-i2i"):
+                    model = model[:-4] + "-t2i"
+                sr_res = "2k" if res_lower == "4k" else res_lower
+                payload = {
+                    "model": model,
+                    "prompt": full_prompt,
+                    "metadata": {
+                        "resolution": sr_res,
+                        "output_format": "png",
+                    },
+                }
+                if uploaded_urls:
+                    payload["images"] = uploaded_urls[:10]
+            elif model == "zhenzhen-image-g-v2.5-lowprice":
+                payload = {
+                    "model": model,
+                    "prompt": full_prompt,
+                    "resolution": res_lower if res_lower != "1.5k" else "2k",
+                    "size": ratio,
+                    "n": 1,
+                    "nsfw_check": False,
+                }
+                if uploaded_urls:
+                    payload["images"] = uploaded_urls[:15]
+            elif model == "zhenzhen-image-g-v2.6-lowprice":
+                payload = {
+                    "model": model,
+                    "prompt": full_prompt,
+                    "resolution": res_lower if res_lower != "1.5k" else "2k",
+                    "size": ratio,
+                    "quality": q_val,
+                    "output_format": "png",
+                    "n": 1,
+                }
+                if uploaded_urls:
+                    payload["images"] = uploaded_urls[:16]
+            else:
+                # Nano Banana Pro / 2.1 / 3 / other zhenzhen-image-* models
+                payload = {
+                    "model": model,
+                    "prompt": full_prompt,
+                    "size": ratio,
+                    "n": 1,
+                    "metadata": {
+                        "resolution": res_lower if res_lower != "1.5k" else "2k",
+                    },
+                }
+                if uploaded_urls:
+                    payload["images"] = uploaded_urls[:14]
+
+            # 4. Submit async generation task
+            submit_resp = await client.post(
+                f"{base}/v1/image/generations",
+                headers=headers,
+                json=payload,
+            )
+            if submit_resp.status_code >= 400:
+                raise RuntimeError(f"ZZAI 生图提交失败 ({submit_resp.status_code}): {submit_resp.text[:360]}")
+            submit_data = submit_resp.json()
+            task_id = (
+                submit_data.get("task_id")
+                or submit_data.get("id")
+                or (submit_data.get("data") if isinstance(submit_data.get("data"), str) else None)
+                or (submit_data.get("data", {}).get("task_id") if isinstance(submit_data.get("data"), dict) else None)
+                or (submit_data.get("data", {}).get("id") if isinstance(submit_data.get("data"), dict) else None)
+            )
+            if not task_id:
+                raise RuntimeError(f"ZZAI 未返回 task_id: {str(submit_data)[:300]}")
+
+            # 5. Poll GET /v1/image/generations/{task_id}
+            result_url = None
+            for _ in range(75):  # up to ~225s
+                await asyncio.sleep(3.0)
+                poll_resp = await client.get(
+                    f"{base}/v1/image/generations/{task_id}",
+                    headers={
+                        "Authorization": headers["Authorization"],
+                        "User-Agent": headers["User-Agent"],
+                    },
+                )
+                if poll_resp.status_code >= 400:
+                    continue
+                pdata = poll_resp.json()
+                inner = pdata.get("data") if isinstance(pdata.get("data"), dict) else pdata
+                status = str(inner.get("status") or pdata.get("status") or "").upper()
+                if status in ("SUCCESS", "SUCCEEDED", "COMPLETED"):
+                    content_node = inner.get("data", {}).get("content", {}) if isinstance(inner.get("data"), dict) else {}
+                    img_urls = content_node.get("image_urls") or []
+                    result_url = (
+                        inner.get("result_url")
+                        or content_node.get("image_url")
+                        or (img_urls[0] if img_urls else None)
+                        or pdata.get("result_url")
+                    )
+                    if result_url:
+                        break
+                    raise RuntimeError(f"ZZAI 任务成功但未找到图片直链: {str(pdata)[:300]}")
+                if status in ("FAILURE", "FAILED", "ERROR"):
+                    reason = inner.get("fail_reason") or inner.get("error") or pdata.get("message") or str(pdata)[:240]
+                    raise RuntimeError(f"ZZAI 生图失败（平台自动退费）：{reason}")
+
+            if not result_url:
+                raise RuntimeError(f"ZZAI 生图轮询超时（task_id={task_id}），请稍后查看控制台。")
+
+            # 6. Download lossless result immediately to local disk
+            img_resp = await client.get(result_url, headers={"User-Agent": headers["User-Agent"]})
+            img_resp.raise_for_status()
+            req.output_path.parent.mkdir(parents=True, exist_ok=True)
+            req.output_path.write_bytes(img_resp.content)
+            return req.output_path
+
+
+class DingdangImageAdapter(BaseImageAdapter):
+    """
+    叮当共振 (https://api.lk888.ai) 统一异步生图适配器：
+    - 支持 tt-image-2.5 / tt-image-2.6 / banana-3 / banana-2.1 / banana-pro / doubao-seedream-5-5 / kling-image-v4 / wan2.7-image 等
+    - 参考图通过 data:<mime>;base64,... 内联直传，免图床，自动控制体积在 30MB 安全上限内
+    - POST /v1/media/generate -> 轮询 GET /v1/skills/task-status?task_id=... -> 下载无损结果落盘
+    """
+
+    async def generate_image(self, req: ImageGenRequest) -> Path:
+        api_key = _resolve_dingdang_api_key(self.provider.api_key)
+        if not api_key:
+            raise ValueError("请先在「模型与 API」中为叮当共振通道填入 API Key (sk-...)。")
+
+        base = (self.provider.base_url or "https://api.lk888.ai").rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        model = (self.provider.model_name or "tt-image-2.5").strip()
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "MK-Drama-Studio/1.0",
+        }
+
+        # Compose prompt cleanly without duplicating style prefix
+        raw_prompt = (req.prompt or "").strip()
+        if (
+            req.style_prompt
+            and req.style_prompt[:8] not in raw_prompt
+            and "图片尺寸为：" not in raw_prompt
+            and "画幅" not in raw_prompt
+        ):
+            full_prompt = f"{req.style_prompt}。{raw_prompt}".strip("。")
+        else:
+            full_prompt = raw_prompt or req.title or "高质量漫剧设定图"
+
+        # Encode reference images inline
+        if model.startswith("tt-image-"):
+            max_refs = 16
+        elif model.startswith("banana-"):
+            max_refs = 14
+        elif model == "mj_imagine":
+            max_refs = 4
+        else:
+            max_refs = 10
+        ref_data_uris = _encode_media_batch_under_budget(req.reference_paths, kind="image", max_count=max_refs)
+
+        ratio = (req.ratio or ("1:1" if req.category == "prop" else "16:9")).strip()
+        res_upper = (req.resolution or "2K").strip().upper()
+        if res_upper not in ("AUTO", "1K", "1.5K", "2K", "4K", "8K"):
+            res_upper = "2K"
+        quality_map = {"低画质": "low", "标准画质": "medium", "高清画质": "high"}
+        q_val = quality_map.get(req.quality, "auto")
+
+        params: dict[str, Any] = {}
+        if ref_data_uris:
+            params["images"] = ref_data_uris
+
+        if model.startswith("tt-image-"):
+            if ratio == "auto" or res_upper == "AUTO":
+                params["aspect_ratio"] = "auto"
+                params["resolution"] = "auto"
+            else:
+                params["aspect_ratio"] = ratio
+                params["resolution"] = "2K" if res_upper in ("1.5K", "8K") else res_upper
+            params["quality"] = q_val
+            params["background"] = "opaque"
+            if model in ("tt-image-2.5", "tt-image-2.5-token"):
+                params["version"] = "flare"
+        elif model.startswith("banana-"):
+            if ratio and ratio != "auto":
+                params["aspectRatio"] = ratio
+            params["imageSize"] = "2K" if res_upper in ("AUTO", "1.5K") else res_upper
+            if model in ("banana-3", "banana-3-token"):
+                params["background"] = "OPAQUE"
+        elif model.startswith("doubao-seedream-"):
+            if ratio and ratio != "auto":
+                params["aspect_ratio"] = ratio
+            params["size"] = "2K" if res_upper in ("AUTO", "2K", "4K", "8K") else res_upper
+            params["output_format"] = "png"
+        elif model.startswith("kling-image-"):
+            if ratio and ratio != "auto":
+                params["aspect_ratio"] = ratio
+            params["resolution"] = "2K" if res_upper in ("AUTO", "1K", "1.5K") else res_upper
+        else:
+            if ratio and ratio != "auto":
+                params["aspect_ratio"] = ratio
+            if res_upper != "AUTO":
+                params["resolution"] = res_upper
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": full_prompt,
+            "params": params,
+        }
+
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
+            submit_resp = await client.post(f"{base}/v1/media/generate", json=payload, headers=headers)
+            if submit_resp.status_code == 401:
+                raise RuntimeError("叮当共振 API Key 鉴权失败 (401)，请检查「模型与 API」中的密钥。")
+            if submit_resp.status_code == 403:
+                raise RuntimeError(f"叮当共振拒绝访问 (403，请检查 IP 白名单或额度): {submit_resp.text[:240]}")
+            if submit_resp.status_code >= 400:
+                raise RuntimeError(f"叮当共振生图提交失败 ({submit_resp.status_code}): {submit_resp.text[:320]}")
+
+            sdata = submit_resp.json()
+            if sdata.get("code") not in (None, 200, 0):
+                raise RuntimeError(f"叮当共振生图提交失败：{sdata.get('msg') or sdata}")
+            inner_data = sdata.get("data") if isinstance(sdata.get("data"), dict) else {}
+            task_id = inner_data.get("task_id") or sdata.get("task_id")
+            if not task_id:
+                raise RuntimeError(f"叮当共振未返回 task_id: {str(sdata)[:300]}")
+
+            # Poll GET /v1/skills/task-status?task_id=...
+            result_url: str | None = None
+            for _ in range(85):  # up to ~255s
+                await asyncio.sleep(3.0)
+                poll_resp = await client.get(
+                    f"{base}/v1/skills/task-status",
+                    params={"task_id": task_id},
+                    headers={"Authorization": f"Bearer {api_key}", "User-Agent": "MK-Drama-Studio/1.0"},
+                )
+                if poll_resp.status_code >= 500:
+                    continue
+                if poll_resp.status_code >= 400:
+                    continue
+                pdata = poll_resp.json()
+                state = str(pdata.get("state") or "").lower()
+                is_final = bool(pdata.get("is_final"))
+                if state == "success" or (is_final and state != "failed"):
+                    urls = pdata.get("result_urls") or []
+                    result_url = (urls[0] if isinstance(urls, list) and urls else None) or pdata.get("result_url")
+                    if result_url:
+                        break
+                    raise RuntimeError(f"叮当共振生图完成但未返回图片链接: {str(pdata)[:300]}")
+                if state == "failed" or is_final:
+                    err = pdata.get("error") or pdata.get("status") or str(pdata)[:240]
+                    raise RuntimeError(f"叮当共振生图失败：{err}")
+
+            if not result_url:
+                raise TimeoutError(f"叮当共振生图轮询超时（task_id={task_id}），请稍后到控制台查看。")
+
+            img_resp = await client.get(result_url, headers={"User-Agent": "MK-Drama-Studio/1.0"})
+            img_resp.raise_for_status()
+            req.output_path.parent.mkdir(parents=True, exist_ok=True)
+            req.output_path.write_bytes(img_resp.content)
+            return req.output_path
+
+
+# =========================
+# 3. Video Adapters
+# =========================
+
+
+class MockVideoAdapter(BaseVideoAdapter):
+    async def generate_video(self, req: VideoGenRequest) -> Path:
+        await asyncio.sleep(0.8)
+        poster = Path(req.first_frame_path) if req.first_frame_path and Path(req.first_frame_path).exists() else None
+        if not poster and req.reference_paths:
+            for rp in req.reference_paths:
+                if rp and Path(rp).exists():
+                    poster = Path(rp)
+                    break
+        badge = f"{self.provider.name} · {req.resolution} · {req.duration}s"
+        return await asyncio.to_thread(
+            render_mock_video,
+            req.output_path,
+            req.title or "AI 分镜视频",
+            req.prompt,
+            req.ratio,
+            req.duration,
+            poster,
+            badge,
+        )
+
+
+class ManjuVideoAdapter(BaseVideoAdapter):
+    """
+    manju.my 视频生成 API 适配器（Seedance 2.6 / 2.5 / 2.0-fast / HappyWan）：
+    - 本地无损参考图通过 POST /v1/uploads?kind=image 上传（最多 30/50 张）
+    - 同步引用的人物音色音频通过 POST /v1/uploads?kind=audio 上传（最多 10 段）
+    - POST /v1/videos 提交异步任务 -> 每 10 秒轮询 GET /v1/videos/{task_id} -> 完成后立即下载成片落盘
+    """
+
+    async def _upload_media(
+        self, client: httpx.AsyncClient, base: str, api_key: str, path: Path, kind: str
+    ) -> str:
+        ext = path.suffix.lower()
+        mime_map = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".m4a": "audio/mp4",
+            ".mp4": "video/mp4",
+            ".mov": "video/quicktime",
+        }
+        mime = mime_map.get(ext, "image/png" if kind == "image" else "audio/mpeg")
+        with path.open("rb") as fh:
+            resp = await client.post(
+                f"{base}/v1/uploads?kind={kind}",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "MK-Drama-Studio/1.0",
+                },
+                files={"file": (path.name, fh, mime)},
+            )
+        if resp.status_code == 401:
+            raise RuntimeError("manju.my API Key 鉴权失败 (401)，请检查密钥是否正确。")
+        if resp.status_code >= 400:
+            raise RuntimeError(f"manju.my 上传参考{kind}失败 ({resp.status_code}): {resp.text[:240]}")
+        body = resp.json()
+        url = (body.get("data") or {}).get("url") if isinstance(body.get("data"), dict) else body.get("url")
+        if not url:
+            raise RuntimeError(f"manju.my 上传参考{kind}未返回 URL: {body}")
+        return str(url)
+
+    async def generate_video(self, req: VideoGenRequest) -> Path:
+        api_key = _resolve_manju_api_key(self.provider.api_key)
+        if not api_key:
+            raise ValueError("请先在「模型与 API」中为 manju.my 通道填入 API Key (sk-...)。")
+
+        base = (self.provider.base_url or "https://manju.my").rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        model = (self.provider.model_name or "seedance-2.5").strip()
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "MK-Drama-Studio/1.0",
+        }
+
+        supports_audio = model != "seedance-2.0-fast"
+        max_images = 9 if model == "seedance-2.0-fast" else (50 if model == "happywan" else 30)
+
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
+            # 1. Upload lossless reference images
+            image_urls: list[str] = []
+            for rp in req.reference_paths[:max_images]:
+                p = Path(rp)
+                if p.is_file():
+                    image_urls.append(await self._upload_media(client, base, api_key, p, "image"))
+
+            # 2. Upload lossless audio references (character voices + standalone @音频 assets)
+            audio_urls: list[str] = []
+            voice_hints: list[str] = []
+            prompt = (req.prompt or "").strip()
+            if supports_audio and req.audio_reference_paths:
+                for idx, item in enumerate(req.audio_reference_paths[:10], start=1):
+                    ap = Path(item.get("path") or "")
+                    if ap.is_file():
+                        audio_urls.append(await self._upload_media(client, base, api_key, ap, "audio"))
+                        slot_num = len(audio_urls)
+                        cname = item.get("name") or f"音频{slot_num}"
+                        if f"@音频{slot_num}" not in prompt:
+                            voice_hints.append(f"{cname}声音参考@音频{slot_num}")
+
+            # 3. Compose prompt (append explicit @音频N mapping for synced voices not already inline)
+            if voice_hints:
+                prompt = f"{prompt}\n【音频参考】{'，'.join(voice_hints)}。".strip()
+            if len(prompt) < 5:
+                prompt = f"{prompt} 电影级高清漫剧镜头画面".strip()
+
+            # Clamp duration and resolution per model spec
+            min_sec = 5 if model in ("seedance-2.5-official", "seedance-2.5-official-1080p") else 4
+            max_sec = 15 if model == "seedance-2.0-fast" else (45 if model == "happywan" else 30)
+            seconds = max(min_sec, min(max_sec, int(req.duration or 5)))
+
+            res_norm = (req.resolution or "720p").strip().lower()
+            if model == "seedance-2.5-official-1080p":
+                res_norm = "1080p"
+            elif model == "happywan":
+                res_norm = "720p" if res_norm in ("720p", "1080p") else "480p"
+            else:
+                res_norm = "720p"
+
+            ratio = (req.ratio or "9:16").strip()
+            if ratio not in ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9"):
+                ratio = "9:16"
+
+            payload: dict[str, Any] = {
+                "model": model,
+                "prompt": prompt,
+                "seconds": seconds,
+                "ratio": ratio,
+                "resolution": res_norm,
+            }
+            if image_urls:
+                payload["reference_images"] = image_urls
+            if audio_urls:
+                payload["reference_audios"] = audio_urls
+
+            # 4. Submit video task
+            submit_resp = await client.post(f"{base}/v1/videos", json=payload, headers=headers)
+            if submit_resp.status_code == 401:
+                raise RuntimeError("manju.my API Key 鉴权失败 (401)，请检查密钥。")
+            if submit_resp.status_code == 403:
+                raise RuntimeError(f"manju.my 余额不足或该模型未授权 (403): {submit_resp.text[:240]}")
+            if submit_resp.status_code in (429, 503):
+                raise RuntimeError(f"manju.my 视频通道繁忙或限流 ({submit_resp.status_code})，请稍后重试。")
+            if submit_resp.status_code >= 400:
+                raise RuntimeError(f"manju.my 提交视频任务失败 ({submit_resp.status_code}): {submit_resp.text[:300]}")
+
+            task_data = submit_resp.json()
+            task_id = task_data.get("id")
+            if not task_id:
+                raise RuntimeError(f"manju.my 未返回视频任务 ID: {task_data}")
+
+            # 5. Poll every 10 seconds until completed or failed (up to 15 min)
+            video_url: str | None = None
+            for _ in range(90):
+                await asyncio.sleep(10.0)
+                poll_resp = await client.get(
+                    f"{base}/v1/videos/{task_id}",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "User-Agent": "MK-Drama-Studio/1.0",
+                    },
+                )
+                if poll_resp.status_code >= 500:
+                    continue
+                if poll_resp.status_code >= 400:
+                    raise RuntimeError(f"manju.my 查询任务状态失败 ({poll_resp.status_code}): {poll_resp.text[:240]}")
+                pdata = poll_resp.json()
+                status = str(pdata.get("status") or "").lower()
+                if status == "completed":
+                    video_url = pdata.get("url")
+                    break
+                if status == "failed":
+                    err = pdata.get("error") or {}
+                    emsg = err.get("message") if isinstance(err, dict) else str(err)
+                    raise RuntimeError(f"manju.my 视频生成失败（费用已退回）: {emsg or pdata}")
+
+            if not video_url:
+                raise TimeoutError(f"manju.my 视频任务 {task_id} 轮询超时，请稍后到控制台查看。")
+
+            # 6. Download finished MP4 locally immediately (links expire in 15-20 min, files in 24h)
+            req.output_path.parent.mkdir(parents=True, exist_ok=True)
+            dl = await client.get(video_url, headers={"User-Agent": "MK-Drama-Studio/1.0"})
+            if dl.status_code == 403:
+                # Re-sign temporary download link via /content endpoint
+                dl = await client.get(
+                    f"{base}/v1/videos/{task_id}/content",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "User-Agent": "MK-Drama-Studio/1.0",
+                    },
+                )
+            dl.raise_for_status()
+            req.output_path.write_bytes(dl.content)
+            return req.output_path
+
+
+class DingdangVideoAdapter(BaseVideoAdapter):
+    """
+    叮当共振 (https://api.lk888.ai) 统一异步视频适配器：
+    - 支持 Seedance 2.6 / 2.5 / 2.0（满血/全能参考/按秒/按次）、海螺 H3 全能参考、万相 3.0 全能参考、可灵 Omni 等
+    - 自动将本机无损参考图与人物音色编码为 data URI 直传，并将 @图片N 自动适配为各模型要求的 @图像N / 图N 语法
+    - POST /v1/media/generate -> 轮询 GET /v1/skills/task-status?task_id=... -> 下载 MP4 落盘
+    """
+
+    async def generate_video(self, req: VideoGenRequest) -> Path:
+        api_key = _resolve_dingdang_api_key(self.provider.api_key)
+        if not api_key:
+            raise ValueError("请先在「模型与 API」中为叮当共振通道填入 API Key (sk-...)。")
+
+        base = (self.provider.base_url or "https://api.lk888.ai").rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        model = (self.provider.model_name or "seedance-2.5-anmiao-quannengcankao").strip()
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "MK-Drama-Studio/1.0",
+        }
+
+        is_seedance_26 = "seedance-2.6" in model or "seedance-2-6" in model
+        is_seedance_25 = "seedance-2.5" in model or "seedance-2-5" in model
+        is_seedance_20 = "seedance-2.0" in model or "kwvideo-v2" in model
+        is_wan3 = model.startswith("wan3.0")
+        is_hailuo = model.startswith("hailuo-") or model.startswith("minimax-")
+        is_kling = model.startswith("kling-")
+
+        if is_seedance_26:
+            max_images = 10 if "flash" in model else 30
+            max_audios = 0 if "anci" in model else (5 if "flash" in model else 10)
+            min_sec, max_sec = 4, 30
+        elif is_seedance_25:
+            max_images = 30
+            max_audios = 0 if "anci" in model else 10
+            min_sec, max_sec = 4, 30
+        elif is_seedance_20:
+            max_images = 9
+            max_audios = 0 if "anci" in model else 3
+            min_sec, max_sec = 4, 15
+        elif is_wan3:
+            max_images, max_audios = 10, 5
+            min_sec, max_sec = 2, 30
+        elif is_hailuo:
+            max_images, max_audios = 9, 3
+            min_sec, max_sec = 4, 15
+        elif is_kling:
+            max_images, max_audios = (2 if "v4.5" in model else 7), 0
+            min_sec, max_sec = (3, 45) if "v4.5" in model else (5, 15)
+        else:
+            max_images, max_audios = 10, 3
+            min_sec, max_sec = 4, 30
+
+        # Prepare local lossless images and audio references as inline data URIs (keeping total <= 26MB)
+        audio_paths: list[tuple[str, str]] = []
+        if max_audios > 0 and req.audio_reference_paths:
+            for item in req.audio_reference_paths[:max_audios]:
+                ap = str(item.get("path") or "")
+                if ap and Path(ap).is_file():
+                    audio_paths.append((ap, str(item.get("name") or "")))
+
+        audio_uris = _encode_media_batch_under_budget(
+            [p for p, _ in audio_paths], kind="audio", max_count=max_audios, total_budget_bytes=8_000_000
+        )
+        audio_used_bytes = sum((len(u) * 3) // 4 for u in audio_uris)
+        img_budget = max(8_000_000, 26_000_000 - audio_used_bytes)
+
+        use_first_last = req.generation_mode == "first_last_frame" and bool(req.first_frame_path)
+        if use_first_last:
+            fl_paths = [p for p in [req.first_frame_path, req.last_frame_path] if p and Path(p).is_file()]
+            image_uris = _encode_media_batch_under_budget(fl_paths, kind="image", max_count=2, total_budget_bytes=img_budget)
+        else:
+            image_uris = _encode_media_batch_under_budget(
+                req.reference_paths, kind="image", max_count=max_images, total_budget_bytes=img_budget
+            )
+
+        # Normalize prompt reference syntax per Dingdang model family
+        prompt = (req.prompt or "").strip()
+        if is_wan3:
+            prompt = re.sub(r"@图片(\d+)", r"图\1", prompt)
+            prompt = re.sub(r"@图像(\d+)", r"图\1", prompt)
+            prompt = re.sub(r"@音频(\d+)", r"音频\1", prompt)
+        elif is_kling:
+            prompt = re.sub(r"@图片(\d+)", r"<<<image_\1>>>", prompt)
+        else:
+            # Seedance & Hailuo use @图像N and @音频N
+            prompt = re.sub(r"@图片(\d+)", r"@图像\1", prompt)
+
+        voice_hints: list[str] = []
+        for idx in range(len(audio_uris)):
+            slot_num = idx + 1
+            cname = audio_paths[idx][1] or f"音频{slot_num}"
+            marker = f"音频{slot_num}" if (is_wan3 or is_hailuo) else f"@音频{slot_num}"
+            if marker not in prompt and f"@音频{slot_num}" not in prompt:
+                voice_hints.append(f"{cname}声音参考{marker}")
+        if voice_hints:
+            prompt = f"{prompt}\n【音频参考】{'，'.join(voice_hints)}。".strip()
+        if len(prompt) < 5:
+            prompt = f"{prompt} 电影级高清漫剧镜头画面".strip()
+
+        duration = max(min_sec, min(max_sec, int(req.duration or 5)))
+        if is_kling and "v3-omni" in model:
+            duration = 5 if duration <= 7 else (10 if duration <= 12 else 15)
+
+        ratio = (req.ratio or "9:16").strip()
+        if ratio not in ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive"):
+            ratio = "9:16"
+
+        res_raw = (req.resolution or "720P").strip().lower()
+        if res_raw not in ("480p", "720p", "768p", "1080p", "2k", "4k"):
+            res_raw = "720p"
+
+        params: dict[str, Any] = {
+            "duration": duration,
+        }
+        if is_wan3:
+            params["ratio"] = ratio
+            params["resolution"] = res_raw.upper() if res_raw in ("480p", "720p", "1080p") else "720P"
+            params["audio"] = True
+            if image_uris:
+                params["image_url"] = image_uris
+            if audio_uris:
+                params["audio_url"] = audio_uris
+        elif is_kling:
+            params["aspect_ratio"] = ratio if ratio in ("16:9", "9:16", "1:1") else "9:16"
+            if "v4.5" in model:
+                params["mode"] = "shouweizhen" if image_uris else "wensheng"
+                params["resolution"] = "1080p" if res_raw in ("1080p", "2k", "4k") else "480p"
+            else:
+                params["mode"] = "pro" if res_raw in ("1080p", "2k", "4k") else "std"
+            if image_uris:
+                params["images"] = image_uris
+        elif is_hailuo:
+            params["aspect_ratio"] = ratio
+            params["resolution"] = res_raw.upper() if res_raw in ("480p", "720p", "768p", "1080p") else "768P"
+            if use_first_last:
+                params["mode"] = "shouweizhen"
+                if image_uris:
+                    params["images"] = image_uris
+            else:
+                if "quanneng" not in model:
+                    params["mode"] = "cankaosheng"
+                if image_uris:
+                    params["image_url"] = image_uris
+            if audio_uris:
+                params["audio_url"] = audio_uris
+        else:
+            # Seedance 2.6 / 2.5 / 2.0 family
+            params["aspect_ratio"] = ratio
+            if "anci" in model:
+                params["resolution"] = "720p"
+            else:
+                params["resolution"] = "4K" if res_raw == "4k" else (res_raw if res_raw in ("480p", "720p", "1080p") else "720p")
+
+            if "quannengcankao" in model:
+                params["_quan_neng_mode"] = "quan_neng"
+            elif use_first_last:
+                params["mode"] = "shouweizhen"
+            elif "guanfang" in model or "anci" in model or "flash" in model:
+                params["mode"] = "cankaosheng"
+
+            if model == "seedance-2.0-anci" or use_first_last:
+                if image_uris:
+                    params["images"] = image_uris
+            else:
+                if image_uris:
+                    params["image_url"] = image_uris
+
+            if audio_uris:
+                params["audio_url"] = audio_uris
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": prompt,
+            "params": params,
+        }
+
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
+            submit_resp = await client.post(f"{base}/v1/media/generate", json=payload, headers=headers)
+            if submit_resp.status_code == 401:
+                raise RuntimeError("叮当共振 API Key 鉴权失败 (401)，请检查密钥。")
+            if submit_resp.status_code == 403:
+                raise RuntimeError(f"叮当共振拒绝访问 (403，请检查 IP 白名单或余额): {submit_resp.text[:240]}")
+            if submit_resp.status_code >= 400:
+                raise RuntimeError(f"叮当共振提交视频任务失败 ({submit_resp.status_code}): {submit_resp.text[:320]}")
+
+            sdata = submit_resp.json()
+            if sdata.get("code") not in (None, 200, 0):
+                raise RuntimeError(f"叮当共振提交视频任务失败：{sdata.get('msg') or sdata}")
+            inner_data = sdata.get("data") if isinstance(sdata.get("data"), dict) else {}
+            task_id = inner_data.get("task_id") or sdata.get("task_id")
+            if not task_id:
+                raise RuntimeError(f"叮当共振未返回视频 task_id: {str(sdata)[:300]}")
+
+            # Poll GET /v1/skills/task-status?task_id=... every 5s (up to ~15 min)
+            video_url: str | None = None
+            for _ in range(180):
+                await asyncio.sleep(5.0)
+                poll_resp = await client.get(
+                    f"{base}/v1/skills/task-status",
+                    params={"task_id": task_id},
+                    headers={"Authorization": f"Bearer {api_key}", "User-Agent": "MK-Drama-Studio/1.0"},
+                )
+                if poll_resp.status_code >= 500:
+                    continue
+                if poll_resp.status_code >= 400:
+                    continue
+                pdata = poll_resp.json()
+                state = str(pdata.get("state") or "").lower()
+                is_final = bool(pdata.get("is_final"))
+                if state == "success" or (is_final and state != "failed"):
+                    urls = pdata.get("result_urls") or []
+                    video_url = (urls[0] if isinstance(urls, list) and urls else None) or pdata.get("result_url")
+                    if video_url:
+                        break
+                    raise RuntimeError(f"叮当共振视频生成完成但未返回视频链接: {str(pdata)[:300]}")
+                if state == "failed" or is_final:
+                    err = pdata.get("error") or pdata.get("status") or str(pdata)[:240]
+                    raise RuntimeError(f"叮当共振视频生成失败：{err}")
+
+            if not video_url:
+                raise TimeoutError(f"叮当共振视频任务 {task_id} 轮询超时，请稍后到控制台查看。")
+
+            req.output_path.parent.mkdir(parents=True, exist_ok=True)
+            dl = await client.get(video_url, headers={"User-Agent": "MK-Drama-Studio/1.0"})
+            dl.raise_for_status()
+            req.output_path.write_bytes(dl.content)
+            return req.output_path
+
+
+class OnionCreateVideoAdapter(BaseVideoAdapter):
+    """洋葱创作 (https://ai.onioncreate.xyz) 视频生成 API 适配器"""
+
+    async def generate_video(self, req: VideoGenRequest) -> Path:
+        if not self.provider.api_key:
+            raise ValueError("请先在「模型与 API → 视频模型」中填入洋葱创作 API Key (vsk_live_...)。")
+        raise NotImplementedError(
+            f"已收到洋葱创作 API Key 并就绪（模型 {self.provider.model_name}，共携带 {len(req.reference_paths)} 张无损原图 + {len(req.audio_reference_paths)} 段人物音色参考），"
+            "还差洋葱创作 `/api-docs` 里的提交任务/轮询端点字段。请将登录后的接口文档复制给助手，补齐后即可真实出片！"
+        )
+
+
+class CustomAsyncVideoAdapter(BaseVideoAdapter):
+    async def generate_video(self, req: VideoGenRequest) -> Path:
+        raise NotImplementedError(
+            f"自定义视频接口 [{self.provider.name}] 尚未绑定厂商协议代码。"
+            f"请把便宜视频 API 文档发给助手，将在 backend/app/adapters/registry.py 中快速接入。"
+        )
+
+
+# =========================
+# 4. TTS Adapters
+# =========================
+
+
+class MockTTSAdapter(BaseTTSAdapter):
+    async def generate_voice(self, req: TTSGenRequest) -> Path:
+        await asyncio.sleep(0.4)
+        return render_mock_audio(req.output_path, f"{req.voice_description}-{req.text}")
+
+
+class CustomTTSAdapter(BaseTTSAdapter):
+    async def generate_voice(self, req: TTSGenRequest) -> Path:
+        raise NotImplementedError(
+            f"自定义音色/TTS 接口 [{self.provider.name}] 尚未绑定厂商协议代码，可先切回 Mock 音色模型体验。"
+        )
+
+
+# =========================
+# Factory Resolvers
+# =========================
+
+
+def get_llm_adapter(provider_id: str | None = None) -> tuple[BaseLLMAdapter, ProviderConfig]:
+    cfg = load_provider_config("llm", provider_id)
+    if cfg.protocol == "openai_compatible":
+        return OpenAICompatibleLLMAdapter(cfg), cfg
+    if cfg.protocol == "google_gemini":
+        return GoogleGeminiAPIAdapter(cfg), cfg
+    if cfg.protocol == "gemini_cli":
+        return GeminiCLIAdapter(cfg), cfg
+    return MockLLMAdapter(cfg), cfg
+
+
+def get_image_adapter(provider_id: str | None = None) -> tuple[BaseImageAdapter, ProviderConfig]:
+    cfg = load_provider_config("image", provider_id)
+    if cfg.protocol == "dingdang_image":
+        return DingdangImageAdapter(cfg), cfg
+    if cfg.protocol == "manju_image":
+        return ManjuImageAdapter(cfg), cfg
+    if cfg.protocol == "zzai_image":
+        return ZZAIImageAdapter(cfg), cfg
+    if cfg.protocol == "openai_image_compatible":
+        return OpenAICompatibleImageAdapter(cfg), cfg
+    return MockImageAdapter(cfg), cfg
+
+
+def get_video_adapter(provider_id: str | None = None) -> tuple[BaseVideoAdapter, ProviderConfig]:
+    cfg = load_provider_config("video", provider_id)
+    if cfg.protocol == "dingdang_video":
+        return DingdangVideoAdapter(cfg), cfg
+    if cfg.protocol == "manju_video":
+        return ManjuVideoAdapter(cfg), cfg
+    if cfg.protocol == "onion_create":
+        return OnionCreateVideoAdapter(cfg), cfg
+    if cfg.protocol == "custom_async_http":
+        return CustomAsyncVideoAdapter(cfg), cfg
+    return MockVideoAdapter(cfg), cfg
+
+
+def get_tts_adapter(provider_id: str | None = None) -> tuple[BaseTTSAdapter, ProviderConfig]:
+    cfg = load_provider_config("tts", provider_id)
+    if cfg.protocol == "custom_http":
+        return CustomTTSAdapter(cfg), cfg
+    return MockTTSAdapter(cfg), cfg
