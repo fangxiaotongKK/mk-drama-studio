@@ -1,4 +1,4 @@
-import { ImageIcon, RotateCcw, Trash2, Volume2, X } from 'lucide-react'
+import { ImageIcon, RotateCcw, Search, Trash2, Volume2, X } from 'lucide-react'
 import React, {
   forwardRef,
   useCallback,
@@ -8,6 +8,7 @@ import React, {
   useRef,
   useState,
 } from 'react'
+import { createPortal } from 'react-dom'
 import type { Asset } from '../types'
 
 export interface RichPromptEditorHandle {
@@ -26,6 +27,7 @@ interface RichPromptEditorProps {
   onExcludedVoiceAssetIdsChange?: (ids: string[]) => void
   placeholder?: string
   className?: string
+  editorClassName?: string
 }
 
 const TOKEN_RE = /\[\[asset:([^|\]]+)\|([^\]]+)\]\]/g
@@ -37,6 +39,7 @@ const CAT_LABEL: Record<string, string> = {
   prop: '道具',
   material: '截帧',
   audio: '音频',
+  undefined: '未定义',
 }
 
 export function extractAssetIdsFromPrompt(text: string): string[] {
@@ -216,6 +219,7 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
       onExcludedVoiceAssetIdsChange,
       placeholder,
       className = '',
+      editorClassName = '',
     },
     ref,
   ) {
@@ -246,14 +250,17 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
       left: number
     } | null>(null)
 
-    // @ mention dropdown state
+    // @ mention dropdown state (fixed viewport coordinates so it never clips inside modals)
     const [mentionOpen, setMentionOpen] = useState(false)
     const [mentionQuery, setMentionQuery] = useState('')
+    const [mentionSearch, setMentionSearch] = useState('')
     const [mentionPos, setMentionPos] = useState<{ top: number; left: number }>({
-      top: 40,
-      left: 16,
+      top: 120,
+      left: 40,
     })
     const [mentionIndex, setMentionIndex] = useState(0)
+    const mentionPopoverRef = useRef<HTMLDivElement | null>(null)
+    const mentionSearchInputRef = useRef<HTMLInputElement | null>(null)
 
     // Hover lossless preview state (auto-positioned above or below chip, NEVER blocking × button)
     const [hoverPreview, setHoverPreview] = useState<{
@@ -312,6 +319,24 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
       return () => window.removeEventListener('mousedown', onDown)
     }, [voicePopover])
 
+    // Close @ mention dropdown on outside click (while allowing clicks inside search input & list)
+    useEffect(() => {
+      if (!mentionOpen) return
+      const onDown = (e: MouseEvent) => {
+        const target = e.target as Node | null
+        if (
+          mentionPopoverRef.current?.contains(target) ||
+          editorRef.current?.contains(target)
+        ) {
+          return
+        }
+        setMentionOpen(false)
+        setMentionSearch('')
+      }
+      window.addEventListener('mousedown', onDown)
+      return () => window.removeEventListener('mousedown', onDown)
+    }, [mentionOpen])
+
     const emitChange = useCallback(() => {
       const el = editorRef.current
       if (!el) return
@@ -331,7 +356,7 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
     }
 
     const filteredAssets = useMemo(() => {
-      const q = mentionQuery.trim().toLowerCase()
+      const q = (mentionSearch.trim() || mentionQuery.trim()).toLowerCase()
       const baseList = mentionAssets ?? assets
       const pool = showSyncedVoices ? baseList : baseList.filter((a) => a.category !== 'audio')
       const sorted = [...pool].sort((a, b) => {
@@ -345,36 +370,47 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
           a.name.toLowerCase().includes(q) ||
           (CAT_LABEL[a.category] || '').includes(q),
       )
-    }, [assets, mentionAssets, mentionQuery, showSyncedVoices])
+    }, [assets, mentionAssets, mentionQuery, mentionSearch, showSyncedVoices])
 
     const checkMentionTrigger = () => {
       const sel = window.getSelection()
       const el = editorRef.current
-      const container = containerRef.current
-      if (!sel || !el || !container || sel.rangeCount === 0) {
+      if (!sel || !el || sel.rangeCount === 0) {
         setMentionOpen(false)
+        setMentionSearch('')
         return
       }
       const range = sel.getRangeAt(0)
       if (!range.collapsed || !el.contains(range.startContainer)) {
         setMentionOpen(false)
+        setMentionSearch('')
         return
       }
       if (range.startContainer.nodeType !== Node.TEXT_NODE) {
         setMentionOpen(false)
+        setMentionSearch('')
         return
       }
       const textBefore = (range.startContainer.textContent || '').slice(0, range.startOffset)
       const match = textBefore.match(/@([^\s@\n]{0,20})$/)
       if (!match) {
         setMentionOpen(false)
+        setMentionSearch('')
         return
       }
       const rect = range.getBoundingClientRect()
-      const cRect = container.getBoundingClientRect()
-      const left = Math.max(8, Math.min(cRect.width - 280, rect.left - cRect.left))
-      const top = Math.max(8, Math.min(cRect.height - 40, rect.bottom - cRect.top + 6))
+      const dropdownW = 320
+      const dropdownH = 320
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const left = Math.max(12, Math.min(vw - dropdownW - 12, rect.left))
+      const spaceBelow = vh - rect.bottom - 12
+      const top =
+        spaceBelow >= dropdownH
+          ? rect.bottom + 6
+          : Math.max(12, Math.min(vh - dropdownH - 12, rect.top - dropdownH - 6))
       setMentionQuery(match[1] || '')
+      if (!mentionOpen) setMentionSearch('')
       setMentionPos({ top, left })
       setMentionIndex(0)
       setMentionOpen(true)
@@ -384,14 +420,15 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
       (asset: Asset, replaceAtTrigger = false) => {
         const el = editorRef.current
         if (!el) return
+        const wasFocused = document.activeElement === el
         el.focus()
 
         const sel = window.getSelection()
         let range: Range | null = null
-        if (sel && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+        if (wasFocused && sel && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).commonAncestorContainer)) {
           range = sel.getRangeAt(0)
         } else if (savedRangeRef.current && el.contains(savedRangeRef.current.commonAncestorContainer)) {
-          range = savedRangeRef.current
+          range = savedRangeRef.current.cloneRange()
           sel?.removeAllRanges()
           sel?.addRange(range)
         }
@@ -437,6 +474,7 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
 
         setMentionOpen(false)
         setMentionQuery('')
+        setMentionSearch('')
         emitChange()
       },
       [emitChange, showSyncedVoices, excludedVoiceSet],
@@ -701,7 +739,7 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
             placeholder ||
             '输入分镜画面与动作提示词；按 @ 键弹出资产列表，或点击左侧资产卡片直接插入无损参考图...'
           }
-          className="studio-input flex-1 min-h-[260px] overflow-y-auto whitespace-pre-wrap break-words font-mono text-[13px] leading-8 empty:before:content-[attr(data-placeholder)] empty:before:text-[var(--text-muted)]"
+          className={`studio-input flex-1 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[13px] leading-8 empty:before:content-[attr(data-placeholder)] empty:before:text-[var(--text-muted)] ${editorClassName || 'min-h-[260px]'}`}
         />
 
         {/* Minimal Word Count Only (No Bottom Reminder Clutter) */}
@@ -818,22 +856,76 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
           </div>
         )}
 
-        {/* Vertical @ Mention Asset Picker Dropdown */}
-        {mentionOpen && (
-          <div
-            style={{
-              top: mentionPos.top,
-              left: mentionPos.left,
-              backgroundColor: 'var(--bg-elevated)',
-              boxShadow: 'var(--shadow-modal)',
-            }}
-            className="absolute z-50 w-72 overflow-hidden rounded-2xl border border-[var(--hairline)] backdrop-blur-xl"
-          >
-            <div className="flex items-center justify-between border-b border-[var(--hairline)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
-              <span>{showSyncedVoices ? '选择引用资产或音频' : '选择引用资产（无损原图）'}</span>
-              <span>{filteredAssets.length} 项</span>
+        {/* Vertical @ Mention Asset Picker Dropdown (Portal to body: never clipped by modals + Filename Search) */}
+        {mentionOpen &&
+          createPortal(
+            <div
+              ref={mentionPopoverRef}
+              style={{
+                top: mentionPos.top,
+                left: mentionPos.left,
+                backgroundColor: 'var(--bg-elevated)',
+                boxShadow: 'var(--shadow-modal)',
+              }}
+              className="fixed z-[120] w-80 overflow-hidden rounded-2xl border border-[var(--hairline)] backdrop-blur-xl"
+            >
+            <div className="border-b border-[var(--hairline)] px-2.5 py-2 space-y-1.5">
+              <div className="flex items-center justify-between px-0.5 text-[11px] text-[var(--text-muted)]">
+                <span>{showSyncedVoices ? '选择引用资产或音频' : '选择引用资产（无损原图）'}</span>
+                <span>{filteredAssets.length} 项</span>
+              </div>
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                <input
+                  ref={mentionSearchInputRef}
+                  type="text"
+                  value={mentionSearch}
+                  onChange={(e) => {
+                    setMentionSearch(e.target.value)
+                    setMentionIndex(0)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault()
+                      if (filteredAssets.length > 0) {
+                        setMentionIndex((i) => (i + 1) % filteredAssets.length)
+                      }
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault()
+                      if (filteredAssets.length > 0) {
+                        setMentionIndex((i) => (i - 1 + filteredAssets.length) % filteredAssets.length)
+                      }
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault()
+                      const target = filteredAssets[mentionIndex]
+                      if (target) insertAssetAtCaret(target, true)
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setMentionOpen(false)
+                      setMentionSearch('')
+                      editorRef.current?.focus()
+                    }
+                  }}
+                  placeholder="按文件名搜索..."
+                  className="studio-input py-1.5 pl-8 pr-7 text-xs"
+                />
+                {mentionSearch && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMentionSearch('')
+                      setMentionIndex(0)
+                      mentionSearchInputRef.current?.focus()
+                    }}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    title="清空搜索"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="max-h-64 overflow-y-auto p-1.5 space-y-0.5">
+            <div className="max-h-60 overflow-y-auto p-1.5 space-y-0.5">
               {filteredAssets.length === 0 ? (
                 <div className="py-6 text-center text-xs text-[var(--text-muted)]">
                   没有匹配的资产
@@ -843,6 +935,7 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
                   <button
                     key={a.id}
                     type="button"
+                    title={a.name}
                     onMouseDown={(e) => {
                       e.preventDefault()
                       insertAssetAtCaret(a, true)
@@ -888,8 +981,9 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
                 ))
               )}
             </div>
-          </div>
-        )}
+          </div>,
+            document.body,
+          )}
       </div>
     )
   },

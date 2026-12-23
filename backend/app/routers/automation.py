@@ -6,14 +6,19 @@
 """
 
 import json
+import os
 import re
+import shutil
 import uuid
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from ..config import EXPORTS_DIR
 from ..database import db_session, dumps, loads, now_iso
+from ..services.media_service import sanitize_filename
 from ..services.prompt_rules import (
     DEFAULT_STORYBOARD_RULES,
     build_character_prompt,
@@ -1026,9 +1031,10 @@ def export_slate_prep(project_id: str, body: SlatePrepRequest):
 {_fmt_lines(ep_props, '本集暂无关键道具')}
 
 【与 MK 短剧工坊衔接约定】
-1. 本集正式入画引用资产时，请直接使用上方清单里的精确 `@资产名`（工坊会自动将其转为无损原图与人物音色芯片）。
-2. 严守画外防误召回铁律：单人/局部镜头提及画外未入画角色时，绝不在其名字前加 `@`。
-3. 如我后续发你带彩色人名标签的「站位截帧图」，请将其作为 `@站位参考图` 仅在开/结尾 1 秒辅助帧引用，严禁把名字标签画进正片。
+1. 我会随本消息一并上传本集的人物 / 场景 / 道具资产图（每张图片的文件名与上方 `@资产名` 一一对应），**请你务必以图片中的真实空间布局、门窗家具位置、光影方向、人物外貌与服装细节为准来提取微型地标、建立连戏 Bible 并安排机位与人物站位**。
+2. 本集正式入画引用资产时，请直接使用上方清单里的精确 `@资产名`（工坊会自动将其转为无损原图与人物音色芯片）。
+3. 严守画外防误召回铁律：单人/局部镜头提及画外未入画角色时，绝不在其名字前加 `@`。
+4. 如我后续发你带彩色人名标签的「站位截帧图」，请将其作为 `@站位参考图` 仅在开/结尾 1 秒辅助帧引用，严禁把名字标签画进正片。
 
 【第{ep_num}集 完整剧本】
 {(ep['script_content'] or '').strip()}
@@ -1045,7 +1051,84 @@ def export_slate_prep(project_id: str, body: SlatePrepRequest):
             "scene": len(ep_scenes),
             "prop": len(ep_props),
         },
+        "ready_image_count": sum(
+            1 for a in (ep_chars + ep_scenes + ep_props) if a["image_path"] and Path(a["image_path"]).is_file()
+        ),
         "char_count": len(prompt),
+    }
+
+
+class OpenEpisodeAssetsFolderRequest(BaseModel):
+    episode_id: str
+    open_folder: bool = True
+
+
+@router.post("/bridge/open-episode-assets-folder")
+def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderRequest):
+    """Copy all ready images of this episode into a clean folder named by exact @AssetName and open Explorer."""
+    with db_session() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        ep = conn.execute(
+            "SELECT * FROM episodes WHERE id = ? AND project_id = ? AND deleted_at IS NULL",
+            (body.episode_id, project_id),
+        ).fetchone()
+        if not ep:
+            raise HTTPException(status_code=404, detail="分集不存在")
+        all_assets = conn.execute(
+            "SELECT * FROM assets WHERE project_id = ? AND category IN ('scene', 'character', 'prop') ORDER BY category ASC, created_at ASC",
+            (project_id,),
+        ).fetchall()
+
+    ep_num = int(ep["episode_number"])
+    matched = [
+        a
+        for a in all_assets
+        if _asset_matches_episode(a, ep_num) and a["image_path"] and Path(a["image_path"]).is_file()
+    ]
+    if not matched:
+        raise HTTPException(status_code=400, detail=f"第{ep_num}集暂无已出图的资产，请先在资产库生成或上传本集的场景/人物图。")
+
+    proj_slug = sanitize_filename(proj["name"] or project_id)[:24]
+    out_dir = EXPORTS_DIR / f"{proj_slug}_第{ep_num}集_发给Gemini看图"
+    if out_dir.exists():
+        shutil.rmtree(out_dir, ignore_errors=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    exported_files: list[str] = []
+    used_names: set[str] = set()
+    # Order: scenes first, then characters, then props
+    cat_order = {"scene": 0, "character": 1, "prop": 2}
+    matched.sort(key=lambda r: (cat_order.get(r["category"], 9), r["created_at"] or ""))
+
+    for a in matched:
+        src = Path(a["image_path"])
+        ext = src.suffix.lower() or ".png"
+        stem = sanitize_filename(a["name"] or a["id"])
+        fname = f"{stem}{ext}"
+        idx = 2
+        while fname.lower() in used_names:
+            fname = f"{stem}_{idx}{ext}"
+            idx += 1
+        used_names.add(fname.lower())
+        shutil.copy2(src, out_dir / fname)
+        exported_files.append(fname)
+
+    opened = False
+    if body.open_folder and os.name == "nt":
+        try:
+            os.startfile(str(out_dir))
+            opened = True
+        except Exception:
+            opened = False
+
+    return {
+        "ok": True,
+        "count": len(exported_files),
+        "folder_path": str(out_dir),
+        "files": exported_files,
+        "opened": opened,
     }
 
 

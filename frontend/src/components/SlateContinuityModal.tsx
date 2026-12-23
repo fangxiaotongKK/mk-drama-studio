@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FileText,
   Film,
+  FolderOpen,
   Loader2,
   Sparkles,
 } from 'lucide-react'
@@ -64,9 +65,11 @@ export function SlateContinuityModal({
   const [prepPrompt, setPrepPrompt] = useState('')
   const [prepMeta, setPrepMeta] = useState<{
     asset_counts: { character: number; scene: number; prop: number }
+    ready_image_count?: number
     char_count: number
   } | null>(null)
   const [prepLoading, setPrepLoading] = useState(false)
+  const [openingAssetsDir, setOpeningAssetsDir] = useState(false)
   const [copiedPrep, setCopiedPrep] = useState(false)
 
   // Import tab state
@@ -103,7 +106,11 @@ export function SlateContinuityModal({
       .then((res) => {
         if (cancelled) return
         setPrepPrompt(res.prompt)
-        setPrepMeta({ asset_counts: res.asset_counts, char_count: res.char_count })
+        setPrepMeta({
+          asset_counts: res.asset_counts,
+          ready_image_count: res.ready_image_count,
+          char_count: res.char_count,
+        })
       })
       .catch((e: any) => {
         if (!cancelled) notify(e.message || '生成开拍备料包失败', 'error')
@@ -143,6 +150,22 @@ export function SlateContinuityModal({
       window.setTimeout(() => setCopiedPrep(false), 2500)
     } catch {
       notify('复制失败，请手动全选复制', 'error')
+    }
+  }
+
+  const handleOpenEpisodeAssets = async () => {
+    if (!projectId || !episode?.id) return
+    setOpeningAssetsDir(true)
+    try {
+      const res = await api.openEpisodeAssetsFolder(projectId, episode.id)
+      notify(
+        `已整理本集 ${res.count} 张资产图并打开文件夹（Ctrl+A 拖进 Gemini 对话框即可看图排分镜）`,
+        'success',
+      )
+    } catch (e: any) {
+      notify(e.message || '打开本集资产图文件夹失败', 'error')
+    } finally {
+      setOpeningAssetsDir(false)
     }
   }
 
@@ -201,10 +224,20 @@ export function SlateContinuityModal({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setTab('import')}
+                onClick={handleOpenEpisodeAssets}
+                disabled={openingAssetsDir || (prepMeta?.ready_image_count ?? 1) === 0}
                 className="studio-btn text-xs"
+                title="自动将本集已出图的场景/人物/道具按 @资产名 整理到一个文件夹并打开，方便 Ctrl+A 拖进 Gemini 看图"
               >
-                去粘贴单条母带 →
+                {openingAssetsDir ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                ) : (
+                  <FolderOpen className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                )}
+                打开本集资产图
+                {typeof prepMeta?.ready_image_count === 'number'
+                  ? ` (${prepMeta.ready_image_count}张)`
+                  : ''}
               </button>
               <button
                 type="button"
@@ -218,7 +251,7 @@ export function SlateContinuityModal({
                   </>
                 ) : (
                   <>
-                    <Copy className="h-3.5 w-3.5" /> 一键复制本集备料包
+                    <Copy className="h-3.5 w-3.5" /> 复制本集备料包
                   </>
                 )}
               </button>
@@ -378,9 +411,7 @@ export function SlateContinuityModal({
             </div>
 
             <div className="rounded-xl bg-[var(--bg-subtle)]/65 px-3 py-2 text-[11px] text-[var(--text-secondary)] leading-relaxed">
-              接戏闭环：把 <code className="font-mono text-[var(--text-primary)]">竖版视频分镜 V4.4.20.md</code>{' '}
-              传进你的 Gemini Gem 知识库 → 发这份备料包走完 Phase 1/2 → 每出一条视频后点工坊的{' '}
-              <strong>「截帧自动标人」</strong> 下载 PNG 拖进 Gemini 发 <strong>继续</strong>，即可连续出下一条母带。
+              开拍步骤：点右下角 <strong>「打开本集资产图」</strong> 把本集场景/人物/道具图 <kbd className="font-mono">Ctrl+A</kbd> 拖进 Gemini 对话框 → 粘贴 <strong>备料包</strong> 让它看图提取真实地标与连戏 Bible → 每条视频出片后点 <strong>「截帧自动标人」</strong> 下载 PNG 拖回 Gemini 发 <strong>继续</strong> 即可接戏。
             </div>
           </div>
         ) : (

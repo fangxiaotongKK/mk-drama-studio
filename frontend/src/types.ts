@@ -87,7 +87,7 @@ export interface VoiceConfig {
 export interface Asset {
   id: string
   project_id: string
-  category: 'character' | 'scene' | 'prop' | 'material' | 'audio'
+  category: 'character' | 'scene' | 'prop' | 'material' | 'audio' | 'undefined'
   parent_id?: string | null
   name: string
   role_type?: string | null

@@ -1,6 +1,7 @@
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
@@ -39,6 +40,29 @@ import { useStudio } from '../context/StudioContext'
 import type { Asset, AssetVersion, CatalogModelItem, Episode, Project } from '../types'
 
 type CategoryTab = 'character' | 'scene' | 'prop'
+
+function getAssetEntityKey(asset: Pick<Asset, 'category' | 'name'>): string {
+  const raw = (asset.name || '').trim()
+  if (!raw) return ''
+  if (asset.category === 'character') {
+    const stripped = raw.replace(/^(?:人物|角色|群像)[_\-\s·]+/, '')
+    const base = stripped.split(/[_\-·（(\s]/)[0]?.trim() || stripped
+    return base.toLowerCase()
+  }
+  if (asset.category === 'scene') {
+    let stripped = raw.replace(/^场景[_\-\s·]+/, '')
+    stripped = stripped.replace(/^第[\d+\-,、~～]+集[_\-\s·]+/, '')
+    const base = stripped.split(/[_\-·（(\s]/)[0]?.trim() || stripped
+    return base.toLowerCase()
+  }
+  if (asset.category === 'prop') {
+    let stripped = raw.replace(/^道具[_\-\s·]+/, '')
+    stripped = stripped.replace(/^第[\d+\-,、~～]+集[_\-\s·]+/, '')
+    const base = stripped.split(/[_\-·（(\s]/)[0]?.trim() || stripped
+    return base.toLowerCase()
+  }
+  return raw.toLowerCase()
+}
 
 const WASH_PRESETS: Array<{ id: string; label: string; prompt: string }> = [
   {
@@ -103,7 +127,6 @@ export function AssetsPage() {
   const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({})
 
   const returnTo = searchParams.get('returnTo') || ''
-  const sourceEpisodeNum = searchParams.get('episode') ? Number(searchParams.get('episode')) : null
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(
     searchParams.get('assetId') || null,
   )
@@ -114,7 +137,7 @@ export function AssetsPage() {
   const [detailRes, setDetailRes] = useState('2K')
   const [detailRatio, setDetailRatio] = useState('auto')
   const [detailQuality, setDetailQuality] = useState('标准画质')
-  const [refTab, setRefTab] = useState<'episode' | 'upload'>('episode')
+  const [refTab, setRefTab] = useState<'peers' | 'upload'>('peers')
   const detailEditorRef = useRef<RichPromptEditorHandle | null>(null)
   const [promptSaveState, setPromptSaveState] = useState<'idle' | 'saving' | 'saved'>('idle')
   const savedDetailPromptRef = useRef<string>('')
@@ -127,6 +150,9 @@ export function AssetsPage() {
   const [newDesc, setNewDesc] = useState('')
   const [newEpTags, setNewEpTags] = useState<number[]>([1])
   const [newVoiceDesc, setNewVoiceDesc] = useState('')
+  const [newImageFile, setNewImageFile] = useState<File | null>(null)
+  const [newImagePreview, setNewImagePreview] = useState<string | null>(null)
+  const [creatingAsset, setCreatingAsset] = useState(false)
 
   const [voiceAsset, setVoiceAsset] = useState<Asset | null>(null)
   const [voiceName, setVoiceName] = useState('')
@@ -153,6 +179,9 @@ export function AssetsPage() {
   const [batchSelectedIds, setBatchSelectedIds] = useState<string[]>([])
   const [inspectingVersion, setInspectingVersion] = useState<AssetVersion | null>(null)
   const [lightbox, setLightbox] = useState<{ src: string; title: string } | null>(null)
+  const [renamingAsset, setRenamingAsset] = useState<Asset | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [renameSaving, setRenameSaving] = useState(false)
 
   const activeTaskByAssetId = useMemo(() => {
     const m = new Map<string, (typeof tasks)[number]>()
@@ -255,7 +284,9 @@ export function AssetsPage() {
     }
   }, [draftAssetId, detailPrompt, selectedAsset?.id, projectId])
 
-  const nonMaterialAssets = assets.filter((a) => a.category !== 'material' && a.category !== 'audio')
+  const nonMaterialAssets = assets.filter(
+    (a) => a.category !== 'material' && a.category !== 'audio' && a.category !== 'undefined',
+  )
   const countByCat = (cat: CategoryTab) => {
     const list = nonMaterialAssets.filter((a) => a.category === cat)
     return { ready: list.filter((a) => a.status === 'ready').length, total: list.length }
@@ -306,12 +337,16 @@ export function AssetsPage() {
     setNewDesc('')
     setNewEpTags(defaultEps)
     setNewVoiceDesc('')
+    if (newImagePreview) URL.revokeObjectURL(newImagePreview)
+    setNewImageFile(null)
+    setNewImagePreview(null)
     setShowCreateModal(true)
   }
 
   const handleCreateAsset = async (e?: React.FormEvent) => {
     e?.preventDefault()
-    if (!projectId || !newName.trim()) return
+    if (!projectId || !newName.trim() || creatingAsset) return
+    setCreatingAsset(true)
     try {
       const created = await api.createAsset(projectId, {
         category: tab,
@@ -322,14 +357,25 @@ export function AssetsPage() {
         episode_tags: newEpTags,
         voice_description: newVoiceDesc,
       })
+      if (newImageFile) {
+        await api.uploadAssetImage(projectId, created.id, newImageFile)
+      }
       setShowCreateModal(false)
+      if (newImagePreview) URL.revokeObjectURL(newImagePreview)
+      setNewImageFile(null)
+      setNewImagePreview(null)
       if (createParentId) {
         setExpandedParents((prev) => ({ ...prev, [createParentId]: true }))
       }
       await loadData()
-      notify(`已新增「${created.name}」`, 'success')
+      notify(
+        newImageFile ? `已新增「${created.name}」并上传图片` : `已新增「${created.name}」`,
+        'success',
+      )
     } catch (err: any) {
       notify(err.message, 'error')
+    } finally {
+      setCreatingAsset(false)
     }
   }
 
@@ -557,9 +603,18 @@ export function AssetsPage() {
               <button onClick={() => setSelectedAssetId(null)} className="studio-btn text-xs">
                 <ArrowLeft className="h-3.5 w-3.5" /> 资产库
               </button>
-              <span className="text-sm font-semibold text-[var(--text-primary)]">
-                {selectedAsset.name}
-              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setRenamingAsset(selectedAsset)
+                  setRenameDraft(selectedAsset.name)
+                }}
+                title={`${selectedAsset.name}（点击查看完整名称或修改）`}
+                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-sm font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--accent-text)] transition cursor-pointer"
+              >
+                <span>{selectedAsset.name}</span>
+                <Pencil className="h-3 w-3 opacity-60" />
+              </button>
               <span className="pill-badge">{selectedAsset.parent_id ? '子形态' : '主形象'}</span>
               {selectedAsset.category === 'character' && (
                 <button onClick={() => handleOpenVoice(selectedAsset)} className="studio-btn text-xs">
@@ -717,10 +772,18 @@ export function AssetsPage() {
                     {detailFamily.map((item) => {
                       const itemGenerating = isAssetGenerating(item)
                       return (
-                        <button
+                        <div
                           key={item.id}
                           onClick={() => setSelectedAssetId(item.id)}
-                          className={`flex w-28 shrink-0 flex-col overflow-hidden rounded-xl text-left transition ${
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              setSelectedAssetId(item.id)
+                            }
+                          }}
+                          className={`flex w-28 shrink-0 flex-col overflow-hidden rounded-xl text-left transition cursor-pointer ${
                             item.id === selectedAsset.id
                               ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]'
                               : 'bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)]'
@@ -749,10 +812,19 @@ export function AssetsPage() {
                               </span>
                             )}
                           </div>
-                          <div className="truncate px-2 py-1.5 text-[11px] font-medium text-[var(--text-primary)]">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setRenamingAsset(item)
+                              setRenameDraft(item.name)
+                            }}
+                            title={`${item.name}（点击查看完整名称或修改）`}
+                            className="block w-full truncate px-2 py-1.5 text-left text-[11px] font-medium text-[var(--text-primary)] hover:bg-black/5 hover:text-[var(--accent-text)] transition cursor-pointer"
+                          >
                             {item.name}
-                          </div>
-                        </button>
+                          </button>
+                        </div>
                       )
                     })}
                   </div>
@@ -889,135 +961,232 @@ export function AssetsPage() {
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">生成参数</h3>
               </div>
 
-              {/* 2-Category Multi-Reference Picker: 本集资产 / 本地上传 */}
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="inline-flex rounded-xl bg-[var(--bg-subtle)] p-1 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setRefTab('episode')}
-                      className={`rounded-lg px-2.5 py-1 font-medium transition ${
-                        refTab === 'episode'
-                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                          : 'text-[var(--text-secondary)]'
-                      }`}
-                    >
-                      {sourceEpisodeNum ? `第${sourceEpisodeNum}集资产` : '本集资产'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRefTab('upload')}
-                      className={`rounded-lg px-2.5 py-1 font-medium transition ${
-                        refTab === 'upload'
-                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                          : 'text-[var(--text-secondary)]'
-                      }`}
-                    >
-                      本地上传
-                    </button>
-                  </div>
-
-                  {refTab === 'upload' && (
-                    <label className="studio-btn cursor-pointer px-2.5 py-1 text-[11px]">
-                      <Upload className="h-3 w-3 text-[var(--accent)]" /> 上传参考图
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={async (e) => {
-                          const f = e.target.files?.[0]
-                          if (!f || !projectId) return
-                          try {
-                            const created = await api.uploadMaterial(projectId, f, f.name, 'material')
-                            await loadData()
-                            detailEditorRef.current?.insertAsset(created)
-                            notify(`已上传并引用：${created.name}`, 'success')
-                          } catch (err: any) {
-                            notify(err.message, 'error')
-                          }
-                        }}
-                      />
-                    </label>
-                  )}
-                </div>
-
-                {(() => {
-                  const epCandidates = assets.filter((a) => {
-                    if (!a.image_url || a.id === selectedAsset.id || a.category === 'material')
+              {/* 2-Category Multi-Reference & Fast-Switch Picker: 同实体其他形态 / 本地上传 */}
+              {(() => {
+                const selectedRootId = selectedAsset.parent_id || selectedAsset.id
+                const selectedEntityKey = getAssetEntityKey(selectedAsset)
+                const peerCandidates = assets
+                  .filter((a) => {
+                    if (a.id === selectedAsset.id || a.category !== selectedAsset.category) {
                       return false
-                    if (sourceEpisodeNum) {
-                      return a.episode_tags.length === 0 || a.episode_tags.includes(sourceEpisodeNum)
                     }
-                    return true
+                    const sameFamily = (a.parent_id || a.id) === selectedRootId
+                    const sameEntity =
+                      Boolean(selectedEntityKey) && getAssetEntityKey(a) === selectedEntityKey
+                    return sameFamily || sameEntity
                   })
-                  const uploadCandidates = assets.filter(
-                    (a) => a.category === 'material' && Boolean(a.image_url),
-                  )
-                  const list = refTab === 'episode' ? epCandidates : uploadCandidates
-                  return (
-                    <div className="card-subtle max-h-36 overflow-y-auto p-2">
+                  .sort((a, b) => {
+                    const rank = (item: Asset) =>
+                      item.image_url ? 0 : isAssetGenerating(item) ? 1 : 2
+                    const diff = rank(a) - rank(b)
+                    if (diff !== 0) return diff
+                    return a.name.localeCompare(b.name, 'zh-CN')
+                  })
+                const uploadCandidates = assets.filter(
+                  (a) => a.category === 'material' && Boolean(a.image_url),
+                )
+                const peerTabLabel =
+                  selectedAsset.category === 'character'
+                    ? '同人物服装'
+                    : selectedAsset.category === 'scene'
+                      ? '同场景形态'
+                      : '同道具形态'
+                const peerEmptyText =
+                  selectedAsset.category === 'character'
+                    ? '该人物暂无其他服装（可在左下角新增子角色）'
+                    : selectedAsset.category === 'scene'
+                      ? '该场景暂无其他形态（可在左下角新增子场景）'
+                      : '该道具暂无其他形态（可在左下角新增子道具）'
+                const list = refTab === 'peers' ? peerCandidates : uploadCandidates
+
+                return (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="inline-flex rounded-xl bg-[var(--bg-subtle)] p-1 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setRefTab('peers')}
+                          className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                            refTab === 'peers'
+                              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                              : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {peerTabLabel}
+                          {peerCandidates.length > 0 ? ` · ${peerCandidates.length}` : ''}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRefTab('upload')}
+                          className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                            refTab === 'upload'
+                              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                              : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          本地上传
+                          {uploadCandidates.length > 0 ? ` · ${uploadCandidates.length}` : ''}
+                        </button>
+                      </div>
+
+                      {refTab === 'upload' && (
+                        <label className="studio-btn cursor-pointer px-2.5 py-1 text-[11px]">
+                          <Upload className="h-3 w-3 text-[var(--accent)]" /> 上传参考图
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={async (e) => {
+                              const f = e.target.files?.[0]
+                              if (!f || !projectId) return
+                              try {
+                                const created = await api.uploadMaterial(
+                                  projectId,
+                                  f,
+                                  f.name,
+                                  'material',
+                                )
+                                await loadData()
+                                detailEditorRef.current?.insertAsset(created)
+                                notify(`已上传并引用：${created.name}`, 'success')
+                              } catch (err: any) {
+                                notify(err.message, 'error')
+                              }
+                            }}
+                          />
+                        </label>
+                      )}
+                    </div>
+
+                    <div className="card-subtle max-h-48 overflow-y-auto p-2">
                       {list.length === 0 ? (
                         <div className="py-5 text-center text-[11px] text-[var(--text-muted)]">
-                          {refTab === 'episode'
-                            ? '本集暂无已出图资产'
+                          {refTab === 'peers'
+                            ? peerEmptyText
                             : '暂无本地上传参考图，点击右上角上传'}
                         </div>
                       ) : (
                         <div className="grid grid-cols-2 gap-1.5">
-                          {list.map((a) => (
-                            <div
-                              key={a.id}
-                              className="group row-item flex items-center gap-1.5 p-1.5 text-[11px] text-[var(--text-primary)]"
-                            >
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  detailEditorRef.current?.insertAsset(a)
-                                  notify(`已引用无损图：${a.name}`, 'success')
-                                }}
-                                className="flex flex-1 min-w-0 items-center gap-2 text-left"
-                                title="点击直接引用到提示词"
-                              >
-                                <img
-                                  src={a.image_url!}
-                                  className="h-7 w-7 shrink-0 rounded-lg object-cover"
-                                />
-                                <span className="truncate">{a.name}</span>
-                              </button>
-                              {refTab === 'upload' && (
-                                <button
-                                  type="button"
-                                  onClick={async (e) => {
-                                    e.stopPropagation()
-                                    if (!projectId) return
-                                    const ok = await confirmDelete({
-                                      title: `删除上传参考图「${a.name}」？`,
-                                      message: '删除后该上传素材将无法再被生图或分镜引用。',
-                                      confirmLabel: '确认删除',
-                                    })
-                                    if (!ok) return
-                                    try {
-                                      await api.deleteAsset(projectId, a.id)
-                                      await loadData()
-                                      notify(`已删除参考图：${a.name}`, 'info')
-                                    } catch (err: any) {
-                                      notify(err.message || '删除失败', 'error')
+                          {list.map((a) => {
+                            const hasImg = Boolean(a.image_url)
+                            const itemGenerating = isAssetGenerating(a)
+                            if (refTab === 'peers' && !hasImg) {
+                              return (
+                                <div
+                                  key={a.id}
+                                  onClick={() => setSelectedAssetId(a.id)}
+                                  role="button"
+                                  tabIndex={0}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault()
+                                      setSelectedAssetId(a.id)
                                     }
                                   }}
-                                  className="shrink-0 rounded-md p-1 text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] group-hover:opacity-100"
-                                  title="删除该上传参考图"
+                                  title={`${a.name}（${itemGenerating ? '生成中' : '未上传'}，点击跳转到该资产生成/上传页）`}
+                                  className="group relative flex items-center gap-1.5 rounded-xl border border-dashed border-[var(--hairline)] bg-[var(--bg-subtle)]/45 p-1.5 text-[11px] text-[var(--text-secondary)] hover:border-[var(--accent)]/60 hover:bg-[var(--bg-hover)] transition cursor-pointer"
                                 >
-                                  <Trash2 className="h-3 w-3" />
+                                  <div
+                                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+                                    style={{ backgroundColor: 'var(--bg-media)' }}
+                                  >
+                                    {itemGenerating ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                                    ) : (
+                                      <ImagePlus className="h-3.5 w-3.5 text-[var(--text-muted)] opacity-75" />
+                                    )}
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-[11px] text-[var(--text-secondary)]">
+                                      {a.name}
+                                    </div>
+                                    <div className="text-[9.5px] text-[var(--text-muted)]">
+                                      {itemGenerating ? '生成中...' : '未上传'}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      setSelectedAssetId(a.id)
+                                    }}
+                                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-lg bg-[var(--accent)] px-2 py-1 text-[10px] font-medium text-white opacity-0 shadow-sm transition group-hover:opacity-100 hover:opacity-95"
+                                    title={`跳转到「${a.name}」的生成/上传页面`}
+                                  >
+                                    去上传
+                                  </button>
+                                </div>
+                              )
+                            }
+
+                            return (
+                              <div
+                                key={a.id}
+                                className="group row-item flex items-center gap-1.5 p-1.5 text-[11px] text-[var(--text-primary)]"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    detailEditorRef.current?.insertAsset(a)
+                                    notify(`已引用参考图：${a.name}`, 'success')
+                                  }}
+                                  className="flex flex-1 min-w-0 items-center gap-2 text-left cursor-pointer"
+                                  title={`${a.name}（点击直接引用到提示词作为参考图）`}
+                                >
+                                  <img
+                                    src={a.image_url!}
+                                    className="h-7 w-7 shrink-0 rounded-lg object-cover"
+                                  />
+                                  <span className="truncate">{a.name}</span>
                                 </button>
-                              )}
-                            </div>
-                          ))}
+                                {refTab === 'peers' && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      setSelectedAssetId(a.id)
+                                    }}
+                                    className="shrink-0 rounded-md p-1 text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] group-hover:opacity-100"
+                                    title={`跳转到「${a.name}」详情页`}
+                                  >
+                                    <ArrowUpRight className="h-3 w-3" />
+                                  </button>
+                                )}
+                                {refTab === 'upload' && (
+                                  <button
+                                    type="button"
+                                    onClick={async (e) => {
+                                      e.stopPropagation()
+                                      if (!projectId) return
+                                      const ok = await confirmDelete({
+                                        title: `删除上传参考图「${a.name}」？`,
+                                        message: '删除后该上传素材将无法再被生图或分镜引用。',
+                                        confirmLabel: '确认删除',
+                                      })
+                                      if (!ok) return
+                                      try {
+                                        await api.deleteAsset(projectId, a.id)
+                                        await loadData()
+                                        notify(`已删除参考图：${a.name}`, 'info')
+                                      } catch (err: any) {
+                                        notify(err.message || '删除失败', 'error')
+                                      }
+                                    }}
+                                    className="shrink-0 rounded-md p-1 text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] group-hover:opacity-100"
+                                    title="删除该上传参考图"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
+                            )
+                          })}
                         </div>
                       )}
                     </div>
-                  )
-                })()}
-              </div>
+                  </div>
+                )
+              })()}
 
               <div className="flex flex-col space-y-1.5">
                 <div className="flex items-center justify-between">
@@ -1293,8 +1462,13 @@ export function AssetsPage() {
                           <div>
                             <div className="flex items-center justify-between gap-2">
                               <button
-                                onClick={() => setSelectedAssetId(asset.id)}
-                                className="truncate text-sm font-semibold text-[var(--text-primary)] hover:text-[var(--accent-text)] transition"
+                                type="button"
+                                onClick={() => {
+                                  setRenamingAsset(asset)
+                                  setRenameDraft(asset.name)
+                                }}
+                                title={`${asset.name}（点击查看完整名称或修改）`}
+                                className="truncate text-left text-sm font-semibold text-[var(--text-primary)] hover:text-[var(--accent-text)] hover:underline transition cursor-pointer"
                               >
                                 {asset.name}
                               </button>
@@ -1434,25 +1608,37 @@ export function AssetsPage() {
                                 key={v.id}
                                 className="row-item flex items-center justify-between px-2 py-1.5"
                               >
-                                <button
-                                  onClick={() => setSelectedAssetId(v.id)}
-                                  className="flex items-center gap-2 min-w-0 text-left"
-                                >
-                                  {v.image_url ? (
-                                    <img
-                                      src={v.image_url}
-                                      className="h-7 w-7 rounded-lg object-cover shrink-0"
-                                    />
-                                  ) : (
-                                    <div
-                                      className="h-7 w-7 rounded-lg shrink-0"
-                                      style={{ backgroundColor: 'var(--bg-media)' }}
-                                    />
-                                  )}
-                                  <div className="min-w-0">
-                                    <div className="truncate text-xs text-[var(--text-primary)]">
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedAssetId(v.id)}
+                                    title="点击进入该子形态详情"
+                                    className="shrink-0 cursor-pointer"
+                                  >
+                                    {v.image_url ? (
+                                      <img
+                                        src={v.image_url}
+                                        className="h-7 w-7 rounded-lg object-cover shrink-0"
+                                      />
+                                    ) : (
+                                      <div
+                                        className="h-7 w-7 rounded-lg shrink-0"
+                                        style={{ backgroundColor: 'var(--bg-media)' }}
+                                      />
+                                    )}
+                                  </button>
+                                  <div className="min-w-0 flex-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setRenamingAsset(v)
+                                        setRenameDraft(v.name)
+                                      }}
+                                      title={`${v.name}（点击查看完整名称或修改）`}
+                                      className="block w-full truncate text-left text-xs text-[var(--text-primary)] hover:text-[var(--accent-text)] hover:underline transition cursor-pointer"
+                                    >
                                       {v.name}
-                                    </div>
+                                    </button>
                                     {v.episode_tags.length > 0 && (
                                       <div className="mt-0.5 flex flex-wrap gap-1">
                                         {v.episode_tags.map((ep) => (
@@ -1466,7 +1652,7 @@ export function AssetsPage() {
                                       </div>
                                     )}
                                   </div>
-                                </button>
+                                </div>
                                 <button
                                   onClick={() => handleQuickGenerate(v)}
                                   className="pill-badge pill-accent hover:opacity-85"
@@ -1517,10 +1703,10 @@ export function AssetsPage() {
             <button
               type="button"
               onClick={() => handleCreateAsset()}
-              disabled={!newName.trim()}
+              disabled={!newName.trim() || creatingAsset}
               className="studio-btn-primary text-xs"
             >
-              确认新增
+              {creatingAsset ? '提交中...' : '确认新增'}
             </button>
           </div>
         }
@@ -1562,7 +1748,34 @@ export function AssetsPage() {
             />
           </div>
           <div>
-            <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">关联集数</label>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label className="text-xs text-[var(--text-secondary)]">
+                关联集数
+                <span className="ml-1.5 text-[11px] font-medium text-[var(--accent-text)]">
+                  （已选 {newEpTags.length} 集）
+                </span>
+              </label>
+              {episodes.length > 0 && (
+                <div className="flex items-center gap-2 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setNewEpTags(episodes.map((ep) => ep.episode_number))}
+                    className="text-[var(--accent-text)] hover:underline cursor-pointer"
+                  >
+                    全选
+                  </button>
+                  {newEpTags.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setNewEpTags([])}
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
             <div className="flex flex-wrap gap-1.5">
               {episodes.map((ep) => {
                 const checked = newEpTags.includes(ep.episode_number)
@@ -1577,18 +1790,95 @@ export function AssetsPage() {
                           : [...prev, ep.episode_number],
                       )
                     }
-                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs transition cursor-pointer ${
                       checked
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                        : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+                        ? 'bg-[var(--accent)] font-semibold text-white shadow-sm ring-1 ring-[var(--accent)]'
+                        : 'bg-[var(--bg-subtle)] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                     }`}
                   >
+                    {checked && <Check className="h-3 w-3 shrink-0" />}
                     第{ep.episode_number}集
                   </button>
                 )
               })}
             </div>
           </div>
+          <div>
+            <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">
+              图片（可选，可直接上传）
+            </label>
+            <div className="card-subtle flex items-center justify-between gap-3 p-2.5">
+              {newImagePreview && newImageFile ? (
+                <>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <img
+                      src={newImagePreview}
+                      alt={newImageFile.name}
+                      onClick={() => setLightbox({ src: newImagePreview, title: newImageFile.name })}
+                      className="h-12 w-16 shrink-0 cursor-zoom-in rounded-lg object-cover"
+                      style={{ backgroundColor: 'var(--bg-media)' }}
+                      title="点击放大查看"
+                    />
+                    <span className="truncate text-xs text-[var(--text-primary)]">
+                      {newImageFile.name}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <label className="studio-btn cursor-pointer text-[11px] py-1 px-2.5 bg-[var(--bg-surface)]">
+                      <Upload className="h-3 w-3 text-[var(--accent)]" /> 替换
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0]
+                          e.target.value = ''
+                          if (!f) return
+                          if (newImagePreview) URL.revokeObjectURL(newImagePreview)
+                          setNewImageFile(f)
+                          setNewImagePreview(URL.createObjectURL(f))
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (newImagePreview) URL.revokeObjectURL(newImagePreview)
+                        setNewImageFile(null)
+                        setNewImagePreview(null)
+                      }}
+                      className="rounded-lg px-2 py-1 text-[11px] text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] transition"
+                    >
+                      清除
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <span className="text-xs text-[var(--text-muted)]">
+                    未选择图片（也可新增后再 AI 生图或上传）
+                  </span>
+                  <label className="studio-btn cursor-pointer text-xs py-1.5 px-3 bg-[var(--bg-surface)] shrink-0">
+                    <Upload className="h-3.5 w-3.5 text-[var(--accent)]" /> 上传图片
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0]
+                        e.target.value = ''
+                        if (!f) return
+                        if (newImagePreview) URL.revokeObjectURL(newImagePreview)
+                        setNewImageFile(f)
+                        setNewImagePreview(URL.createObjectURL(f))
+                      }}
+                    />
+                  </label>
+                </>
+              )}
+            </div>
+          </div>
+
           {tab === 'character' && (
             <div>
               <label className="mb-1 block text-xs text-[var(--text-secondary)]">音色描述</label>
@@ -2282,6 +2572,74 @@ export function AssetsPage() {
         title={lightbox?.title}
         onClose={() => setLightbox(null)}
       />
+
+      {/* View Full Asset Name & Rename Modal */}
+      <Modal
+        open={Boolean(renamingAsset)}
+        onClose={() => setRenamingAsset(null)}
+        title="查看与修改名称"
+        maxWidthClass="max-w-md"
+        footer={
+          <div className="flex w-full justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setRenamingAsset(null)}
+              className="studio-btn text-xs"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={!renameDraft.trim() || renameSaving}
+              onClick={async () => {
+                if (!projectId || !renamingAsset || !renameDraft.trim()) return
+                setRenameSaving(true)
+                try {
+                  const nextName = renameDraft.trim()
+                  await api.updateAsset(projectId, renamingAsset.id, { name: nextName })
+                  setRenamingAsset(null)
+                  await loadData()
+                  notify(`已更名为「${nextName}」`, 'success')
+                } catch (e: any) {
+                  notify(e.message || '修改名称失败', 'error')
+                } finally {
+                  setRenameSaving(false)
+                }
+              }}
+              className="studio-btn-primary text-xs"
+            >
+              {renameSaving ? '保存中...' : '保存名称'}
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-2.5">
+          <div className="text-[11px] text-[var(--text-muted)]">完整名称（修改后将同步更新至所有引用处）</div>
+          <input
+            autoFocus
+            className="studio-input text-xs"
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={async (e) => {
+              if (e.key === 'Enter' && renameDraft.trim() && !renameSaving && projectId && renamingAsset) {
+                e.preventDefault()
+                setRenameSaving(true)
+                try {
+                  const nextName = renameDraft.trim()
+                  await api.updateAsset(projectId, renamingAsset.id, { name: nextName })
+                  setRenamingAsset(null)
+                  await loadData()
+                  notify(`已更名为「${nextName}」`, 'success')
+                } catch (err: any) {
+                  notify(err.message || '修改名称失败', 'error')
+                } finally {
+                  setRenameSaving(false)
+                }
+              }
+            }}
+          />
+        </div>
+      </Modal>
     </AppLayout>
   )
 }

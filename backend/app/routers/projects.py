@@ -44,9 +44,9 @@ def _serialize_project(conn, row: Any) -> dict[str, Any]:
         "SELECT COUNT(*) AS c FROM episodes WHERE project_id = ? AND deleted_at IS NULL",
         (row["id"],),
     ).fetchone()["c"]
-    asset_total = conn.execute("SELECT COUNT(*) AS c FROM assets WHERE project_id = ? AND category != 'material'", (row["id"],)).fetchone()["c"]
+    asset_total = conn.execute("SELECT COUNT(*) AS c FROM assets WHERE project_id = ? AND category NOT IN ('material', '__draft__')", (row["id"],)).fetchone()["c"]
     asset_ready = conn.execute(
-        "SELECT COUNT(*) AS c FROM assets WHERE project_id = ? AND category != 'material' AND status = 'ready'",
+        "SELECT COUNT(*) AS c FROM assets WHERE project_id = ? AND category NOT IN ('material', '__draft__') AND status = 'ready'",
         (row["id"],),
     ).fetchone()["c"]
     shot_total = conn.execute(
@@ -58,7 +58,7 @@ def _serialize_project(conn, row: Any) -> dict[str, Any]:
         (row["id"],),
     ).fetchone()["c"]
     cover = conn.execute(
-        "SELECT image_url FROM assets WHERE project_id = ? AND image_url IS NOT NULL ORDER BY category ASC, created_at ASC LIMIT 1",
+        "SELECT image_url FROM assets WHERE project_id = ? AND category != '__draft__' AND image_url IS NOT NULL ORDER BY category ASC, created_at ASC LIMIT 1",
         (row["id"],),
     ).fetchone()
     return {

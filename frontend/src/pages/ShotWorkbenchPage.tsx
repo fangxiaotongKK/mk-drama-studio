@@ -33,6 +33,7 @@ import { FrameLabelerModal } from '../components/FrameLabelerModal'
 import { ImageLightboxModal } from '../components/ImageLightboxModal'
 import { Drawer, Modal } from '../components/OverlayPrimitives'
 import { BatchScheduleModal, SingleShotScheduleModal } from '../components/ScheduleVideoModal'
+import { QuickAddAssetModal, type WorkbenchAssetCategory } from '../components/QuickAddAssetModal'
 import { SlateContinuityModal } from '../components/SlateContinuityModal'
 import { VoiceExtractModal } from '../components/VoiceExtractModal'
 import {
@@ -46,7 +47,7 @@ import type { Asset, BoundAsset, CatalogModelItem, Episode, Project, ScheduledVi
 
 const DURATION_PRESETS = [4, 5, 8, 10, 15, 20, 25, 30]
 
-type LeftAssetTab = 'character' | 'scene' | 'prop' | 'material' | 'audio'
+type LeftAssetTab = WorkbenchAssetCategory
 
 const LEFT_TABS: Array<{ key: LeftAssetTab; label: string }> = [
   { key: 'character', label: '人物' },
@@ -54,6 +55,7 @@ const LEFT_TABS: Array<{ key: LeftAssetTab; label: string }> = [
   { key: 'prop', label: '道具' },
   { key: 'material', label: '截帧' },
   { key: 'audio', label: '音频' },
+  { key: 'undefined', label: '未定义' },
 ]
 
 export function ShotWorkbenchPage() {
@@ -100,8 +102,12 @@ export function ShotWorkbenchPage() {
   const [showTrashModal, setShowTrashModal] = useState(false)
   const [showLabelerModal, setShowLabelerModal] = useState(false)
   const [showVoiceExtractModal, setShowVoiceExtractModal] = useState(false)
+  const [showQuickAddAssetModal, setShowQuickAddAssetModal] = useState(false)
   const [voicePreviewAssetId, setVoicePreviewAssetId] = useState<string | null>(null)
   const [lightbox, setLightbox] = useState<{ src: string; title: string } | null>(null)
+  const [renamingAsset, setRenamingAsset] = useState<Asset | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [renameSaving, setRenameSaving] = useState(false)
   const [voiceBusy, setVoiceBusy] = useState(false)
   const voiceReplaceInputRef = useRef<HTMLInputElement | null>(null)
   const [singleScheduleShot, setSingleScheduleShot] = useState<Shot | null>(null)
@@ -495,7 +501,14 @@ export function ShotWorkbenchPage() {
   }, [assets, assetScope, currentEp?.episode_number])
 
   const tabCounts = useMemo(() => {
-    const c: Record<LeftAssetTab, number> = { character: 0, scene: 0, prop: 0, material: 0, audio: 0 }
+    const c: Record<LeftAssetTab, number> = {
+      character: 0,
+      scene: 0,
+      prop: 0,
+      material: 0,
+      audio: 0,
+      undefined: 0,
+    }
     for (const a of scopedAssets) {
       if (a.category in c) c[a.category as LeftAssetTab] += 1
     }
@@ -910,42 +923,25 @@ export function ShotWorkbenchPage() {
                       </button>
                     </div>
                   </div>
-                  <label className="studio-btn cursor-pointer px-2 py-1 text-[11px] shrink-0">
-                    <Upload className="h-3 w-3 text-[var(--accent)]" /> 上传
-                    <input
-                      type="file"
-                      accept={leftTab === 'audio' ? 'audio/*' : 'image/*,audio/*'}
-                      className="hidden"
-                      onChange={async (e) => {
-                        const f = e.target.files?.[0]
-                        e.target.value = ''
-                        if (!f || !projectId) return
-                        try {
-                          const created = await api.uploadMaterial(projectId, f, f.name, leftTab)
-                          await loadData()
-                          if (created.category === 'audio') {
-                            setLeftTab('audio')
-                            notify(`音频「${created.name}」已上传至「音频」分区`, 'success')
-                          } else {
-                            notify('图片已上传至当前分区', 'success')
-                          }
-                        } catch (err: any) {
-                          notify(err.message || '上传失败', 'error')
-                        }
-                      }}
-                    />
-                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowQuickAddAssetModal(true)}
+                    className="studio-btn cursor-pointer px-2 py-1 text-[11px] shrink-0"
+                    title="新增资产：支持选模型生图或自定义上传，并选择存放分区"
+                  >
+                    <Plus className="h-3 w-3 text-[var(--accent)]" /> 新增
+                  </button>
                 </div>
 
-                {/* 5 Horizontal Category Partition Tabs */}
-                <div className="grid grid-cols-5 gap-0.5 rounded-xl bg-[var(--bg-subtle)] p-1 text-[10.5px]">
+                {/* 6 Category Partition Tabs (2 neat rows of 3) */}
+                <div className="grid grid-cols-3 gap-1 rounded-xl bg-[var(--bg-subtle)] p-1 text-[10.5px]">
                   {LEFT_TABS.map((t) => {
                     const active = leftTab === t.key
                     return (
                       <button
                         key={t.key}
                         onClick={() => setLeftTab(t.key)}
-                        className={`rounded-lg py-1.5 font-medium transition text-center whitespace-nowrap ${
+                        className={`rounded-lg py-1.5 font-medium transition text-center whitespace-nowrap cursor-pointer ${
                           active
                             ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                             : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -983,7 +979,12 @@ export function ShotWorkbenchPage() {
                     )}
                     {leftTab === 'audio' && (
                       <span className="text-[11px] opacity-75">
-                        点击右上角「上传」可添加独立音色 / 音效，并在提示词中 @ 引用
+                        点击右上角「新增」可上传独立音色 / 音效，并在提示词中 @ 引用
+                      </span>
+                    )}
+                    {leftTab === 'undefined' && (
+                      <span className="text-[11px] opacity-75">
+                        点击右上角「新增」可生图或上传临时/未分类参考图到此处
                       </span>
                     )}
                   </div>
@@ -998,10 +999,10 @@ export function ShotWorkbenchPage() {
                       return (
                         <div
                           key={a.id}
-                          className="group relative overflow-hidden rounded-xl bg-[var(--bg-subtle)] transition hover:shadow-md"
+                          className="relative overflow-hidden rounded-xl bg-[var(--bg-subtle)] transition hover:shadow-md"
                         >
                           <div
-                            className="relative h-20 w-full"
+                            className="group relative h-20 w-full overflow-hidden"
                             style={{
                               backgroundColor: isAudio ? 'var(--success-soft)' : 'var(--bg-media)',
                             }}
@@ -1028,106 +1029,123 @@ export function ShotWorkbenchPage() {
                                 <span>生成中...</span>
                               </div>
                             )}
-                          </div>
-                        <div className="truncate px-2 py-1.5 text-[11px] font-medium text-[var(--text-primary)]">
-                          {a.name}
-                        </div>
-                        <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-black/62 opacity-0 backdrop-blur-[2px] transition group-hover:opacity-100 p-2">
-                          <button
-                            type="button"
-                            onClick={async (e) => {
-                              e.stopPropagation()
-                              if (!projectId) return
-                              const kindLabel =
-                                a.category === 'audio'
-                                  ? '音频'
-                                  : a.category === 'material'
-                                    ? '截帧/上传素材'
-                                    : '资产'
-                              const ok = await confirmDelete({
-                                title: `删除${kindLabel}「${a.name}」？`,
-                                message: `删除后该${kindLabel}将从项目中永久移除，不可恢复。`,
-                                confirmLabel: '确认删除',
-                              })
-                              if (!ok) return
-                              try {
-                                await api.deleteAsset(projectId, a.id)
-                                await loadData()
-                                notify(`已删除：${a.name}`, 'info')
-                              } catch (err: any) {
-                                notify(err.message || '删除失败', 'error')
-                              }
-                            }}
-                            className="absolute left-1.5 top-1.5 rounded-lg bg-black/65 p-1 text-white/85 hover:bg-rose-600 hover:text-white transition"
-                            title={`删除${a.category === 'audio' ? '该音频' : a.category === 'material' ? '该截帧/素材' : '该资产'}`}
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                          {!isAudio && a.image_url && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setLightbox({ src: a.image_url!, title: a.name })
-                              }}
-                              className="absolute left-8 top-1.5 rounded-lg bg-black/65 p-1 text-white/85 hover:bg-[var(--accent)] hover:text-white transition"
-                              title="放大查看原图"
-                            >
-                              <ZoomIn className="h-3 w-3" />
-                            </button>
-                          )}
 
-                          {currentShot && !a.image_url && a.category !== 'material' && !isAudio && (
-                            <button
-                              onClick={() => {
-                                const returnPath = `/projects/${projectId}/episodes/${episodeId}/video?shotId=${currentShot.id}`
-                                const epParam = currentEp?.episode_number
-                                  ? `&episode=${currentEp.episode_number}`
-                                  : ''
-                                navigate(
-                                  `/projects/${projectId}/assets?category=${a.category}&assetId=${a.id}${epParam}&returnTo=${encodeURIComponent(returnPath)}`,
-                                )
-                              }}
-                              className="w-full rounded-xl bg-amber-500 py-1.5 text-[11px] font-medium text-white shadow hover:bg-amber-400 active:scale-95 transition inline-flex items-center justify-center gap-1"
-                            >
-                              <Sparkles className="h-3 w-3" /> 去生图
-                            </button>
-                          )}
-                          {currentShot && (
-                            <button
-                              onClick={() => handleInsertAssetIntoPrompt(a)}
-                              className={`w-full rounded-xl py-1.5 text-[11px] font-medium text-white shadow hover:opacity-90 active:scale-95 transition inline-flex items-center justify-center gap-1 ${
-                                hasVoice ? 'bg-emerald-600' : 'bg-[var(--accent)]'
-                              }`}
-                            >
-                              {isAudio ? (
-                                <>
-                                  <Volume2 className="h-3 w-3" /> 引用音频
-                                </>
-                              ) : hasVoice ? (
-                                <>
-                                  <Volume2 className="h-3 w-3" /> 引用图+音色
-                                </>
-                              ) : (
-                                '+ 引用到提示词'
+                            <div className="absolute inset-0 flex flex-col items-center justify-end gap-1 bg-black/58 opacity-0 backdrop-blur-[2px] transition group-hover:opacity-100 p-1.5">
+                              <button
+                                type="button"
+                                onClick={async (e) => {
+                                  e.stopPropagation()
+                                  if (!projectId) return
+                                  const kindLabel =
+                                    a.category === 'audio'
+                                      ? '音频'
+                                      : a.category === 'material'
+                                        ? '截帧/上传素材'
+                                        : a.category === 'undefined'
+                                          ? '未定义素材'
+                                          : '资产'
+                                  const ok = await confirmDelete({
+                                    title: `删除${kindLabel}「${a.name}」？`,
+                                    message: `删除后该${kindLabel}将从项目中永久移除，不可恢复。`,
+                                    confirmLabel: '确认删除',
+                                  })
+                                  if (!ok) return
+                                  try {
+                                    await api.deleteAsset(projectId, a.id)
+                                    await loadData()
+                                    notify(`已删除：${a.name}`, 'info')
+                                  } catch (err: any) {
+                                    notify(err.message || '删除失败', 'error')
+                                  }
+                                }}
+                                className="absolute left-1.5 top-1.5 rounded-lg bg-black/65 p-1 text-white/85 hover:bg-rose-600 hover:text-white transition"
+                                title={`删除${a.category === 'audio' ? '该音频' : a.category === 'material' ? '该截帧/素材' : '该资产'}`}
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                              {!isAudio && a.image_url && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    setLightbox({ src: a.image_url!, title: a.name })
+                                  }}
+                                  className="absolute left-8 top-1.5 rounded-lg bg-black/65 p-1 text-white/85 hover:bg-[var(--accent)] hover:text-white transition"
+                                  title="放大查看原图"
+                                >
+                                  <ZoomIn className="h-3 w-3" />
+                                </button>
                               )}
-                            </button>
-                          )}
-                        </div>
-                        {hasVoice && !assetGen && (
+
+                              {currentShot &&
+                                !a.image_url &&
+                                a.category !== 'material' &&
+                                a.category !== 'undefined' &&
+                                !isAudio && (
+                                <button
+                                  onClick={() => {
+                                    const returnPath = `/projects/${projectId}/episodes/${episodeId}/video?shotId=${currentShot.id}`
+                                    const epParam = currentEp?.episode_number
+                                      ? `&episode=${currentEp.episode_number}`
+                                      : ''
+                                    navigate(
+                                      `/projects/${projectId}/assets?category=${a.category}&assetId=${a.id}${epParam}&returnTo=${encodeURIComponent(returnPath)}`,
+                                    )
+                                  }}
+                                  className="w-full rounded-lg bg-amber-500 py-1 text-[10.5px] font-medium text-white shadow hover:bg-amber-400 active:scale-95 transition inline-flex items-center justify-center gap-1"
+                                >
+                                  <Sparkles className="h-3 w-3" /> 去生图
+                                </button>
+                              )}
+                              {currentShot && (
+                                <button
+                                  onClick={() => handleInsertAssetIntoPrompt(a)}
+                                  className={`w-full rounded-lg py-1 text-[10.5px] font-medium text-white shadow hover:opacity-90 active:scale-95 transition inline-flex items-center justify-center gap-1 ${
+                                    hasVoice ? 'bg-emerald-600' : 'bg-[var(--accent)]'
+                                  }`}
+                                >
+                                  {isAudio ? (
+                                    <>
+                                      <Volume2 className="h-3 w-3" /> 引用音频
+                                    </>
+                                  ) : hasVoice ? (
+                                    <>
+                                      <Volume2 className="h-3 w-3" /> 引用图+音色
+                                    </>
+                                  ) : (
+                                    '+ 引用到提示词'
+                                  )}
+                                </button>
+                              )}
+                            </div>
+
+                            {hasVoice && !assetGen && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setVoicePreviewAssetId(a.id)
+                                }}
+                                className="absolute right-1 top-1 z-20 inline-flex items-center gap-0.5 rounded-full bg-emerald-600/95 px-1.5 py-0.5 text-[9px] font-medium text-white shadow-sm backdrop-blur-sm hover:bg-emerald-500 active:scale-95 transition cursor-pointer"
+                                title={`点击试听：${a.voice_config?.name || a.name}`}
+                              >
+                                <Volume2 className="h-2.5 w-2.5" /> {isAudio ? '试听' : '音色'}
+                              </button>
+                            )}
+                          </div>
+
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              setVoicePreviewAssetId(a.id)
+                            onClick={() => {
+                              setRenamingAsset(a)
+                              setRenameDraft(a.name)
                             }}
-                            className="absolute right-1 top-1 z-20 inline-flex items-center gap-0.5 rounded-full bg-emerald-600/95 px-1.5 py-0.5 text-[9px] font-medium text-white shadow-sm backdrop-blur-sm hover:bg-emerald-500 active:scale-95 transition cursor-pointer"
-                            title={`点击试听：${a.voice_config?.name || a.name}`}
+                            title={`${a.name}（点击查看完整名称或修改）`}
+                            className="block w-full truncate px-2 py-1.5 text-left text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-text)] transition cursor-pointer"
                           >
-                            <Volume2 className="h-2.5 w-2.5" /> {isAudio ? '试听' : '音色'}
+                            {a.name}
                           </button>
-                        )}
-                      </div>
+                        </div>
                       )
                     })}
                   </div>
@@ -2374,12 +2392,108 @@ export function ShotWorkbenchPage() {
         </div>
       </Drawer>
 
+      {projectId && (
+        <QuickAddAssetModal
+          open={showQuickAddAssetModal}
+          onClose={() => setShowQuickAddAssetModal(false)}
+          projectId={projectId}
+          episodeNumber={currentEp?.episode_number ?? null}
+          sceneCode={(() => {
+            const pickCode = (text?: string | null) =>
+              (text || '').trim().match(/(\d{1,3}-\d{1,3})/)?.[1] || ''
+            if (sceneFilter !== 'all') {
+              const fromFilter = pickCode(sceneFilter)
+              if (fromFilter) return fromFilter
+            }
+            const fromShot = pickCode(currentShot?.scene_title)
+            if (fromShot) return fromShot
+            if (scriptScenes[0]?.code) return scriptScenes[0].code
+            return `${currentEp?.episode_number || 1}-1`
+          })()}
+          defaultCategory={leftTab}
+          defaultResolution={project?.image_resolution || '2K'}
+          assets={assets}
+          onSuccess={async (targetCategory) => {
+            setLeftTab(targetCategory)
+            await loadData()
+          }}
+        />
+      )}
+
       <ImageLightboxModal
         open={Boolean(lightbox)}
         src={lightbox?.src || null}
         title={lightbox?.title}
         onClose={() => setLightbox(null)}
       />
+
+      {/* View Full Asset Name & Rename Modal */}
+      <Modal
+        open={Boolean(renamingAsset)}
+        onClose={() => setRenamingAsset(null)}
+        title="查看与修改名称"
+        maxWidthClass="max-w-md"
+        footer={
+          <div className="flex w-full justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setRenamingAsset(null)}
+              className="studio-btn text-xs"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={!renameDraft.trim() || renameSaving}
+              onClick={async () => {
+                if (!projectId || !renamingAsset || !renameDraft.trim()) return
+                setRenameSaving(true)
+                try {
+                  const nextName = renameDraft.trim()
+                  await api.updateAsset(projectId, renamingAsset.id, { name: nextName })
+                  setRenamingAsset(null)
+                  await loadData()
+                  notify(`已更名为「${nextName}」`, 'success')
+                } catch (e: any) {
+                  notify(e.message || '修改名称失败', 'error')
+                } finally {
+                  setRenameSaving(false)
+                }
+              }}
+              className="studio-btn-primary text-xs"
+            >
+              {renameSaving ? '保存中...' : '保存名称'}
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-2.5">
+          <div className="text-[11px] text-[var(--text-muted)]">完整名称（修改后将同步更新至资产库与引用标签）</div>
+          <input
+            autoFocus
+            className="studio-input text-xs"
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={async (e) => {
+              if (e.key === 'Enter' && renameDraft.trim() && !renameSaving && projectId && renamingAsset) {
+                e.preventDefault()
+                setRenameSaving(true)
+                try {
+                  const nextName = renameDraft.trim()
+                  await api.updateAsset(projectId, renamingAsset.id, { name: nextName })
+                  setRenamingAsset(null)
+                  await loadData()
+                  notify(`已更名为「${nextName}」`, 'success')
+                } catch (err: any) {
+                  notify(err.message || '修改名称失败', 'error')
+                } finally {
+                  setRenameSaving(false)
+                }
+              }
+            }}
+          />
+        </div>
+      </Modal>
     </AppLayout>
   )
 }

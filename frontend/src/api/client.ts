@@ -134,8 +134,20 @@ export const api = {
       episode_number: number
       episode_title: string
       asset_counts: { character: number; scene: number; prop: number }
+      ready_image_count?: number
       char_count: number
     }>(`/api/projects/${projectId}/bridge/export-slate-prep`, 'POST', data),
+  openEpisodeAssetsFolder: (projectId: string, episodeId: string) =>
+    jsonReq<{
+      ok: boolean
+      count: number
+      folder_path: string
+      files: string[]
+      opened: boolean
+    }>(`/api/projects/${projectId}/bridge/open-episode-assets-folder`, 'POST', {
+      episode_id: episodeId,
+      open_folder: true,
+    }),
   importSlateText: (
     projectId: string,
     data: {

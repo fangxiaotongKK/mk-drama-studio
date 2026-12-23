@@ -27,6 +27,7 @@ class AssetCreate(BaseModel):
 
 
 class AssetUpdate(BaseModel):
+    category: str | None = None
     name: str | None = None
     role_type: str | None = None
     description: str | None = None
@@ -106,6 +107,8 @@ def list_assets(project_id: str, category: str | None = None, episode: int | Non
         if category:
             sql += " AND category = ?"
             params.append(category)
+        else:
+            sql += " AND category != '__draft__'"
         sql += " ORDER BY parent_id IS NOT NULL ASC, created_at ASC"
         rows = conn.execute(sql, params).fetchall()
         items = [_serialize_asset(conn, r) for r in rows]
@@ -345,13 +348,13 @@ def batch_generate_assets(
         if req_ids:
             placeholders = ",".join("?" for _ in req_ids)
             rows = conn.execute(
-                f"SELECT id, name FROM assets WHERE project_id = ? AND category NOT IN ('material', 'audio') AND id IN ({placeholders})",
+                f"SELECT id, name FROM assets WHERE project_id = ? AND category NOT IN ('material', 'audio', '__draft__') AND id IN ({placeholders})",
                 [project_id, *req_ids],
             ).fetchall()
             row_map = {r["id"]: r for r in rows}
             rows = [row_map[i] for i in req_ids if i in row_map]
         else:
-            sql = "SELECT id, name FROM assets WHERE project_id = ? AND status != 'ready' AND category NOT IN ('material', 'audio')"
+            sql = "SELECT id, name FROM assets WHERE project_id = ? AND status != 'ready' AND category NOT IN ('material', 'audio', '__draft__', 'undefined')"
             params: list[Any] = [project_id]
             if category:
                 sql += " AND category = ?"
@@ -493,7 +496,7 @@ def download_assets_zip(project_id: str, asset_ids: list[str] | None = None):
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT name, category, image_path FROM assets WHERE project_id = ? AND image_path IS NOT NULL AND category != 'material'",
+                "SELECT name, category, image_path FROM assets WHERE project_id = ? AND image_path IS NOT NULL AND category NOT IN ('material', '__draft__')",
                 (project_id,),
             ).fetchall()
     out_dir = get_project_dir(project_id) / "exports"
