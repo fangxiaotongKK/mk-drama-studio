@@ -1,6 +1,7 @@
 import {
   Activity,
   ArrowLeft,
+  ArrowUpCircle,
   ChevronRight,
   Cpu,
   FileText,
@@ -10,10 +11,11 @@ import {
   Moon,
   Sun,
 } from 'lucide-react'
-import React from 'react'
+import React, { useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useStudio } from '../context/StudioContext'
 import type { Project } from '../types'
+import { UpdateCheckModal } from './UpdateCheckModal'
 
 interface AppLayoutProps {
   children: React.ReactNode
@@ -38,6 +40,7 @@ export function AppLayout({
   const navigate = useNavigate()
   const { projectId } = useParams()
   const { theme, toggleTheme, activeTaskCount, setTaskDrawerOpen } = useStudio()
+  const [showUpdateModal, setShowUpdateModal] = useState(false)
   const pid = projectId || project?.id
   const inProject = Boolean(pid && pathname.startsWith('/projects/'))
 
@@ -169,6 +172,15 @@ export function AppLayout({
           </button>
 
           <button
+            onClick={() => setShowUpdateModal(true)}
+            className="studio-btn px-2.5 py-1 text-xs"
+            title="手动检查并拉取仓库最新版本"
+          >
+            <ArrowUpCircle className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span className="hidden lg:inline">检查更新</span>
+          </button>
+
+          <button
             onClick={toggleTheme}
             className="studio-icon-btn h-8 w-8 shrink-0 bg-[var(--bg-subtle)]"
             title={theme === 'dark' ? '切换白天模式' : '切换黑夜模式'}
@@ -234,6 +246,8 @@ export function AppLayout({
 
       {/* Full-Width Main Workspace */}
       <main className="flex-1 min-h-0 overflow-hidden">{children}</main>
+
+      <UpdateCheckModal open={showUpdateModal} onClose={() => setShowUpdateModal(false)} />
     </div>
   )
 }

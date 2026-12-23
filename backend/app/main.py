@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import DATA_DIR, FFMPEG_BIN
 from .database import init_db
-from .routers import assets, automation, exports, projects, providers, shots, tasks
+from .routers import assets, automation, exports, projects, providers, shots, system, tasks
 from .services.seed import seed_initial_data
 from .services.task_runner import task_manager
 
@@ -45,6 +45,7 @@ app.include_router(assets.router)
 app.include_router(shots.router)
 app.include_router(tasks.router)
 app.include_router(exports.router)
+app.include_router(system.router)
 
 
 @app.get("/api/health")

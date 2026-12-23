@@ -502,4 +502,30 @@ export const api = {
     req<StudioTask[]>(`/api/tasks${projectId ? `?project_id=${projectId}` : ''}`),
   retryTask: (taskId: string) => jsonReq<StudioTask>(`/api/tasks/${taskId}/retry`, 'POST'),
   clearCompletedTasks: () => jsonReq<{ ok: boolean }>('/api/tasks/completed', 'DELETE'),
+
+  // System Update (manual only)
+  checkUpdate: () =>
+    req<{
+      ok: boolean
+      git_available: boolean
+      remote_configured: boolean
+      remote_url?: string
+      branch?: string
+      current_commit?: { hash: string; message: string; date: string } | null
+      latest_commit?: { hash: string; message: string; date: string } | null
+      has_update: boolean
+      behind_count: number
+      commits: Array<{ hash: string; message: string; date: string }>
+      message: string
+    }>('/api/system/check-update'),
+  applyUpdate: () =>
+    jsonReq<{
+      ok: boolean
+      changed_count?: number
+      current_commit?: { hash: string; message: string; date: string } | null
+      requirements_installed?: boolean
+      backend_changed?: boolean
+      frontend_changed?: boolean
+      message: string
+    }>('/api/system/apply-update', 'POST'),
 }
