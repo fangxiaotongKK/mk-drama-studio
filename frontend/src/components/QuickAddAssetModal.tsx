@@ -12,7 +12,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { useStudio } from '../context/StudioContext'
-import type { Asset, AssetVersion, CatalogModelItem } from '../types'
+import type { Asset, AssetVersion, CatalogModelItem, Episode } from '../types'
 import { ImageLightboxModal } from './ImageLightboxModal'
 import { Modal } from './OverlayPrimitives'
 import { extractAssetIdsFromPrompt, RichPromptEditor } from './RichPromptEditor'
@@ -24,6 +24,8 @@ export type WorkbenchAssetCategory =
   | 'material'
   | 'audio'
   | 'undefined'
+
+const ROLE_TYPES = ['主角', '配角', '连场配角', '群像'] as const
 
 const PARTITIONS: Array<{ key: WorkbenchAssetCategory; label: string }> = [
   { key: 'character', label: '人物' },
@@ -39,8 +41,16 @@ interface QuickAddAssetModalProps {
   onClose: () => void
   projectId: string
   episodeNumber?: number | null
+  allEpisodeNumbers?: number[]
   sceneCode?: string | null
   defaultCategory: WorkbenchAssetCategory
+  lockCategory?: boolean
+  title?: string
+  parentId?: string | null
+  defaultName?: string
+  defaultRoleType?: string
+  episodes?: Episode[]
+  defaultEpisodeTags?: number[]
   defaultResolution?: string
   assets: Asset[]
   onSuccess: (targetCategory: WorkbenchAssetCategory, created: Asset) => Promise<void> | void
@@ -51,8 +61,16 @@ export function QuickAddAssetModal({
   onClose,
   projectId,
   episodeNumber,
+  allEpisodeNumbers,
   sceneCode,
   defaultCategory,
+  lockCategory = false,
+  title,
+  parentId = null,
+  defaultName = '',
+  defaultRoleType = '主角',
+  episodes,
+  defaultEpisodeTags,
   defaultResolution = '2K',
   assets,
   onSuccess,
@@ -64,6 +82,8 @@ export function QuickAddAssetModal({
   )
   const [category, setCategory] = useState<WorkbenchAssetCategory>(defaultCategory)
   const [epScope, setEpScope] = useState<'episode' | 'all'>(episodeNumber ? 'episode' : 'all')
+  const [selectedEpTags, setSelectedEpTags] = useState<number[]>(defaultEpisodeTags || [])
+  const [roleType, setRoleType] = useState(defaultRoleType || '主角')
   const [name, setName] = useState('')
   const [prompt, setPrompt] = useState('')
 
@@ -92,7 +112,9 @@ export function QuickAddAssetModal({
     setCategory(defaultCategory)
     setMode(defaultCategory === 'audio' ? 'upload' : 'generate')
     setEpScope(episodeNumber ? 'episode' : 'all')
-    setName('')
+    setSelectedEpTags(defaultEpisodeTags ? [...defaultEpisodeTags] : [])
+    setRoleType(defaultRoleType || '主角')
+    setName(defaultName || '')
     setPrompt('')
     setRatio('auto')
     setDraftAssetId(null)
@@ -107,7 +129,7 @@ export function QuickAddAssetModal({
       if (prev) URL.revokeObjectURL(prev)
       return null
     })
-  }, [open, defaultCategory, episodeNumber])
+  }, [open, defaultCategory, episodeNumber, defaultName, defaultRoleType, defaultEpisodeTags])
 
   useEffect(() => {
     if (!open) return
@@ -202,6 +224,21 @@ export function QuickAddAssetModal({
   }, [activeModel])
 
   const categoryLabel = PARTITIONS.find((p) => p.key === category)?.label || '未定义'
+  const useEpisodeMultiSelect = Boolean(episodes && episodes.length > 0)
+
+  const resolveEpisodeTags = () => {
+    if (useEpisodeMultiSelect) return [...selectedEpTags].sort((a, b) => a - b)
+    if (epScope === 'episode' && episodeNumber) return [episodeNumber]
+    if (
+      epScope === 'all' &&
+      (category === 'character' || category === 'scene' || category === 'prop') &&
+      allEpisodeNumbers &&
+      allEpisodeNumbers.length > 0
+    ) {
+      return [...allEpisodeNumbers].sort((a, b) => a - b)
+    }
+    return []
+  }
 
   const draftVersions: AssetVersion[] = draftAsset?.versions || []
   const selectedVersion = useMemo(
@@ -219,8 +256,9 @@ export function QuickAddAssetModal({
   }
 
   const buildFallbackName = useCallback(() => {
-    const prefix = (sceneCode || '').trim() || `${episodeNumber || 1}-1`
-    const base = `${prefix}未命名`
+    const base = lockCategory
+      ? `${categoryLabel}未命名`
+      : `${(sceneCode || '').trim() || `${episodeNumber || 1}-1`}未命名`
     const existing = new Set(assets.map((a) => (a.name || '').trim()))
     if (!existing.has(base)) return base
     let n = 1
@@ -228,7 +266,7 @@ export function QuickAddAssetModal({
       n += 1
     }
     return `${base}（${n}）`
-  }, [sceneCode, episodeNumber, assets])
+  }, [lockCategory, categoryLabel, sceneCode, episodeNumber, assets])
 
   const defaultUnnamedPlaceholder = useMemo(() => buildFallbackName(), [buildFallbackName])
 
@@ -237,19 +275,20 @@ export function QuickAddAssetModal({
     // If generation is currently running and user closes the modal:
     // keep generating in background and auto-save directly into the chosen partition!
     if (draftAssetId && isGenerating) {
-      const episodeTags = epScope === 'episode' && episodeNumber ? [episodeNumber] : []
+      const episodeTags = resolveEpisodeTags()
       const finalName = name.trim() || buildFallbackName()
       try {
         const promoted = await api.updateAsset(projectId, draftAssetId, {
           category,
           name: finalName,
+          role_type: category === 'character' ? roleType : null,
           prompt: prompt.trim(),
           episode_tags: episodeTags,
         })
         setDraftAssetId(null)
         setDraftAsset(null)
         await onSuccess(category, promoted)
-        notify(`已转入后台继续生图，完成后将自动存入「${categoryLabel}」分区`, 'info')
+        notify(`已转入后台继续生图，完成后将自动存入「${categoryLabel}」`, 'info')
       } catch (err: any) {
         notify(err.message || '转入后台失败', 'error')
       }
@@ -315,7 +354,7 @@ export function QuickAddAssetModal({
       return
     }
     const finalName = name.trim() || buildFallbackName()
-    const episodeTags = epScope === 'episode' && episodeNumber ? [episodeNumber] : []
+    const episodeTags = resolveEpisodeTags()
 
     setEnqueuing(true)
     try {
@@ -323,7 +362,9 @@ export function QuickAddAssetModal({
       if (!targetId) {
         const created = await api.createAsset(projectId, {
           category: '__draft__',
+          parent_id: parentId || null,
           name: finalName,
+          role_type: category === 'character' ? roleType : null,
           description: '',
           prompt: prompt.trim(),
           episode_tags: episodeTags,
@@ -334,6 +375,7 @@ export function QuickAddAssetModal({
       } else {
         await api.updateAsset(projectId, targetId, {
           name: finalName,
+          role_type: category === 'character' ? roleType : null,
           prompt: prompt.trim(),
           episode_tags: episodeTags,
         })
@@ -365,20 +407,21 @@ export function QuickAddAssetModal({
   const handleAdoptSelectedVersion = async () => {
     if (!projectId || !draftAssetId || !selectedVersion) return
     const finalName = name.trim() || buildFallbackName()
-    const episodeTags = epScope === 'episode' && episodeNumber ? [episodeNumber] : []
+    const episodeTags = resolveEpisodeTags()
     setAdopting(true)
     try {
       await api.selectAssetVersion(projectId, draftAssetId, selectedVersion.id)
       const promoted = await api.updateAsset(projectId, draftAssetId, {
         category,
         name: finalName,
+        role_type: category === 'character' ? roleType : null,
         prompt: selectedVersion.prompt?.trim() || prompt.trim(),
         episode_tags: episodeTags,
       })
       setDraftAssetId(null)
       setDraftAsset(null)
       await onSuccess(category, promoted)
-      notify(`已采用「${selectedVersion.label}」并加入「${categoryLabel}」分区`, 'success')
+      notify(`已添加「${promoted.name}」`, 'success')
       onClose()
     } catch (err: any) {
       notify(err.message || '保存资产失败', 'error')
@@ -393,7 +436,7 @@ export function QuickAddAssetModal({
       notify(category === 'audio' ? '请先选择要上传的音频文件' : '请先选择要上传的图片文件', 'error')
       return
     }
-    const episodeTags = epScope === 'episode' && episodeNumber ? [episodeNumber] : []
+    const episodeTags = resolveEpisodeTags()
     const finalName = name.trim() || buildFallbackName()
     setUploading(true)
     try {
@@ -411,14 +454,16 @@ export function QuickAddAssetModal({
       } else {
         created = await api.createAsset(projectId, {
           category,
+          parent_id: parentId || null,
           name: finalName,
+          role_type: category === 'character' ? roleType : null,
           description: '本地上传素材',
           episode_tags: episodeTags,
         })
         created = await api.uploadAssetImage(projectId, created.id, file)
       }
       await onSuccess(category, created)
-      notify(`已上传「${created.name}」至「${categoryLabel}」分区`, 'success')
+      notify(`已上传「${created.name}」`, 'success')
       onClose()
     } catch (err: any) {
       notify(err.message || '上传失败', 'error')
@@ -432,7 +477,7 @@ export function QuickAddAssetModal({
       <Modal
         open={open}
         onClose={handleRequestClose}
-        title="新增资产 / 素材"
+        title={title || (lockCategory ? `新增${categoryLabel}` : '新增资产 / 素材')}
         maxWidthClass={mode === 'generate' ? 'max-w-5xl' : 'max-w-2xl'}
         footer={
           <div className="flex w-full items-center justify-between gap-2">
@@ -545,57 +590,59 @@ export function QuickAddAssetModal({
               </div>
             </div>
 
-            {/* Step 2: Target Partition */}
-            <div>
-              <div className="mb-1.5 flex items-center justify-between gap-2">
-                <label className="text-xs text-[var(--text-secondary)]">存放分区</label>
-                {episodeNumber && (
-                  <div className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[10.5px]">
-                    <button
-                      type="button"
-                      onClick={() => setEpScope('episode')}
-                      className={`rounded-md px-2 py-0.5 font-medium transition cursor-pointer ${
-                        epScope === 'episode'
-                          ? 'bg-[var(--accent)] text-white shadow-sm'
-                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      仅第{episodeNumber}集
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEpScope('all')}
-                      className={`rounded-md px-2 py-0.5 font-medium transition cursor-pointer ${
-                        epScope === 'all'
-                          ? 'bg-[var(--accent)] text-white shadow-sm'
-                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      全剧通用
-                    </button>
-                  </div>
-                )}
+            {/* Step 2: Target Partition (hidden when category is pre-locked in AssetsPage) */}
+            {!lockCategory && (
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="text-xs text-[var(--text-secondary)]">存放分区</label>
+                  {!useEpisodeMultiSelect && episodeNumber && (
+                    <div className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[10.5px]">
+                      <button
+                        type="button"
+                        onClick={() => setEpScope('episode')}
+                        className={`rounded-md px-2 py-0.5 font-medium transition cursor-pointer ${
+                          epScope === 'episode'
+                            ? 'bg-[var(--accent)] text-white shadow-sm'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        仅第{episodeNumber}集
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEpScope('all')}
+                        className={`rounded-md px-2 py-0.5 font-medium transition cursor-pointer ${
+                          epScope === 'all'
+                            ? 'bg-[var(--accent)] text-white shadow-sm'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        全剧通用
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div className="grid grid-cols-6 gap-1.5">
+                  {PARTITIONS.map((p) => {
+                    const active = category === p.key
+                    return (
+                      <button
+                        key={p.key}
+                        type="button"
+                        onClick={() => handleCategoryChange(p.key)}
+                        className={`rounded-lg py-1.5 text-xs transition cursor-pointer ${
+                          active
+                            ? 'bg-[var(--accent)] font-semibold text-white shadow-sm ring-1 ring-[var(--accent)]'
+                            : 'bg-[var(--bg-subtle)] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    )
+                  })}
+                </div>
               </div>
-              <div className="grid grid-cols-6 gap-1.5">
-                {PARTITIONS.map((p) => {
-                  const active = category === p.key
-                  return (
-                    <button
-                      key={p.key}
-                      type="button"
-                      onClick={() => handleCategoryChange(p.key)}
-                      className={`rounded-lg py-1.5 text-xs transition cursor-pointer ${
-                        active
-                          ? 'bg-[var(--accent)] font-semibold text-white shadow-sm ring-1 ring-[var(--accent)]'
-                          : 'bg-[var(--bg-subtle)] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      {p.label}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
+            )}
 
             {/* Step 3: Name */}
             <div>
@@ -607,6 +654,92 @@ export function QuickAddAssetModal({
                 onChange={(e) => setName(e.target.value)}
               />
             </div>
+
+            {/* Role Classification (whenever category is character) */}
+            {category === 'character' && (
+              <div>
+                <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">
+                  角色分类
+                </label>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {ROLE_TYPES.map((rt) => {
+                    const active = roleType === rt
+                    return (
+                      <button
+                        key={rt}
+                        type="button"
+                        onClick={() => setRoleType(rt)}
+                        className={`rounded-lg py-1.5 text-xs transition cursor-pointer ${
+                          active
+                            ? 'bg-[var(--accent)] font-semibold text-white shadow-sm ring-1 ring-[var(--accent)]'
+                            : 'bg-[var(--bg-subtle)] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {rt}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Optional Multi-Episode Picker (for AssetsPage) */}
+            {useEpisodeMultiSelect && episodes && (
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="text-xs text-[var(--text-secondary)]">
+                    关联集数
+                    <span className="ml-1.5 text-[11px] font-medium text-[var(--accent-text)]">
+                      （已选 {selectedEpTags.length} 集）
+                    </span>
+                  </label>
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedEpTags(episodes.map((ep) => ep.episode_number))}
+                      className="text-[var(--accent-text)] hover:underline cursor-pointer"
+                    >
+                      全选
+                    </button>
+                    {selectedEpTags.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedEpTags([])}
+                        className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto pr-0.5">
+                  {episodes.map((ep) => {
+                    const checked = selectedEpTags.includes(ep.episode_number)
+                    return (
+                      <button
+                        key={ep.id}
+                        type="button"
+                        onClick={() =>
+                          setSelectedEpTags((prev) =>
+                            checked
+                              ? prev.filter((x) => x !== ep.episode_number)
+                              : [...prev, ep.episode_number],
+                          )
+                        }
+                        className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] transition cursor-pointer ${
+                          checked
+                            ? 'bg-[var(--accent)] font-semibold text-white shadow-sm ring-1 ring-[var(--accent)]'
+                            : 'bg-[var(--bg-subtle)] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {checked && <Check className="h-2.5 w-2.5 shrink-0" />}
+                        第{ep.episode_number}集
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Step 4A: Generate Fields */}
             {mode === 'generate' && (

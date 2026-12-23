@@ -636,7 +636,8 @@ def _extract_script_scenes(script_content: str) -> list[tuple[str, str]]:
 def _asset_matches_episode(row: Any, ep_num: int) -> bool:
     tags = loads(row["episode_tags_json"], [])
     if not tags:
-        return True
+        cat = row["category"] if "category" in row.keys() else ""
+        return cat not in ("character", "scene", "prop")
     return any(str(t).isdigit() and int(t) == ep_num for t in tags)
 
 

@@ -260,13 +260,13 @@ def list_episodes(project_id: str, include_deleted: bool = False):
             # Count linked assets by episode number
             ep_num = r["episode_number"]
             assets = conn.execute(
-                "SELECT category, episode_tags_json FROM assets WHERE project_id = ? AND parent_id IS NULL AND category != 'material'",
+                "SELECT category, episode_tags_json FROM assets WHERE project_id = ? AND category IN ('character', 'scene', 'prop')",
                 (project_id,),
             ).fetchall()
             counts = {"character": 0, "scene": 0, "prop": 0}
             for a in assets:
                 tags = loads(a["episode_tags_json"], [])
-                if not tags or ep_num in tags:
+                if ep_num in tags:
                     if a["category"] in counts:
                         counts[a["category"]] += 1
             result.append(

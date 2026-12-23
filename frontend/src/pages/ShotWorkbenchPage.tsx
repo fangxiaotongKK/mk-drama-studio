@@ -487,16 +487,16 @@ export function ShotWorkbenchPage() {
     [shots, sceneFilter],
   )
 
-  // Scope assets strictly to current episode by default (while keeping material/audio accessible)
+  // Scope assets strictly to current episode by default (while keeping material/audio/undefined accessible)
   const scopedAssets = useMemo(() => {
     const epNum = currentEp?.episode_number
     if (assetScope === 'all' || !epNum) return assets
     return assets.filter((a) => {
-      if (a.category === 'material' || a.category === 'audio') {
+      if (a.category === 'material' || a.category === 'audio' || a.category === 'undefined') {
         return a.episode_tags.length === 0 || a.episode_tags.includes(epNum)
       }
-      // Characters, scenes, props: strictly show those tagged for current episode (or untagged custom uploads)
-      return a.episode_tags.length === 0 || a.episode_tags.includes(epNum)
+      // Characters, scenes, props: strictly match current episode tags so removing an episode hides it immediately
+      return a.episode_tags.includes(epNum)
     })
   }, [assets, assetScope, currentEp?.episode_number])
 
@@ -2398,6 +2398,7 @@ export function ShotWorkbenchPage() {
           onClose={() => setShowQuickAddAssetModal(false)}
           projectId={projectId}
           episodeNumber={currentEp?.episode_number ?? null}
+          allEpisodeNumbers={episodes.map((e) => e.episode_number)}
           sceneCode={(() => {
             const pickCode = (text?: string | null) =>
               (text || '').trim().match(/(\d{1,3}-\d{1,3})/)?.[1] || ''

@@ -297,7 +297,7 @@ export function FrameLabelerModal({
     }
     for (const c of promptReferencedChars) add(c.name)
     for (const c of characters) {
-      if (!episodeNumber || c.episode_tags.length === 0 || c.episode_tags.includes(episodeNumber)) {
+      if (!episodeNumber || c.episode_tags.includes(episodeNumber)) {
         add(c.name)
       }
     }
@@ -339,9 +339,7 @@ export function FrameLabelerModal({
       let refs = buildRefPool(promptReferencedChars)
       if (refs.length < finalDets.length) {
         const epChars = episodeNumber
-          ? characters.filter(
-              (c) => c.image_url && (c.episode_tags.length === 0 || c.episode_tags.includes(episodeNumber)),
-            )
+          ? characters.filter((c) => c.image_url && c.episode_tags.includes(episodeNumber))
           : characters.filter((c) => c.image_url)
         // Prefer non-mock generated/uploaded characters over demo placeholders
         const sortedFallback = [...epChars].sort((a, b) => {

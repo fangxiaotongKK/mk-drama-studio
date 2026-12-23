@@ -113,7 +113,15 @@ def list_assets(project_id: str, category: str | None = None, episode: int | Non
         rows = conn.execute(sql, params).fetchall()
         items = [_serialize_asset(conn, r) for r in rows]
     if episode is not None:
-        items = [it for it in items if not it["episode_tags"] or episode in it["episode_tags"]]
+        items = [
+            it
+            for it in items
+            if (
+                episode in it["episode_tags"]
+                if it["category"] in ("character", "scene", "prop")
+                else (not it["episode_tags"] or episode in it["episode_tags"])
+            )
+        ]
     return items
 
 
@@ -143,7 +151,7 @@ def create_asset(project_id: str, body: AssetCreate):
                 body.role_type,
                 body.description,
                 prompt,
-                dumps(body.episode_tags),
+                dumps(sorted({int(x) for x in body.episode_tags})),
                 dumps(voice_cfg),
                 ts,
                 ts,
@@ -161,7 +169,7 @@ def update_asset(project_id: str, asset_id: str, body: AssetUpdate):
     for k, v in body.model_dump(exclude_none=True).items():
         if k == "episode_tags":
             fields.append("episode_tags_json = ?")
-            params.append(dumps(v))
+            params.append(dumps(sorted({int(x) for x in v})))
         elif k == "reference_images":
             fields.append("reference_images_json = ?")
             params.append(dumps(v))

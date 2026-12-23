@@ -196,34 +196,32 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
               backgroundColor: 'var(--bg-elevated)',
               boxShadow: 'var(--shadow-modal)',
             }}
-            className="w-full max-w-sm rounded-3xl p-6 space-y-4"
+            className="w-full max-w-[360px] rounded-3xl px-6 pt-6 pb-5 text-center"
           >
-            <div className="flex items-start gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[var(--danger-soft)] text-[var(--danger)]">
+            <div className="flex flex-col items-center">
+              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--danger-soft)] text-[var(--danger)]">
                 <AlertTriangle className="h-5 w-5" />
               </div>
-              <div className="min-w-0 flex-1 space-y-1">
-                <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
-                  {confirmState.title}
-                </h3>
-                <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-                  {confirmState.message}
-                </p>
-              </div>
+              <h3 className="mt-3.5 text-[15px] font-semibold leading-snug text-[var(--text-primary)] break-words max-w-full">
+                {confirmState.title}
+              </h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)] break-words max-w-full">
+                {confirmState.message}
+              </p>
             </div>
-            <div className="flex items-center justify-end gap-2 pt-1">
+            <div className="mt-5 grid grid-cols-2 gap-2.5">
               <button
                 type="button"
                 autoFocus
                 onClick={() => closeConfirm(false)}
-                className="studio-btn text-xs px-4"
+                className="studio-btn w-full justify-center py-2 text-xs"
               >
                 取消
               </button>
               <button
                 type="button"
                 onClick={() => closeConfirm(true)}
-                className="inline-flex items-center justify-center rounded-2xl bg-rose-600 px-4 py-2 text-xs font-medium text-white shadow-sm hover:bg-rose-500 active:scale-[0.98] transition cursor-pointer"
+                className="inline-flex w-full items-center justify-center rounded-2xl bg-rose-600 py-2 text-xs font-medium text-white shadow-sm hover:bg-rose-500 active:scale-[0.98] transition cursor-pointer"
               >
                 {confirmState.confirmLabel || '确认删除'}
               </button>

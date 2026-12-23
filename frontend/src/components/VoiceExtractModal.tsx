@@ -77,9 +77,7 @@ export function VoiceExtractModal({
   // Characters in current episode vs all project characters
   const episodeCharacters = useMemo(() => {
     if (!episodeNumber) return characters
-    const matched = characters.filter(
-      (c) => c.episode_tags.length === 0 || c.episode_tags.includes(episodeNumber),
-    )
+    const matched = characters.filter((c) => c.episode_tags.includes(episodeNumber))
     return matched.length > 0 ? matched : characters
   }, [characters, episodeNumber])
 

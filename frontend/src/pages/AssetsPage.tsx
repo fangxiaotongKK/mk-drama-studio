@@ -13,6 +13,7 @@ import {
   Layers,
   Loader2,
   Mic,
+  Minus,
   Pencil,
   Plus,
   ScanFace,
@@ -31,6 +32,7 @@ import { AppLayout } from '../components/AppLayout'
 import { AssetImageEditorModal } from '../components/AssetImageEditorModal'
 import { ImageLightboxModal } from '../components/ImageLightboxModal'
 import { Modal } from '../components/OverlayPrimitives'
+import { QuickAddAssetModal } from '../components/QuickAddAssetModal'
 import {
   extractAssetIdsFromPrompt,
   RichPromptEditor,
@@ -145,14 +147,10 @@ export function AssetsPage() {
 
   const [showCreateModal, setShowCreateModal] = useState(false)
   const [createParentId, setCreateParentId] = useState<string | null>(null)
-  const [newName, setNewName] = useState('')
-  const [newRoleType, setNewRoleType] = useState('主角')
-  const [newDesc, setNewDesc] = useState('')
-  const [newEpTags, setNewEpTags] = useState<number[]>([1])
-  const [newVoiceDesc, setNewVoiceDesc] = useState('')
-  const [newImageFile, setNewImageFile] = useState<File | null>(null)
-  const [newImagePreview, setNewImagePreview] = useState<string | null>(null)
-  const [creatingAsset, setCreatingAsset] = useState(false)
+  const [createCategory, setCreateCategory] = useState<CategoryTab>('character')
+  const [createDefaultName, setCreateDefaultName] = useState('')
+  const [createDefaultRoleType, setCreateDefaultRoleType] = useState('主角')
+  const [createDefaultEpTags, setCreateDefaultEpTags] = useState<number[]>([1])
 
   const [voiceAsset, setVoiceAsset] = useState<Asset | null>(null)
   const [voiceName, setVoiceName] = useState('')
@@ -182,6 +180,9 @@ export function AssetsPage() {
   const [renamingAsset, setRenamingAsset] = useState<Asset | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renameSaving, setRenameSaving] = useState(false)
+  const [editingEpAsset, setEditingEpAsset] = useState<Asset | null>(null)
+  const [editingEpDraft, setEditingEpDraft] = useState<number[]>([])
+  const [editingEpSaving, setEditingEpSaving] = useState(false)
 
   const activeTaskByAssetId = useMemo(() => {
     const m = new Map<string, (typeof tasks)[number]>()
@@ -297,7 +298,7 @@ export function AssetsPage() {
       if (a.category !== tab || a.parent_id) return false
       if (episodeFilter !== 'all') {
         const epNum = Number(episodeFilter)
-        if (a.episode_tags.length > 0 && !a.episode_tags.includes(epNum)) return false
+        if (!a.episode_tags.includes(epNum)) return false
       }
       if (search.trim()) {
         const q = search.trim().toLowerCase()
@@ -319,8 +320,51 @@ export function AssetsPage() {
   ).length
   const totalReady = nonMaterialAssets.filter((a) => a.status === 'ready').length
 
+  const openEditEpisodes = (asset: Asset) => {
+    setEditingEpAsset(asset)
+    setEditingEpDraft([...asset.episode_tags].sort((a, b) => a - b))
+  }
+
+  const handleSaveEpisodes = async () => {
+    if (!projectId || !editingEpAsset || editingEpSaving) return
+    const sorted = Array.from(new Set(editingEpDraft)).sort((a, b) => a - b)
+    setEditingEpSaving(true)
+    try {
+      await api.updateAsset(projectId, editingEpAsset.id, { episode_tags: sorted })
+      setEditingEpAsset(null)
+      await loadData()
+      notify(`已更新「${editingEpAsset.name}」关联集数，分集视频已同步`, 'success')
+    } catch (e: any) {
+      notify(e.message || '更新集数失败', 'error')
+    } finally {
+      setEditingEpSaving(false)
+    }
+  }
+
+  const handleRemoveEpisodeTag = async (asset: Asset, epNum: number) => {
+    if (!projectId) return
+    const ok = await confirmDelete({
+      title: `移除「第${epNum}集」关联？`,
+      message: `确认将「${asset.name}」从第 ${epNum} 集移除？移除后该资产将同步不再出现在第 ${epNum} 集的分集视频中。`,
+      confirmLabel: '确认移除',
+    })
+    if (!ok) return
+    const nextTags = asset.episode_tags.filter((x) => x !== epNum).sort((a, b) => a - b)
+    try {
+      await api.updateAsset(projectId, asset.id, { episode_tags: nextTags })
+      await loadData()
+      notify(`已将「${asset.name}」从第 ${epNum} 集移除`, 'info')
+    } catch (e: any) {
+      notify(e.message || '移除集数失败', 'error')
+    }
+  }
+
   const openCreate = (parentId: string | null = null) => {
     const parent = parentId ? assets.find((a) => a.id === parentId) : null
+    const targetCat: CategoryTab =
+      parent && (parent.category === 'character' || parent.category === 'scene' || parent.category === 'prop')
+        ? parent.category
+        : tab
     const filterEp = episodeFilter !== 'all' && /^\d+$/.test(episodeFilter) ? Number(episodeFilter) : null
     const defaultEps =
       parent && parent.episode_tags && parent.episode_tags.length > 0
@@ -332,51 +376,11 @@ export function AssetsPage() {
             : [1]
 
     setCreateParentId(parentId)
-    setNewName(parent ? parent.name : '')
-    setNewRoleType(parent?.role_type || '主角')
-    setNewDesc('')
-    setNewEpTags(defaultEps)
-    setNewVoiceDesc('')
-    if (newImagePreview) URL.revokeObjectURL(newImagePreview)
-    setNewImageFile(null)
-    setNewImagePreview(null)
+    setCreateCategory(targetCat)
+    setCreateDefaultName(parent ? parent.name : '')
+    setCreateDefaultRoleType(parent?.role_type || '主角')
+    setCreateDefaultEpTags(defaultEps)
     setShowCreateModal(true)
-  }
-
-  const handleCreateAsset = async (e?: React.FormEvent) => {
-    e?.preventDefault()
-    if (!projectId || !newName.trim() || creatingAsset) return
-    setCreatingAsset(true)
-    try {
-      const created = await api.createAsset(projectId, {
-        category: tab,
-        parent_id: createParentId,
-        name: newName.trim(),
-        role_type: tab === 'character' ? newRoleType : null,
-        description: newDesc,
-        episode_tags: newEpTags,
-        voice_description: newVoiceDesc,
-      })
-      if (newImageFile) {
-        await api.uploadAssetImage(projectId, created.id, newImageFile)
-      }
-      setShowCreateModal(false)
-      if (newImagePreview) URL.revokeObjectURL(newImagePreview)
-      setNewImageFile(null)
-      setNewImagePreview(null)
-      if (createParentId) {
-        setExpandedParents((prev) => ({ ...prev, [createParentId]: true }))
-      }
-      await loadData()
-      notify(
-        newImageFile ? `已新增「${created.name}」并上传图片` : `已新增「${created.name}」`,
-        'success',
-      )
-    } catch (err: any) {
-      notify(err.message, 'error')
-    } finally {
-      setCreatingAsset(false)
-    }
   }
 
   const handleQuickGenerate = async (asset: Asset) => {
@@ -1498,24 +1502,33 @@ export function AssetsPage() {
                             <p className="mt-1 truncate text-xs text-[var(--text-secondary)]">
                               {asset.description || asset.prompt}
                             </p>
-                            {asset.episode_tags.length > 0 && (
-                              <div className="mt-1.5 flex flex-wrap gap-1">
-                                {asset.episode_tags.map((ep) => (
-                                  <span key={ep} className="pill-badge text-[10px]">
-                                    第{ep}集
-                                  </span>
+                            <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                              {[...asset.episode_tags]
+                                .sort((a, b) => a - b)
+                                .map((ep) => (
+                                  <button
+                                    key={ep}
+                                    type="button"
+                                    onClick={() => handleRemoveEpisodeTag(asset, ep)}
+                                    title={`点击从第 ${ep} 集移除该资产`}
+                                    className="group/ep pill-badge inline-flex items-center gap-0.5 text-[10px] hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-300 transition cursor-pointer"
+                                  >
+                                    <span>第{ep}集</span>
+                                    <Minus className="hidden h-2.5 w-2.5 stroke-[2.5] group-hover/ep:inline" />
+                                  </button>
                                 ))}
-                              </div>
-                            )}
+                              <button
+                                type="button"
+                                onClick={() => openEditEpisodes(asset)}
+                                title="添加或修改关联集数"
+                                className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full border border-dashed border-[var(--accent)]/55 px-1 text-[10px] font-semibold text-[var(--accent-text)] hover:border-[var(--accent)] hover:bg-[var(--accent)] hover:text-white transition cursor-pointer"
+                              >
+                                <Plus className="h-2.5 w-2.5 stroke-[2.5]" />
+                              </button>
+                            </div>
                           </div>
 
                           <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                            <button
-                              onClick={() => setSelectedAssetId(asset.id)}
-                              className="studio-btn text-[11px] px-2.5 py-1"
-                            >
-                              详情
-                            </button>
                             <button
                               onClick={() => handleQuickGenerate(asset)}
                               className="studio-btn-primary text-[11px] px-2.5 py-1"
@@ -1542,6 +1555,14 @@ export function AssetsPage() {
                                 <Mic className="h-3 w-3 text-[var(--success)]" /> 音色
                               </button>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => setSelectedAssetId(asset.id)}
+                              className="ml-auto inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-1.5 text-[12.5px] font-semibold text-white shadow-sm transition hover:opacity-90 active:scale-[0.98] cursor-pointer"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              <span>进入编辑</span>
+                            </button>
                           </div>
                         </div>
                       </div>
@@ -1639,18 +1660,30 @@ export function AssetsPage() {
                                     >
                                       {v.name}
                                     </button>
-                                    {v.episode_tags.length > 0 && (
-                                      <div className="mt-0.5 flex flex-wrap gap-1">
-                                        {v.episode_tags.map((ep) => (
-                                          <span
+                                    <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                                      {[...v.episode_tags]
+                                        .sort((a, b) => a - b)
+                                        .map((ep) => (
+                                          <button
                                             key={ep}
-                                            className="rounded bg-[var(--bg-subtle)] px-1 py-0.2 text-[9px] text-[var(--text-muted)]"
+                                            type="button"
+                                            onClick={() => handleRemoveEpisodeTag(v, ep)}
+                                            title={`点击从第 ${ep} 集移除该子形态`}
+                                            className="group/ep inline-flex items-center gap-0.5 rounded bg-[var(--bg-subtle)] px-1 py-0.2 text-[9px] text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-300 transition cursor-pointer"
                                           >
-                                            第{ep}集
-                                          </span>
+                                            <span>第{ep}集</span>
+                                            <Minus className="hidden h-2 w-2 stroke-[2.5] group-hover/ep:inline" />
+                                          </button>
                                         ))}
-                                      </div>
-                                    )}
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditEpisodes(v)}
+                                        title="添加或修改子形态关联集数"
+                                        className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-dashed border-[var(--accent)]/55 text-[var(--accent-text)] hover:border-[var(--accent)] hover:bg-[var(--accent)] hover:text-white transition cursor-pointer"
+                                      >
+                                        <Plus className="h-2.5 w-2.5 stroke-[2.5]" />
+                                      </button>
+                                    </div>
                                   </div>
                                 </div>
                                 <button
@@ -1686,212 +1719,34 @@ export function AssetsPage() {
         </div>
       )}
 
-      {/* Create Asset Modal */}
-      <Modal
-        open={showCreateModal}
-        onClose={() => setShowCreateModal(false)}
-        title={createParentId ? `新增子${catLabel}` : `新增${catLabel}`}
-        footer={
-          <div className="flex w-full justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setShowCreateModal(false)}
-              className="studio-btn text-xs"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              onClick={() => handleCreateAsset()}
-              disabled={!newName.trim() || creatingAsset}
-              className="studio-btn-primary text-xs"
-            >
-              {creatingAsset ? '提交中...' : '确认新增'}
-            </button>
-          </div>
-        }
-      >
-        <div className="space-y-3.5">
-          <div className="grid grid-cols-2 gap-3">
-            <div className={tab === 'character' ? '' : 'col-span-2'}>
-              <label className="mb-1 block text-xs text-[var(--text-secondary)]">名称</label>
-              <input
-                className="studio-input"
-                placeholder={createParentId ? '如：林晚 · 礼服' : `输入${catLabel}名称`}
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-              />
-            </div>
-            {tab === 'character' && (
-              <div>
-                <label className="mb-1 block text-xs text-[var(--text-secondary)]">角色类型</label>
-                <select
-                  className="studio-input"
-                  value={newRoleType}
-                  onChange={(e) => setNewRoleType(e.target.value)}
-                >
-                  <option value="主角">主角</option>
-                  <option value="配角">配角</option>
-                  <option value="群演">群演</option>
-                </select>
-              </div>
-            )}
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">设定描述</label>
-            <textarea
-              rows={3}
-              className="studio-input text-xs"
-              placeholder="外貌、服装材质、光影氛围..."
-              value={newDesc}
-              onChange={(e) => setNewDesc(e.target.value)}
-            />
-          </div>
-          <div>
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <label className="text-xs text-[var(--text-secondary)]">
-                关联集数
-                <span className="ml-1.5 text-[11px] font-medium text-[var(--accent-text)]">
-                  （已选 {newEpTags.length} 集）
-                </span>
-              </label>
-              {episodes.length > 0 && (
-                <div className="flex items-center gap-2 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setNewEpTags(episodes.map((ep) => ep.episode_number))}
-                    className="text-[var(--accent-text)] hover:underline cursor-pointer"
-                  >
-                    全选
-                  </button>
-                  {newEpTags.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setNewEpTags([])}
-                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                    >
-                      清空
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {episodes.map((ep) => {
-                const checked = newEpTags.includes(ep.episode_number)
-                return (
-                  <button
-                    key={ep.id}
-                    type="button"
-                    onClick={() =>
-                      setNewEpTags((prev) =>
-                        checked
-                          ? prev.filter((x) => x !== ep.episode_number)
-                          : [...prev, ep.episode_number],
-                      )
-                    }
-                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs transition cursor-pointer ${
-                      checked
-                        ? 'bg-[var(--accent)] font-semibold text-white shadow-sm ring-1 ring-[var(--accent)]'
-                        : 'bg-[var(--bg-subtle)] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    {checked && <Check className="h-3 w-3 shrink-0" />}
-                    第{ep.episode_number}集
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-          <div>
-            <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">
-              图片（可选，可直接上传）
-            </label>
-            <div className="card-subtle flex items-center justify-between gap-3 p-2.5">
-              {newImagePreview && newImageFile ? (
-                <>
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <img
-                      src={newImagePreview}
-                      alt={newImageFile.name}
-                      onClick={() => setLightbox({ src: newImagePreview, title: newImageFile.name })}
-                      className="h-12 w-16 shrink-0 cursor-zoom-in rounded-lg object-cover"
-                      style={{ backgroundColor: 'var(--bg-media)' }}
-                      title="点击放大查看"
-                    />
-                    <span className="truncate text-xs text-[var(--text-primary)]">
-                      {newImageFile.name}
-                    </span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <label className="studio-btn cursor-pointer text-[11px] py-1 px-2.5 bg-[var(--bg-surface)]">
-                      <Upload className="h-3 w-3 text-[var(--accent)]" /> 替换
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0]
-                          e.target.value = ''
-                          if (!f) return
-                          if (newImagePreview) URL.revokeObjectURL(newImagePreview)
-                          setNewImageFile(f)
-                          setNewImagePreview(URL.createObjectURL(f))
-                        }}
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (newImagePreview) URL.revokeObjectURL(newImagePreview)
-                        setNewImageFile(null)
-                        setNewImagePreview(null)
-                      }}
-                      className="rounded-lg px-2 py-1 text-[11px] text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] transition"
-                    >
-                      清除
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <span className="text-xs text-[var(--text-muted)]">
-                    未选择图片（也可新增后再 AI 生图或上传）
-                  </span>
-                  <label className="studio-btn cursor-pointer text-xs py-1.5 px-3 bg-[var(--bg-surface)] shrink-0">
-                    <Upload className="h-3.5 w-3.5 text-[var(--accent)]" /> 上传图片
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0]
-                        e.target.value = ''
-                        if (!f) return
-                        if (newImagePreview) URL.revokeObjectURL(newImagePreview)
-                        setNewImageFile(f)
-                        setNewImagePreview(URL.createObjectURL(f))
-                      }}
-                    />
-                  </label>
-                </>
-              )}
-            </div>
-          </div>
-
-          {tab === 'character' && (
-            <div>
-              <label className="mb-1 block text-xs text-[var(--text-secondary)]">音色描述</label>
-              <input
-                className="studio-input text-xs"
-                placeholder="如：清冷干练女声"
-                value={newVoiceDesc}
-                onChange={(e) => setNewVoiceDesc(e.target.value)}
-              />
-            </div>
-          )}
-        </div>
-      </Modal>
+      {/* Create Asset Modal (Unified 2-Mode Generate-Preview + Local Upload, Locked Category + Multi-Episode Picker) */}
+      {projectId && (
+        <QuickAddAssetModal
+          open={showCreateModal}
+          onClose={() => setShowCreateModal(false)}
+          projectId={projectId}
+          defaultCategory={createCategory}
+          lockCategory
+          title={
+            createParentId
+              ? `新增子${createCategory === 'character' ? '角色' : createCategory === 'scene' ? '场景' : '道具'}`
+              : `新增${createCategory === 'character' ? '角色' : createCategory === 'scene' ? '场景' : '道具'}`
+          }
+          parentId={createParentId}
+          defaultName={createDefaultName}
+          defaultRoleType={createDefaultRoleType}
+          episodes={episodes}
+          defaultEpisodeTags={createDefaultEpTags}
+          defaultResolution={project?.image_resolution || '2K'}
+          assets={assets}
+          onSuccess={async () => {
+            if (createParentId) {
+              setExpandedParents((prev) => ({ ...prev, [createParentId]: true }))
+            }
+            await loadData()
+          }}
+        />
+      )}
 
       {/* Voice Binding Modal (Local Audio Upload / Replace / Delete) */}
       <Modal
@@ -2572,6 +2427,87 @@ export function AssetsPage() {
         title={lightbox?.title}
         onClose={() => setLightbox(null)}
       />
+
+      {/* Edit Episode Tags Modal */}
+      <Modal
+        open={Boolean(editingEpAsset)}
+        onClose={() => setEditingEpAsset(null)}
+        title="选择关联集数"
+        subtitle={editingEpAsset?.name}
+        maxWidthClass="max-w-lg"
+        footer={
+          <div className="flex w-full justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setEditingEpAsset(null)}
+              className="studio-btn text-xs"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={editingEpSaving}
+              onClick={handleSaveEpisodes}
+              className="studio-btn-primary text-xs"
+            >
+              {editingEpSaving ? '保存中...' : '保存并同步'}
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
+            <span>
+              已选 <strong className="text-[var(--accent-text)]">{editingEpDraft.length}</strong> 集
+              （保存后自动按从小到大排列并同步到分集视频）
+            </span>
+            <div className="flex items-center gap-2.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setEditingEpDraft(episodes.map((e) => e.episode_number))}
+                className="text-[var(--accent-text)] hover:underline cursor-pointer"
+              >
+                全选
+              </button>
+              {editingEpDraft.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setEditingEpDraft([])}
+                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  清空
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="flex max-h-60 flex-wrap gap-1.5 overflow-y-auto pr-0.5">
+            {episodes.map((ep) => {
+              const checked = editingEpDraft.includes(ep.episode_number)
+              return (
+                <button
+                  key={ep.id}
+                  type="button"
+                  onClick={() =>
+                    setEditingEpDraft((prev) =>
+                      checked
+                        ? prev.filter((x) => x !== ep.episode_number)
+                        : [...prev, ep.episode_number].sort((a, b) => a - b),
+                    )
+                  }
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs transition cursor-pointer ${
+                    checked
+                      ? 'bg-[var(--accent)] font-semibold text-white shadow-sm ring-1 ring-[var(--accent)]'
+                      : 'bg-[var(--bg-subtle)] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {checked && <Check className="h-3 w-3 shrink-0" />}
+                  第{ep.episode_number}集
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      </Modal>
 
       {/* View Full Asset Name & Rename Modal */}
       <Modal
