@@ -5,6 +5,7 @@ backend/app/data/
 *.db-wal
 .env
 .env.*
+.version.json
 
 # ===== Python 虚拟环境与缓存 =====
 backend/.venv/

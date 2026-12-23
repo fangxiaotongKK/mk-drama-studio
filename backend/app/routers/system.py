@@ -1,20 +1,31 @@
 """
 手动检查更新与一键拉取更新接口（仅在用户点击「检查更新」时触发，启动时不自动拉取）。
-严守隐私边界：仅通过 git fetch / git pull --ff-only 同步代码与预编译前端，绝不触碰 backend/app/data/。
+支持双模式：
+1. Git 模式（本机已安装 Git 且存在 .git）：使用 git fetch / git pull --ff-only 增量同步；
+2. 免 Git 直连模式（同事电脑没装 Git 也能用）：通过 GitHub 公开 API 比对最新提交，并下载源码 ZIP 精准覆盖更新；
+两种模式均严守隐私边界：绝不触碰 backend/app/data/（剧本、资产图、成片与 API 密钥）和 .venv/。
 """
 
 import asyncio
+import io
+import json
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import APIRouter
 
 router = APIRouter(prefix="/api/system", tags=["system"])
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+GITHUB_OWNER = "fangxiaotongKK"
+GITHUB_REPO = "mk-drama-studio"
+GITHUB_BRANCH = "main"
+VERSION_FILE = REPO_ROOT / ".version.json"
 
 
 def _run_git(args: list[str], timeout: int = 25) -> tuple[int, str, str]:
@@ -61,27 +72,246 @@ def _resolve_upstream(branch: str) -> str | None:
     return None
 
 
-def _check_update_sync() -> dict[str, Any]:
-    if not shutil.which("git"):
+def _read_local_version_file() -> dict[str, str] | None:
+    if not VERSION_FILE.is_file():
+        return None
+    try:
+        data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("hash"):
+            return {
+                "hash": str(data.get("hash") or "")[:7],
+                "full_hash": str(data.get("full_hash") or data.get("hash") or ""),
+                "message": str(data.get("message") or "本地版本"),
+                "date": str(data.get("date") or ""),
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _write_local_version_file(commit: dict[str, str]) -> None:
+    try:
+        VERSION_FILE.write_text(json.dumps(commit, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _install_requirements() -> bool:
+    req_file = REPO_ROOT / "backend" / "requirements.txt"
+    if not req_file.is_file():
+        return False
+    pip_res = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "-r",
+            str(req_file),
+            "-i",
+            "https://pypi.tuna.tsinghua.edu.cn/simple",
+        ],
+        cwd=str(REPO_ROOT / "backend"),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        timeout=180,
+    )
+    if pip_res.returncode != 0:
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-r", str(req_file)],
+            cwd=str(REPO_ROOT / "backend"),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=180,
+        )
+    return True
+
+
+def _check_update_via_github_api() -> dict[str, Any]:
+    local_v = _read_local_version_file()
+    local_full = (local_v or {}).get("full_hash", "")
+    local_short = (local_v or {}).get("hash", "")
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "MK-Drama-Studio/1.0"}
+    try:
+        with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+            r = client.get(
+                f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/commits",
+                params={"sha": GITHUB_BRANCH, "per_page": 20},
+                headers=headers,
+            )
+            if r.status_code >= 400:
+                return {
+                    "ok": False,
+                    "git_available": False,
+                    "remote_configured": True,
+                    "current_commit": local_v,
+                    "has_update": False,
+                    "behind_count": 0,
+                    "commits": [],
+                    "message": f"连接 GitHub 检查更新失败 ({r.status_code})，请稍后重试或检查网络。",
+                }
+            items = r.json()
+    except Exception as exc:
         return {
             "ok": False,
             "git_available": False,
-            "remote_configured": False,
+            "remote_configured": True,
+            "current_commit": local_v,
             "has_update": False,
             "behind_count": 0,
             "commits": [],
-            "message": "本机未安装 Git，无法在线检查更新。",
+            "message": f"连接 GitHub 超时或失败：{exc}",
         }
-    if not (REPO_ROOT / ".git").exists():
+
+    if not isinstance(items, list) or not items:
         return {
-            "ok": False,
-            "git_available": True,
-            "remote_configured": False,
+            "ok": True,
+            "git_available": False,
+            "remote_configured": True,
+            "current_commit": local_v,
             "has_update": False,
             "behind_count": 0,
             "commits": [],
-            "message": "当前目录不是 Git 仓库（若是压缩包解压安装，需通过 git clone 安装后才能一键更新）。",
+            "message": "远端暂无新版本",
         }
+
+    def _fmt(item: dict[str, Any]) -> dict[str, str]:
+        sha = str(item.get("sha") or "")
+        cm = item.get("commit") or {}
+        msg = str(cm.get("message") or "").splitlines()[0].strip()
+        dt = str((cm.get("committer") or {}).get("date") or "").replace("T", " ")[:16]
+        return {"hash": sha[:7], "full_hash": sha, "message": msg, "date": dt}
+
+    latest = _fmt(items[0])
+    pending: list[dict[str, str]] = []
+    matched = False
+    for it in items:
+        f = _fmt(it)
+        if (local_full and f["full_hash"] == local_full) or (local_short and f["hash"] == local_short):
+            matched = True
+            break
+        pending.append({"hash": f["hash"], "message": f["message"], "date": f["date"]})
+
+    if not local_v:
+        # First check without version file: treat latest as available update
+        pending = [{"hash": latest["hash"], "message": latest["message"], "date": latest["date"]}]
+
+    has_update = len(pending) > 0 if matched or not local_v else (latest["hash"] != local_short)
+    behind = len(pending) if has_update else 0
+
+    return {
+        "ok": True,
+        "git_available": False,
+        "remote_configured": True,
+        "remote_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}",
+        "branch": GITHUB_BRANCH,
+        "current_commit": local_v or {"hash": "local", "message": "本地绿色版", "date": ""},
+        "latest_commit": {"hash": latest["hash"], "message": latest["message"], "date": latest["date"]},
+        "has_update": has_update,
+        "behind_count": behind,
+        "commits": pending if has_update else [],
+        "message": f"发现 {behind} 条新版本更新（免 Git 直连模式）" if has_update else "当前已是最新版本",
+    }
+
+
+def _apply_update_via_github_zip() -> dict[str, Any]:
+    headers = {"User-Agent": "MK-Drama-Studio/1.0"}
+    try:
+        with httpx.Client(timeout=120.0, follow_redirects=True) as client:
+            meta_r = client.get(
+                f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/commits/{GITHUB_BRANCH}",
+                headers={**headers, "Accept": "application/vnd.github+json"},
+            )
+            latest_commit = None
+            if meta_r.status_code == 200:
+                m = meta_r.json()
+                sha = str(m.get("sha") or "")
+                cm = m.get("commit") or {}
+                latest_commit = {
+                    "hash": sha[:7],
+                    "full_hash": sha,
+                    "message": str(cm.get("message") or "").splitlines()[0].strip(),
+                    "date": str((cm.get("committer") or {}).get("date") or "").replace("T", " ")[:16],
+                }
+
+            zip_r = client.get(
+                f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/archive/refs/heads/{GITHUB_BRANCH}.zip",
+                headers=headers,
+            )
+            if zip_r.status_code >= 400:
+                return {"ok": False, "message": f"下载更新包失败 ({zip_r.status_code})，请稍后重试。"}
+            raw_zip = zip_r.content
+    except Exception as exc:
+        return {"ok": False, "message": f"下载更新包失败：{exc}"}
+
+    protected_prefixes = ("backend/app/data/", "backend/.venv/", "frontend/node_modules/", ".git/")
+    old_req = (REPO_ROOT / "backend" / "requirements.txt").read_bytes() if (REPO_ROOT / "backend" / "requirements.txt").is_file() else b""
+    backend_changed = False
+    frontend_changed = False
+    written = 0
+
+    with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            parts = info.filename.split("/", 1)
+            if len(parts) < 2 or not parts[1]:
+                continue
+            rel = parts[1]
+            if any(rel.startswith(p) for p in protected_prefixes) or rel.endswith((".db", ".db-shm", ".db-wal")):
+                continue
+            target = (REPO_ROOT / rel).resolve()
+            if not str(target).startswith(str(REPO_ROOT.resolve())):
+                continue
+            data = zf.read(info)
+            if target.is_file():
+                try:
+                    if target.read_bytes() == data:
+                        continue
+                except Exception:
+                    pass
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            written += 1
+            if rel.startswith("backend/app/") and rel.endswith(".py"):
+                backend_changed = True
+            if rel.startswith("frontend/dist/"):
+                frontend_changed = True
+
+    new_req = (REPO_ROOT / "backend" / "requirements.txt").read_bytes() if (REPO_ROOT / "backend" / "requirements.txt").is_file() else b""
+    req_installed = False
+    if new_req != old_req:
+        req_installed = _install_requirements()
+
+    if latest_commit:
+        _write_local_version_file(latest_commit)
+
+    if written == 0:
+        msg = "当前已是最新版本，无需更新。"
+    elif backend_changed:
+        msg = f"已更新 {written} 个文件！本次包含后端改动，请关闭黑色后端窗口后重新双击「启动短剧工坊.bat」生效。"
+    else:
+        msg = f"已更新 {written} 个文件！点击下方「立即刷新页面」即可使用新版。"
+
+    return {
+        "ok": True,
+        "changed_count": written,
+        "current_commit": latest_commit,
+        "requirements_installed": req_installed,
+        "backend_changed": backend_changed,
+        "frontend_changed": frontend_changed,
+        "message": msg,
+    }
+
+
+def _check_update_sync() -> dict[str, Any]:
+    # Prefer native Git when both Git and .git are available; otherwise seamlessly use public GitHub HTTP API
+    if not shutil.which("git") or not (REPO_ROOT / ".git").exists():
+        return _check_update_via_github_api()
 
     rc_b, branch_out, _ = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], timeout=10)
     branch = branch_out if rc_b == 0 and branch_out else "main"
@@ -89,20 +319,8 @@ def _check_update_sync() -> dict[str, Any]:
 
     rc_r, remote_url, _ = _run_git(["remote", "get-url", "origin"], timeout=10)
     if rc_r != 0 or not remote_url:
-        return {
-            "ok": True,
-            "git_available": True,
-            "remote_configured": False,
-            "branch": branch,
-            "current_commit": current_commit,
-            "latest_commit": current_commit,
-            "has_update": False,
-            "behind_count": 0,
-            "commits": [],
-            "message": "尚未绑定远端 Git 仓库（origin），请先绑定私有仓库地址后再检查更新。",
-        }
+        return _check_update_via_github_api()
 
-    # Fetch remote refs without modifying working tree
     rc_f, _, err_f = _run_git(["fetch", "origin", "--quiet"], timeout=30)
     if rc_f != 0:
         return {
@@ -115,7 +333,7 @@ def _check_update_sync() -> dict[str, Any]:
             "has_update": False,
             "behind_count": 0,
             "commits": [],
-            "message": f"拉取远端版本信息失败：{err_f or '请检查网络或仓库访问权限'}",
+            "message": f"拉取远端版本信息失败：{err_f or '请检查网络或代理设置'}",
         }
 
     upstream = _resolve_upstream(branch)
@@ -167,7 +385,7 @@ def _check_update_sync() -> dict[str, Any]:
 
 def _apply_update_sync() -> dict[str, Any]:
     if not shutil.which("git") or not (REPO_ROOT / ".git").exists():
-        return {"ok": False, "message": "当前目录不支持 Git 在线更新。"}
+        return _apply_update_via_github_zip()
 
     rc_b, branch_out, _ = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], timeout=10)
     branch = branch_out if rc_b == 0 and branch_out else "main"
@@ -193,37 +411,7 @@ def _apply_update_sync() -> dict[str, Any]:
 
     requirements_installed = False
     if "backend/requirements.txt" in changed_files:
-        req_file = REPO_ROOT / "backend" / "requirements.txt"
-        if req_file.is_file():
-            pip_res = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "install",
-                    "-r",
-                    str(req_file),
-                    "-i",
-                    "https://pypi.tuna.tsinghua.edu.cn/simple",
-                ],
-                cwd=str(REPO_ROOT / "backend"),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="ignore",
-                timeout=180,
-            )
-            if pip_res.returncode != 0:
-                subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "-r", str(req_file)],
-                    cwd=str(REPO_ROOT / "backend"),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="ignore",
-                    timeout=180,
-                )
-            requirements_installed = True
+        requirements_installed = _install_requirements()
 
     backend_changed = any(f.startswith("backend/app/") and f.endswith(".py") for f in changed_files)
     frontend_changed = any(f.startswith("frontend/dist/") for f in changed_files)
