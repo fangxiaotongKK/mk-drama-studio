@@ -1408,7 +1408,7 @@ export function ShotWorkbenchPage() {
                       <div className="ml-auto flex items-center gap-2">
                         <label
                           className="studio-icon-btn cursor-pointer bg-[var(--bg-subtle)]"
-                          title="上传本地视频片段"
+                          title={currentShot.video_url ? '替换本地视频片段' : '上传本地视频片段'}
                         >
                           <Upload className="h-4 w-4" />
                           <input

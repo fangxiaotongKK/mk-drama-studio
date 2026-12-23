@@ -678,7 +678,7 @@ export function AssetsPage() {
                     </button>
                   )}
                   <label className="cursor-pointer rounded-xl bg-black/60 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-md hover:bg-black/75 transition inline-flex items-center gap-1.5">
-                    <Upload className="h-3.5 w-3.5" /> 替换
+                    <Upload className="h-3.5 w-3.5" /> {selectedAsset.image_url ? '替换' : '上传'}
                     <input
                       type="file"
                       accept="image/*"
@@ -1349,7 +1349,7 @@ export function AssetsPage() {
                               <Sparkles className="h-3 w-3" /> 生图
                             </button>
                             <label className="studio-btn cursor-pointer text-[11px] px-2.5 py-1">
-                              <Upload className="h-3 w-3" /> 传图
+                              <Upload className="h-3 w-3" /> {asset.image_url ? '替换' : '上传'}
                               <input
                                 type="file"
                                 accept="image/*"
