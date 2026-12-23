@@ -12,6 +12,7 @@ import json
 import shutil
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -131,30 +132,53 @@ def _install_requirements() -> bool:
     return True
 
 
+def _fetch_github_commits_public(client: httpx.Client) -> list[dict[str, str]]:
+    """Fetch recent commits via GitHub's public Atom feed (no 60/hr api.github.com rate limit)."""
+    headers = {"User-Agent": "MK-Drama-Studio/1.0"}
+    r = client.get(
+        f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/commits/{GITHUB_BRANCH}.atom",
+        headers=headers,
+    )
+    if r.status_code == 200 and r.text.strip():
+        root = ET.fromstring(r.text)
+        ns = {"a": "http://www.w3.org/2005/Atom"}
+        out: list[dict[str, str]] = []
+        for entry in root.findall("a:entry", ns)[:20]:
+            raw_id = entry.findtext("a:id", "", ns) or ""
+            sha = raw_id.rsplit("/", 1)[-1].strip()
+            title = (entry.findtext("a:title", "", ns) or "").splitlines()[0].strip()
+            upd = (entry.findtext("a:updated", "", ns) or "").replace("T", " ")[:16]
+            if sha:
+                out.append({"hash": sha[:7], "full_hash": sha, "message": title, "date": upd})
+        if out:
+            return out
+
+    # Fallback to REST API if Atom feed unavailable
+    r2 = client.get(
+        f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/commits",
+        params={"sha": GITHUB_BRANCH, "per_page": 20},
+        headers={**headers, "Accept": "application/vnd.github+json"},
+    )
+    r2.raise_for_status()
+    items = r2.json() or []
+    out2: list[dict[str, str]] = []
+    for it in items:
+        sha = str(it.get("sha") or "")
+        cm = it.get("commit") or {}
+        msg = str(cm.get("message") or "").splitlines()[0].strip()
+        dt = str((cm.get("committer") or {}).get("date") or "").replace("T", " ")[:16]
+        if sha:
+            out2.append({"hash": sha[:7], "full_hash": sha, "message": msg, "date": dt})
+    return out2
+
+
 def _check_update_via_github_api() -> dict[str, Any]:
     local_v = _read_local_version_file()
     local_full = (local_v or {}).get("full_hash", "")
     local_short = (local_v or {}).get("hash", "")
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "MK-Drama-Studio/1.0"}
     try:
         with httpx.Client(timeout=20.0, follow_redirects=True) as client:
-            r = client.get(
-                f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/commits",
-                params={"sha": GITHUB_BRANCH, "per_page": 20},
-                headers=headers,
-            )
-            if r.status_code >= 400:
-                return {
-                    "ok": False,
-                    "git_available": False,
-                    "remote_configured": True,
-                    "current_commit": local_v,
-                    "has_update": False,
-                    "behind_count": 0,
-                    "commits": [],
-                    "message": f"连接 GitHub 检查更新失败 ({r.status_code})，请稍后重试或检查网络。",
-                }
-            items = r.json()
+            items = _fetch_github_commits_public(client)
     except Exception as exc:
         return {
             "ok": False,
@@ -164,10 +188,10 @@ def _check_update_via_github_api() -> dict[str, Any]:
             "has_update": False,
             "behind_count": 0,
             "commits": [],
-            "message": f"连接 GitHub 超时或失败：{exc}",
+            "message": f"连接 GitHub 检查更新失败：{exc}",
         }
 
-    if not isinstance(items, list) or not items:
+    if not items:
         return {
             "ok": True,
             "git_available": False,
@@ -179,25 +203,16 @@ def _check_update_via_github_api() -> dict[str, Any]:
             "message": "远端暂无新版本",
         }
 
-    def _fmt(item: dict[str, Any]) -> dict[str, str]:
-        sha = str(item.get("sha") or "")
-        cm = item.get("commit") or {}
-        msg = str(cm.get("message") or "").splitlines()[0].strip()
-        dt = str((cm.get("committer") or {}).get("date") or "").replace("T", " ")[:16]
-        return {"hash": sha[:7], "full_hash": sha, "message": msg, "date": dt}
-
-    latest = _fmt(items[0])
+    latest = items[0]
     pending: list[dict[str, str]] = []
     matched = False
-    for it in items:
-        f = _fmt(it)
+    for f in items:
         if (local_full and f["full_hash"] == local_full) or (local_short and f["hash"] == local_short):
             matched = True
             break
         pending.append({"hash": f["hash"], "message": f["message"], "date": f["date"]})
 
     if not local_v:
-        # First check without version file: treat latest as available update
         pending = [{"hash": latest["hash"], "message": latest["message"], "date": latest["date"]}]
 
     has_update = len(pending) > 0 if matched or not local_v else (latest["hash"] != local_short)
@@ -214,7 +229,7 @@ def _check_update_via_github_api() -> dict[str, Any]:
         "has_update": has_update,
         "behind_count": behind,
         "commits": pending if has_update else [],
-        "message": f"发现 {behind} 条新版本更新（免 Git 直连模式）" if has_update else "当前已是最新版本",
+        "message": f"发现 {behind} 条新版本更新" if has_update else "当前已是最新版本",
     }
 
 
@@ -222,21 +237,13 @@ def _apply_update_via_github_zip() -> dict[str, Any]:
     headers = {"User-Agent": "MK-Drama-Studio/1.0"}
     try:
         with httpx.Client(timeout=120.0, follow_redirects=True) as client:
-            meta_r = client.get(
-                f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/commits/{GITHUB_BRANCH}",
-                headers={**headers, "Accept": "application/vnd.github+json"},
-            )
             latest_commit = None
-            if meta_r.status_code == 200:
-                m = meta_r.json()
-                sha = str(m.get("sha") or "")
-                cm = m.get("commit") or {}
-                latest_commit = {
-                    "hash": sha[:7],
-                    "full_hash": sha,
-                    "message": str(cm.get("message") or "").splitlines()[0].strip(),
-                    "date": str((cm.get("committer") or {}).get("date") or "").replace("T", " ")[:16],
-                }
+            try:
+                commits = _fetch_github_commits_public(client)
+                if commits:
+                    latest_commit = commits[0]
+            except Exception:
+                pass
 
             zip_r = client.get(
                 f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/archive/refs/heads/{GITHUB_BRANCH}.zip",
