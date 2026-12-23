@@ -63,7 +63,7 @@ export function AppLayout({
           to="/"
           className="flex items-center gap-2.5 shrink-0 transition hover:opacity-85"
         >
-          <img src="/favicon.svg" alt="MK" className="h-7 w-7 rounded-lg shadow-sm" />
+          <img src="/logo.png?v=2" alt="MK" className="h-7 w-7 object-contain" />
           <div className="flex items-baseline gap-2">
             <span className="text-[14px] font-semibold tracking-wide text-[var(--text-primary)]">
               MK 短剧工坊

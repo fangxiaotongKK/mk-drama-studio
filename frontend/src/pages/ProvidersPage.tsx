@@ -4,24 +4,17 @@ import { api } from '../api/client'
 import { AppLayout } from '../components/AppLayout'
 import { Modal } from '../components/OverlayPrimitives'
 import { useStudio } from '../context/StudioContext'
-import type { CapabilityType, ModelProvider } from '../types'
+import type { ModelProvider } from '../types'
+
+type VisibleCapability = 'image' | 'video'
 
 const CAP_META: Record<
-  CapabilityType,
+  VisibleCapability,
   { label: string; desc: string; protocols: Array<{ value: string; label: string }> }
 > = {
-  llm: {
-    label: '文本大模型',
-    desc: '剧本排版优化、摘要解析、按《批量出图规则》提取资产与自动拆镜',
-    protocols: [
-      { value: 'gemini_cli', label: 'Google Gemini CLI 本地直连（Google 账号免费）' },
-      { value: 'google_gemini', label: 'Google AI Studio 官方免费 Gemini API' },
-      { value: 'openai_compatible', label: 'OpenAI 兼容协议 (DeepSeek/通义/豆包)' },
-    ],
-  },
   image: {
     label: '生图模型',
-    desc: '角色四视图定妆、子形象换装、场景空镜与道具产品照',
+    desc: '角色六视图定妆、子形象换装、场景空镜与道具产品照',
     protocols: [
       { value: 'dingdang_image', label: '叮当共振 生图 API (api.lk888.ai · 实时单价)' },
       { value: 'manju_image', label: 'Manju 免费生图 API (manju.my)' },
@@ -44,7 +37,7 @@ const CAP_META: Record<
 
 export function ProvidersPage() {
   const { providers, refreshProviders, notify, confirmDelete } = useStudio()
-  const [activeCap, setActiveCap] = useState<CapabilityType>('video')
+  const [activeCap, setActiveCap] = useState<VisibleCapability>('image')
   const [editing, setEditing] = useState<ModelProvider | null>(null)
   const [showModal, setShowModal] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
@@ -168,12 +161,12 @@ export function ProvidersPage() {
       }
     >
       <div className="flex h-full overflow-hidden">
-        {/* Left 4 Capability Tabs */}
+        {/* Left 2 Capability Tabs */}
         <aside className="w-60 shrink-0 border-r border-[var(--hairline)] bg-[var(--bg-surface)]/55 p-3 space-y-1.5">
           <div className="px-3 pb-1.5 text-[11px] font-medium text-[var(--text-muted)]">
-            3 大 AI 能力槽位
+            2 大 AI 能力槽位
           </div>
-          {(Object.keys(CAP_META) as CapabilityType[]).map((cap) => {
+          {(Object.keys(CAP_META) as VisibleCapability[]).map((cap) => {
             const count = providers.filter((p) => p.capability === cap).length
             return (
               <button
@@ -356,7 +349,7 @@ export function ProvidersPage() {
             <label className="mb-1 block text-xs text-[var(--text-secondary)]">模型 ID</label>
             <input
               className="studio-input font-mono text-xs"
-              placeholder="deepseek-chat / kling-v2"
+              placeholder="tt-image-2.5 / seedance-2.5"
               value={modelName}
               onChange={(e) => setModelName(e.target.value)}
             />

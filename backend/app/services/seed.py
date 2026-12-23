@@ -14,8 +14,8 @@ from ..database import db_session, dumps, now_iso
 
 def seed_initial_data() -> None:
     with db_session() as conn:
-        # Remove deprecated enhance/tts capabilities & redundant mock providers
-        conn.execute("DELETE FROM model_providers WHERE capability IN ('enhance', 'tts') OR protocol = 'mock'")
+        # Remove deprecated enhance/tts/llm capabilities & redundant mock providers
+        conn.execute("DELETE FROM model_providers WHERE capability IN ('enhance', 'tts', 'llm') OR protocol = 'mock'")
         # Recover any orphaned generating statuses left over from interrupted/failed runs
         conn.execute("UPDATE assets SET status = CASE WHEN image_url IS NOT NULL AND image_url != '' THEN 'ready' ELSE 'pending' END WHERE status = 'generating'")
         conn.execute("UPDATE shots SET status = CASE WHEN video_url IS NOT NULL AND video_url != '' THEN 'ready' ELSE 'pending' END WHERE status = 'generating'")
@@ -26,47 +26,7 @@ def seed_initial_data() -> None:
 def _ensure_real_api_providers(conn) -> None:
     ts = now_iso()
     defaults = [
-        # 1. LLM (Google Free / Pro + OpenAI compatible)
-        (
-            "prov_llm_gemini_cli",
-            "llm",
-            "Google Gemini CLI 本地直连 (Google账号免费)",
-            "gemini_cli",
-            "local://gemini-cli",
-            "",
-            "gemini-2.5-pro",
-            1,
-            1,
-            "Google账号免费",
-            dumps({"note": "安装 @google/gemini-cli 并用 Google 账号登录后即可全自动拆剧本/拆镜"}),
-        ),
-        (
-            "prov_llm_gemini_api",
-            "llm",
-            "Google AI Studio 免费 Gemini API",
-            "google_gemini",
-            "https://generativelanguage.googleapis.com/v1beta",
-            "",
-            "gemini-2.5-flash",
-            1,
-            0,
-            "官方免费层",
-            dumps({"temperature": 0.5}),
-        ),
-        (
-            "prov_llm_openai",
-            "llm",
-            "DeepSeek / OpenAI 兼容通道",
-            "openai_compatible",
-            "https://api.deepseek.com/v1",
-            "",
-            "deepseek-chat",
-            1,
-            0,
-            "按量计费",
-            dumps({"temperature": 0.7}),
-        ),
-        # 2. Image (Dingdang + ZZAI + Manju Free real API slots — keys left empty for clean sharing)
+        # 1. Image (Dingdang + ZZAI + Manju Free real API slots — keys left empty for clean sharing)
         (
             "prov_img_dingdang",
             "image",
