@@ -47,7 +47,6 @@ export function HomePage() {
   const [styleName, setStyleName] = useState('真人影视质感')
   const [stylePrompt, setStylePrompt] = useState(STYLE_PRESETS['短剧'][0].prompt)
   const [videoRatio, setVideoRatio] = useState('9:16')
-  const [optimizeFormat, setOptimizeFormat] = useState(false)
   const [scriptText, setScriptText] = useState('')
   const [scriptFile, setScriptFile] = useState<File | null>(null)
   const [submitting, setSubmitting] = useState(false)
@@ -91,7 +90,7 @@ export function HomePage() {
       fd.append('scene_ratio', '16:9')
       fd.append('image_resolution', '2K')
       fd.append('video_resolution', '720P')
-      fd.append('optimize_script_format', String(optimizeFormat))
+      fd.append('optimize_script_format', 'false')
       if (scriptText.trim()) fd.append('script_text', scriptText)
       if (scriptFile) fd.append('script_file', scriptFile)
 
@@ -236,17 +235,7 @@ export function HomePage() {
                   onChange={(e) => setScriptText(e.target.value)}
                 />
 
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={optimizeFormat}
-                      onChange={(e) => setOptimizeFormat(e.target.checked)}
-                      className="rounded accent-[var(--accent)]"
-                    />
-                    <span>创建时自动规整排版格式</span>
-                  </label>
-
+                <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
                   <button
                     type="submit"
                     disabled={submitting || !name.trim()}

@@ -6,7 +6,6 @@ import {
   FileUp,
   Save,
   Sparkles,
-  Wand2,
 } from 'lucide-react'
 import React, { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
@@ -118,21 +117,6 @@ export function ScriptPage() {
       notify(`已补录 ${res.added} 集剧本`, 'success')
     } catch (err: any) {
       notify(err.message, 'error')
-    }
-  }
-
-  const handleOptimize = async () => {
-    if (!projectId || !currentEp) return
-    try {
-      await api.updateEpisode(projectId, currentEp.id, {
-        title: draftTitle,
-        script_content: draftContent,
-      })
-      await api.optimizeScript(projectId, currentEp.id)
-      await refreshTasks()
-      notify('已提交排版优化任务', 'info')
-    } catch (e: any) {
-      notify(e.message, 'error')
     }
   }
 
@@ -248,9 +232,6 @@ export function ScriptPage() {
 
             {activeTab === 'script' && currentEp && (
               <div className="flex items-center gap-2">
-                <button onClick={handleOptimize} className="studio-btn text-xs">
-                  <Wand2 className="h-3.5 w-3.5 text-[var(--accent)]" /> AI 规整排版
-                </button>
                 <button
                   onClick={handleSaveEpisode}
                   disabled={saving}
