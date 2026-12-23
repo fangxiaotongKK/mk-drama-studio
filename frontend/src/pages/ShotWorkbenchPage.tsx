@@ -22,6 +22,7 @@ import {
   Trash2,
   Upload,
   Volume2,
+  ZoomIn,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
@@ -29,6 +30,7 @@ import { api } from '../api/client'
 import { AppLayout } from '../components/AppLayout'
 import { ExportModal } from '../components/ExportModal'
 import { FrameLabelerModal } from '../components/FrameLabelerModal'
+import { ImageLightboxModal } from '../components/ImageLightboxModal'
 import { Drawer, Modal } from '../components/OverlayPrimitives'
 import { BatchScheduleModal, SingleShotScheduleModal } from '../components/ScheduleVideoModal'
 import { SlateContinuityModal } from '../components/SlateContinuityModal'
@@ -99,6 +101,7 @@ export function ShotWorkbenchPage() {
   const [showLabelerModal, setShowLabelerModal] = useState(false)
   const [showVoiceExtractModal, setShowVoiceExtractModal] = useState(false)
   const [voicePreviewAssetId, setVoicePreviewAssetId] = useState<string | null>(null)
+  const [lightbox, setLightbox] = useState<{ src: string; title: string } | null>(null)
   const [voiceBusy, setVoiceBusy] = useState(false)
   const voiceReplaceInputRef = useRef<HTMLInputElement | null>(null)
   const [singleScheduleShot, setSingleScheduleShot] = useState<Shot | null>(null)
@@ -1060,6 +1063,19 @@ export function ShotWorkbenchPage() {
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
+                          {!isAudio && a.image_url && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setLightbox({ src: a.image_url!, title: a.name })
+                              }}
+                              className="absolute left-8 top-1.5 rounded-lg bg-black/65 p-1 text-white/85 hover:bg-[var(--accent)] hover:text-white transition"
+                              title="放大查看原图"
+                            >
+                              <ZoomIn className="h-3 w-3" />
+                            </button>
+                          )}
 
                           {currentShot && !a.image_url && a.category !== 'material' && !isAudio && (
                             <button
@@ -2357,6 +2373,13 @@ export function ShotWorkbenchPage() {
           </pre>
         </div>
       </Drawer>
+
+      <ImageLightboxModal
+        open={Boolean(lightbox)}
+        src={lightbox?.src || null}
+        title={lightbox?.title}
+        onClose={() => setLightbox(null)}
+      />
     </AppLayout>
   )
 }

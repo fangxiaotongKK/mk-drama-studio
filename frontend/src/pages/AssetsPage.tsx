@@ -21,12 +21,14 @@ import {
   Upload,
   Volume2,
   Wand2,
+  ZoomIn,
 } from 'lucide-react'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { AppLayout } from '../components/AppLayout'
 import { AssetImageEditorModal } from '../components/AssetImageEditorModal'
+import { ImageLightboxModal } from '../components/ImageLightboxModal'
 import { Modal } from '../components/OverlayPrimitives'
 import {
   extractAssetIdsFromPrompt,
@@ -150,6 +152,7 @@ export function AssetsPage() {
   const [batchSearch, setBatchSearch] = useState('')
   const [batchSelectedIds, setBatchSelectedIds] = useState<string[]>([])
   const [inspectingVersion, setInspectingVersion] = useState<AssetVersion | null>(null)
+  const [lightbox, setLightbox] = useState<{ src: string; title: string } | null>(null)
 
   const activeTaskByAssetId = useMemo(() => {
     const m = new Map<string, (typeof tasks)[number]>()
@@ -571,17 +574,34 @@ export function AssetsPage() {
             {/* Center Preview + Bottom Variant & Version Strips */}
             <div className="flex flex-1 flex-col overflow-hidden p-5 gap-4">
               <div
-                className="relative flex flex-1 items-center justify-center overflow-hidden rounded-2xl"
+                className="group relative flex flex-1 items-center justify-center overflow-hidden rounded-2xl"
                 style={{ backgroundColor: 'var(--bg-media)', boxShadow: 'var(--shadow-card)' }}
               >
                 {selectedAsset.image_url ? (
-                  <img
-                    src={selectedAsset.image_url}
-                    alt={selectedAsset.name}
-                    className={`max-h-full max-w-full object-contain transition ${
-                      isAssetGenerating(selectedAsset) ? 'opacity-45 scale-[0.99]' : ''
-                    }`}
-                  />
+                  <>
+                    <img
+                      src={selectedAsset.image_url}
+                      alt={selectedAsset.name}
+                      onClick={() =>
+                        setLightbox({ src: selectedAsset.image_url!, title: selectedAsset.name })
+                      }
+                      title="点击放大查看无损原图（支持滚轮缩放与拖拽）"
+                      className={`max-h-full max-w-full object-contain transition cursor-zoom-in ${
+                        isAssetGenerating(selectedAsset) ? 'opacity-45 scale-[0.99]' : ''
+                      }`}
+                    />
+                    {!isAssetGenerating(selectedAsset) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLightbox({ src: selectedAsset.image_url!, title: selectedAsset.name })
+                        }
+                        className="absolute bottom-3.5 left-3.5 inline-flex items-center gap-1.5 rounded-xl bg-black/55 px-2.5 py-1 text-[11px] font-medium text-white/90 opacity-0 backdrop-blur-md transition group-hover:opacity-100 hover:bg-black/75"
+                      >
+                        <ZoomIn className="h-3.5 w-3.5" /> 点击放大看原图
+                      </button>
+                    )}
+                  </>
                 ) : !isAssetGenerating(selectedAsset) ? (
                   <div className="text-center space-y-2 text-[var(--text-muted)]">
                     <ImagePlus className="mx-auto h-10 w-10 opacity-40" />
@@ -602,11 +622,6 @@ export function AssetsPage() {
                         ? '正在排队生图中...'
                         : '正在生成资产图中...'}
                     </div>
-                    {selectedAsset.category === 'character' && (
-                      <span className="rounded-full bg-black/45 px-3 py-0.5 text-[11px] text-white/85 backdrop-blur-sm">
-                        出图后将自动检测并执行一键去小头
-                      </span>
-                    )}
                   </div>
                 )}
 
@@ -1221,16 +1236,30 @@ export function AssetsPage() {
                     <div key={asset.id} className="card-surface flex flex-col overflow-hidden">
                       <div className="flex gap-3.5 p-4">
                         <div
-                          onClick={() => setSelectedAssetId(asset.id)}
-                          className="relative h-28 w-28 shrink-0 cursor-pointer overflow-hidden rounded-xl group"
+                          onClick={() => {
+                            if (asset.image_url) {
+                              setLightbox({ src: asset.image_url, title: asset.name })
+                            } else {
+                              setSelectedAssetId(asset.id)
+                            }
+                          }}
+                          className={`relative h-28 w-28 shrink-0 overflow-hidden rounded-xl group ${
+                            asset.image_url ? 'cursor-zoom-in' : 'cursor-pointer'
+                          }`}
                           style={{ backgroundColor: 'var(--bg-media)' }}
+                          title={asset.image_url ? '点击放大查看原图' : '进入详情生图'}
                         >
                           {asset.image_url ? (
-                            <img
-                              src={asset.image_url}
-                              alt={asset.name}
-                              className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
-                            />
+                            <>
+                              <img
+                                src={asset.image_url}
+                                alt={asset.name}
+                                className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                              />
+                              <span className="pointer-events-none absolute bottom-1.5 right-1.5 rounded-lg bg-black/60 p-1 text-white opacity-0 backdrop-blur-sm transition group-hover:opacity-100">
+                                <ZoomIn className="h-3 w-3" />
+                              </span>
+                            </>
                           ) : !generating ? (
                             <div className="flex h-full flex-col items-center justify-center gap-1 text-[11px] text-[var(--text-muted)]">
                               <ImagePlus className="h-5 w-5 opacity-50" />
@@ -2205,7 +2234,14 @@ export function AssetsPage() {
                 <img
                   src={inspectingVersion.image_url}
                   alt={inspectingVersion.label}
-                  className="max-h-52 object-contain rounded-xl"
+                  onClick={() =>
+                    setLightbox({
+                      src: inspectingVersion.image_url,
+                      title: `${selectedAsset?.name || ''} · ${inspectingVersion.label}`,
+                    })
+                  }
+                  title="点击放大查看原图"
+                  className="max-h-52 cursor-zoom-in object-contain rounded-xl"
                 />
               </div>
             )}
@@ -2239,6 +2275,13 @@ export function AssetsPage() {
           }}
         />
       )}
+
+      <ImageLightboxModal
+        open={Boolean(lightbox)}
+        src={lightbox?.src || null}
+        title={lightbox?.title}
+        onClose={() => setLightbox(null)}
+      />
     </AppLayout>
   )
 }
