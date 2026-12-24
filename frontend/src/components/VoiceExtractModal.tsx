@@ -13,6 +13,7 @@ import {
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Asset } from '../types'
+import { buildDefaultVoiceName } from '../utils/assetDisplay'
 
 interface VoiceExtractModalProps {
   open: boolean
@@ -103,7 +104,7 @@ export function VoiceExtractModal({
     const firstChar = episodeCharacters[0] || characters[0]
     if (firstChar) {
       setSelectedCharId(firstChar.id)
-      setVoiceName(`${firstChar.name}·原声音色`)
+      setVoiceName(buildDefaultVoiceName(firstChar, characters))
     } else {
       setSelectedCharId('')
       setVoiceName(`片段${shotOrderIndex}·提取音色`)
@@ -167,7 +168,7 @@ export function VoiceExtractModal({
   // Update default voice name when picking a different character
   const handleSelectChar = (c: Asset) => {
     setSelectedCharId(c.id)
-    setVoiceName(`${c.name}·原声音色`)
+    setVoiceName(buildDefaultVoiceName(c, characters))
   }
 
   // Keep video playback within [startSec, endSec] when previewing selection
@@ -301,7 +302,9 @@ export function VoiceExtractModal({
         end_sec: endSec,
         format,
         target_asset_id: selectedCharId,
-        voice_name: voiceName.trim() || `${selectedChar?.name || '角色'}·原声音色`,
+        voice_name:
+          voiceName.trim() ||
+          (selectedChar ? buildDefaultVoiceName(selectedChar, characters) : '角色音色'),
         sync_all_variants: syncAllVariants,
       })
       setExtractedPreview({

@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from ..config import subprocess_no_window_kwargs
 from ..database import db_session, loads
 from ..services.prompt_rules import (
     build_character_prompt,
@@ -296,6 +297,7 @@ class GeminiCLIAdapter(BaseLLMAdapter):
                 encoding="utf-8",
                 errors="ignore",
                 timeout=240,
+                **subprocess_no_window_kwargs(),
             )
             if res.returncode != 0:
                 raise RuntimeError(f"Gemini CLI 执行失败: {(res.stderr or res.stdout)[-360:]}")

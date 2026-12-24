@@ -209,6 +209,8 @@ export const api = {
       body: fd,
     })
   },
+  clearAssetImage: (projectId: string, assetId: string) =>
+    req<Asset>(`/api/projects/${projectId}/assets/${assetId}/image`, { method: 'DELETE' }),
   uploadMaterial: (projectId: string, file: File, name: string, category = 'material') => {
     const fd = new FormData()
     fd.append('file', file)
@@ -256,6 +258,16 @@ export const api = {
       `/api/projects/${projectId}/assets/${assetId}/versions/${versionId}/select`,
       'POST',
     ),
+  replaceAssetFromDraft: (
+    projectId: string,
+    assetId: string,
+    body: { draft_asset_id: string; version_id?: string; name?: string; prompt?: string },
+  ) =>
+    jsonReq<Asset>(
+      `/api/projects/${projectId}/assets/${assetId}/replace-from-draft`,
+      'POST',
+      body,
+    ),
   uploadVoiceSample: (projectId: string, assetId: string, formData: FormData) =>
     req<Asset>(`/api/projects/${projectId}/assets/${assetId}/voice/upload`, {
       method: 'POST',
@@ -292,6 +304,16 @@ export const api = {
       'POST',
       assetIds,
     ),
+  downloadEpisodeAssetsZip: (projectId: string, episodeNumber: number) =>
+    jsonReq<{
+      zip_url: string
+      filename: string
+      count: number
+      voice_count: number
+      breakdown: Record<string, number>
+    }>(`/api/projects/${projectId}/assets/download-episode-zip`, 'POST', {
+      episode_number: episodeNumber,
+    }),
 
   // Shots
   listShots: (projectId: string, episodeId: string, includeDeleted = false) =>
@@ -540,4 +562,6 @@ export const api = {
       frontend_changed?: boolean
       message: string
     }>('/api/system/apply-update', 'POST'),
+  restartServer: () =>
+    jsonReq<{ ok: boolean; message: string }>('/api/system/restart', 'POST'),
 }

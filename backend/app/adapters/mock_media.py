@@ -14,7 +14,7 @@ import wave
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-from ..config import FFMPEG_BIN
+from ..config import FFMPEG_BIN, subprocess_no_window_kwargs
 
 FONT_CANDIDATES = [
     "C:/Windows/Fonts/msyh.ttc",
@@ -239,7 +239,7 @@ def render_mock_video(
         "+faststart",
         str(output_path),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, **subprocess_no_window_kwargs())
     try:
         temp_poster.unlink(missing_ok=True)
     except Exception:

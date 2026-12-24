@@ -7,9 +7,16 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from ..adapters import get_llm_adapter
-from ..config import get_project_dir, to_media_url
+from ..config import DATA_DIR, get_project_dir, to_media_url
 from ..database import db_session, dumps, loads, now_iso
-from ..services.media_service import sanitize_filename, save_uploaded_file, sync_asset_references
+from ..services.media_service import (
+    clear_asset_image_references,
+    extract_character_base_name,
+    sanitize_filename,
+    save_uploaded_file,
+    sync_asset_references,
+    sync_character_voice_config,
+)
 from ..services.task_runner import task_manager
 
 router = APIRouter(prefix="/api/projects/{project_id}/assets", tags=["assets"])
@@ -28,6 +35,7 @@ class AssetCreate(BaseModel):
 
 class AssetUpdate(BaseModel):
     category: str | None = None
+    parent_id: str | None = None
     name: str | None = None
     role_type: str | None = None
     description: str | None = None
@@ -136,6 +144,32 @@ def create_asset(project_id: str, body: AssetCreate):
         else f"{body.name}，{body.description}"
     )
     with db_session() as conn:
+        if body.category == "character":
+            # Inherit existing voice sample from parent or same-character peer outfits automatically
+            inherited_vc = None
+            if body.parent_id:
+                prow = conn.execute(
+                    "SELECT voice_config_json FROM assets WHERE id = ? AND project_id = ?",
+                    (body.parent_id, project_id),
+                ).fetchone()
+                if prow:
+                    pvc = loads(prow["voice_config_json"], {})
+                    if isinstance(pvc, dict) and pvc.get("sample_audio_url"):
+                        inherited_vc = pvc
+            if not inherited_vc:
+                base_key = extract_character_base_name(body.name)
+                if base_key:
+                    for crow in conn.execute(
+                        "SELECT name, voice_config_json FROM assets WHERE project_id = ? AND category = 'character'",
+                        (project_id,),
+                    ).fetchall():
+                        if extract_character_base_name(crow["name"]) == base_key:
+                            cvc = loads(crow["voice_config_json"], {})
+                            if isinstance(cvc, dict) and cvc.get("sample_audio_url"):
+                                inherited_vc = cvc
+                                break
+            if inherited_vc:
+                voice_cfg = inherited_vc
         conn.execute(
             """
             INSERT INTO assets (id, project_id, category, parent_id, name, role_type, description, prompt,
@@ -237,6 +271,28 @@ async def upload_asset_image(
             old_image_url=old_image_url,
             new_name=asset["name"],
         )
+        row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        return _serialize_asset(conn, row)
+
+
+@router.delete("/{asset_id}/image")
+def clear_asset_image(project_id: str, asset_id: str):
+    """仅清除该资产当前图片并恢复为待生成状态，保留资产名称、提示词、集数与音色等元数据。"""
+    ts = now_iso()
+    with db_session() as conn:
+        asset = conn.execute(
+            "SELECT * FROM assets WHERE id = ? AND project_id = ?",
+            (asset_id, project_id),
+        ).fetchone()
+        if not asset:
+            raise HTTPException(status_code=404, detail="资产不存在")
+        old_image_url = asset["image_url"]
+        conn.execute("UPDATE asset_versions SET is_selected = 0 WHERE asset_id = ?", (asset_id,))
+        conn.execute(
+            "UPDATE assets SET image_url = NULL, image_path = NULL, status = 'pending', updated_at = ? WHERE id = ? AND project_id = ?",
+            (ts, asset_id, project_id),
+        )
+        clear_asset_image_references(conn, project_id=project_id, asset_id=asset_id, old_image_url=old_image_url)
         row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         return _serialize_asset(conn, row)
 
@@ -415,6 +471,97 @@ def select_asset_version(project_id: str, asset_id: str, version_id: str):
         return _serialize_asset(conn, row)
 
 
+class ReplaceFromDraftBody(BaseModel):
+    draft_asset_id: str
+    version_id: str | None = None
+    name: str | None = None
+    prompt: str | None = None
+
+
+@router.post("/{asset_id}/replace-from-draft")
+def replace_asset_from_draft(project_id: str, asset_id: str, body: ReplaceFromDraftBody):
+    """用临时预览草稿资产中的指定版本同步替换现有资产，并全项目同步所有引用。"""
+    ts = now_iso()
+    with db_session() as conn:
+        target = conn.execute(
+            "SELECT * FROM assets WHERE id = ? AND project_id = ?",
+            (asset_id, project_id),
+        ).fetchone()
+        if not target:
+            raise HTTPException(status_code=404, detail="目标资产不存在")
+
+        draft = conn.execute(
+            "SELECT * FROM assets WHERE id = ? AND project_id = ?",
+            (body.draft_asset_id, project_id),
+        ).fetchone()
+        if not draft:
+            raise HTTPException(status_code=404, detail="预览草稿不存在")
+
+        ver = None
+        if body.version_id:
+            ver = conn.execute(
+                "SELECT * FROM asset_versions WHERE id = ? AND asset_id = ?",
+                (body.version_id, body.draft_asset_id),
+            ).fetchone()
+        if not ver:
+            ver = conn.execute(
+                "SELECT * FROM asset_versions WHERE asset_id = ? ORDER BY is_selected DESC, version_number DESC LIMIT 1",
+                (body.draft_asset_id,),
+            ).fetchone()
+        if not ver or not ver["image_url"]:
+            raise HTTPException(status_code=400, detail="预览草稿尚未生成可用图片")
+
+        max_v = conn.execute(
+            "SELECT COALESCE(MAX(version_number), 0) AS m FROM asset_versions WHERE asset_id = ?",
+            (asset_id,),
+        ).fetchone()["m"]
+        next_v = int(max_v) + 1
+        conn.execute("UPDATE asset_versions SET is_selected = 0 WHERE asset_id = ?", (asset_id,))
+        conn.execute(
+            """
+            INSERT INTO asset_versions (id, asset_id, version_number, label, image_url, image_path, prompt,
+                                        model_id, resolution, quality, is_selected, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            """,
+            (
+                f"av_{uuid.uuid4().hex[:10]}",
+                asset_id,
+                next_v,
+                f"V{next_v:03d}-替换生图",
+                ver["image_url"],
+                ver["image_path"],
+                ver["prompt"] or body.prompt or target["prompt"],
+                ver["model_id"],
+                ver["resolution"],
+                ver["quality"],
+                ts,
+            ),
+        )
+
+        old_image_url = target["image_url"]
+        new_name = (body.name or "").strip() or target["name"]
+        new_prompt = body.prompt.strip() if body.prompt is not None and body.prompt.strip() else target["prompt"]
+        conn.execute(
+            "UPDATE assets SET name = ?, image_url = ?, image_path = ?, prompt = ?, status = 'ready', updated_at = ? WHERE id = ?",
+            (new_name, ver["image_url"], ver["image_path"], new_prompt, ts, asset_id),
+        )
+        sync_asset_references(
+            conn,
+            project_id=project_id,
+            asset_id=asset_id,
+            new_image_url=ver["image_url"],
+            new_image_path=ver["image_path"],
+            old_image_url=old_image_url,
+            new_name=new_name,
+        )
+
+        if draft["category"] == "__draft__":
+            conn.execute("DELETE FROM assets WHERE id = ? AND project_id = ?", (body.draft_asset_id, project_id))
+
+        row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        return _serialize_asset(conn, row)
+
+
 @router.post("/{asset_id}/voice/upload")
 async def upload_voice_sample(
     project_id: str,
@@ -422,12 +569,16 @@ async def upload_voice_sample(
     voice_name: str = Form("克隆音色"),
     description: str = Form(""),
     sync_all_variants: bool = Form(True),
+    target_asset_ids: str = Form(""),
     file: UploadFile = File(...),
 ):
     content = await file.read()
     out_path, audio_url = save_uploaded_file(project_id, "audio", file.filename or "voice.wav", content)
+    clean_vname = (voice_name or "").strip()
+    if not clean_vname or clean_vname == "待上传音色":
+        clean_vname = "角色音色"
     voice_cfg = {
-        "name": voice_name or "本地克隆音色",
+        "name": clean_vname,
         "mode": "upload",
         "description": description or "本地上传参考音频(2-15秒)",
         "sample_audio_url": audio_url,
@@ -435,16 +586,34 @@ async def upload_voice_sample(
         "sync_all_variants": sync_all_variants,
     }
     ts = now_iso()
+    explicit_ids: list[str] = []
+    raw_targets = (target_asset_ids or "").strip()
+    if raw_targets:
+        parsed = loads(raw_targets, None)
+        if isinstance(parsed, list):
+            explicit_ids = [str(x).strip() for x in parsed if str(x).strip()]
+        else:
+            explicit_ids = [x.strip() for x in raw_targets.split(",") if x.strip()]
+
     with db_session() as conn:
         asset = conn.execute("SELECT * FROM assets WHERE id = ? AND project_id = ?", (asset_id, project_id)).fetchone()
         if not asset:
             raise HTTPException(status_code=404, detail="资产不存在")
-        conn.execute("UPDATE assets SET voice_config_json = ?, updated_at = ? WHERE id = ?", (dumps(voice_cfg), ts, asset_id))
-        if sync_all_variants:
-            root_id = asset["parent_id"] or asset["id"]
+        if explicit_ids:
+            id_set = list(dict.fromkeys([asset_id, *explicit_ids]))
+            placeholders = ",".join("?" for _ in id_set)
             conn.execute(
-                "UPDATE assets SET voice_config_json = ?, updated_at = ? WHERE id = ? OR parent_id = ?",
-                (dumps(voice_cfg), ts, root_id, root_id),
+                f"UPDATE assets SET voice_config_json = ?, updated_at = ? WHERE project_id = ? AND id IN ({placeholders})",
+                [dumps(voice_cfg), ts, project_id, *id_set],
+            )
+        else:
+            sync_character_voice_config(
+                conn,
+                project_id=project_id,
+                asset_id=asset_id,
+                voice_cfg_json=dumps(voice_cfg),
+                ts=ts,
+                sync_all_variants=sync_all_variants,
             )
         row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         return _serialize_asset(conn, row)
@@ -458,13 +627,14 @@ def delete_voice_sample(project_id: str, asset_id: str, sync_all_variants: bool 
         asset = conn.execute("SELECT * FROM assets WHERE id = ? AND project_id = ?", (asset_id, project_id)).fetchone()
         if not asset:
             raise HTTPException(status_code=404, detail="资产不存在")
-        conn.execute("UPDATE assets SET voice_config_json = ?, updated_at = ? WHERE id = ?", (dumps(empty_cfg), ts, asset_id))
-        if sync_all_variants:
-            root_id = asset["parent_id"] or asset["id"]
-            conn.execute(
-                "UPDATE assets SET voice_config_json = ?, updated_at = ? WHERE id = ? OR parent_id = ?",
-                (dumps(empty_cfg), ts, root_id, root_id),
-            )
+        sync_character_voice_config(
+            conn,
+            project_id=project_id,
+            asset_id=asset_id,
+            voice_cfg_json=dumps(empty_cfg),
+            ts=ts,
+            sync_all_variants=sync_all_variants,
+        )
         row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         return _serialize_asset(conn, row)
 
@@ -517,3 +687,184 @@ def download_assets_zip(project_id: str, asset_ids: list[str] | None = None):
                 zf.write(p, arcname=f"{r['category']}/{idx:02d}_{sanitize_filename(r['name'])}{p.suffix}")
                 count += 1
     return {"zip_url": to_media_url(zip_path), "count": count}
+
+
+class DownloadEpisodeAssetsZipBody(BaseModel):
+    episode_number: int
+
+
+def _resolve_media_file(raw_path: str | None, raw_url: str | None) -> Path | None:
+    if raw_path:
+        p = Path(raw_path)
+        if p.is_file():
+            return p
+    if raw_url and isinstance(raw_url, str) and raw_url.startswith("/media/"):
+        rel = raw_url[len("/media/"):].lstrip("/")
+        cand = DATA_DIR / Path(rel)
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _extract_character_base_name(raw_name: str) -> str:
+    name = (raw_name or "").strip()
+    if name.startswith("人物_"):
+        parts = [p.strip() for p in name.split("_") if p.strip()]
+        if len(parts) >= 2:
+            return parts[1]
+    for sep in ("_", "·", " ", "（", "("):
+        if sep in name:
+            head = name.split(sep, 1)[0].strip()
+            if head:
+                return head
+    return name or "角色"
+
+
+@router.post("/download-episode-zip")
+def download_episode_assets_zip(project_id: str, body: DownloadEpisodeAssetsZipBody):
+    """打包下载指定分集的全部资产（人物/场景/道具/截帧/音频[含本集人物音色参考]/未定义）。"""
+    ep_num = int(body.episode_number)
+    with db_session() as conn:
+        proj = conn.execute("SELECT name FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        project_title = (proj["name"] or "短剧项目").strip()
+        rows = conn.execute(
+            "SELECT * FROM assets WHERE project_id = ? AND category != '__draft__' ORDER BY category, created_at ASC",
+            (project_id,),
+        ).fetchall()
+
+    by_id = {r["id"]: r for r in rows}
+    # Index character voice samples by base character name (e.g. "伊森") so any outfit of the same character finds its voice
+    voice_by_char_name: dict[str, Path] = {}
+    for r in rows:
+        if r["category"] != "character":
+            continue
+        vc0 = loads(r["voice_config_json"], {})
+        af0 = _resolve_media_file(
+            vc0.get("sample_audio_path") if isinstance(vc0, dict) else None,
+            vc0.get("sample_audio_url") if isinstance(vc0, dict) else None,
+        )
+        if af0:
+            cb0 = _extract_character_base_name(r["name"])
+            if cb0 and cb0 not in voice_by_char_name:
+                voice_by_char_name[cb0] = af0
+    cat_folder = {
+        "character": "人物",
+        "scene": "场景",
+        "prop": "道具",
+        "material": "截帧",
+        "audio": "音频",
+        "undefined": "未定义",
+    }
+
+    safe_title = sanitize_filename(project_title) or "短剧项目"
+    bundle_name = f"{safe_title}_第{ep_num}集的资产"
+    out_dir = get_project_dir(project_id) / "exports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    zip_filename = f"{bundle_name}.zip"
+    zip_path = out_dir / zip_filename
+
+    used_arcnames: set[str] = set()
+
+    def unique_arcname(folder: str, stem: str, ext: str) -> str:
+        clean_stem = sanitize_filename(stem) or "asset"
+        clean_ext = ext if ext.startswith(".") else (f".{ext}" if ext else "")
+        cand = f"{bundle_name}/{folder}/{clean_stem}{clean_ext}"
+        if cand not in used_arcnames:
+            used_arcnames.add(cand)
+            return cand
+        idx = 2
+        while True:
+            cand_n = f"{bundle_name}/{folder}/{clean_stem}_{idx}{clean_ext}"
+            if cand_n not in used_arcnames:
+                used_arcnames.add(cand_n)
+                return cand_n
+            idx += 1
+
+    breakdown: dict[str, int] = {
+        "人物": 0,
+        "场景": 0,
+        "道具": 0,
+        "截帧": 0,
+        "音频": 0,
+        "未定义": 0,
+    }
+    voice_count = 0
+    seen_voice_files: set[str] = set()
+    total_count = 0
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for r in rows:
+            cat = r["category"]
+            if cat not in cat_folder:
+                continue
+            ep_tags = [int(x) for x in loads(r["episode_tags_json"], []) if str(x).isdigit()]
+            if cat in ("material", "audio", "undefined"):
+                in_ep = (len(ep_tags) == 0) or (ep_num in ep_tags)
+            else:
+                in_ep = ep_num in ep_tags
+            if not in_ep:
+                continue
+
+            if cat == "audio":
+                vc = loads(r["voice_config_json"], {})
+                audio_file = _resolve_media_file(
+                    vc.get("sample_audio_path") if isinstance(vc, dict) else None,
+                    vc.get("sample_audio_url") if isinstance(vc, dict) else None,
+                )
+                if audio_file:
+                    arc = unique_arcname("音频", r["name"] or audio_file.stem, audio_file.suffix or ".mp3")
+                    zf.write(audio_file, arcname=arc)
+                    breakdown["音频"] += 1
+                    total_count += 1
+                continue
+
+            # Image assets (character, scene, prop, material, undefined)
+            img_file = _resolve_media_file(r["image_path"], r["image_url"])
+            if img_file:
+                folder = cat_folder[cat]
+                arc = unique_arcname(folder, r["name"] or img_file.stem, img_file.suffix or ".png")
+                zf.write(img_file, arcname=arc)
+                breakdown[folder] += 1
+                total_count += 1
+
+            # Extract dedicated character voice reference audio for every character appearing in this episode
+            if cat == "character":
+                vc = loads(r["voice_config_json"], {})
+                audio_file = _resolve_media_file(
+                    vc.get("sample_audio_path") if isinstance(vc, dict) else None,
+                    vc.get("sample_audio_url") if isinstance(vc, dict) else None,
+                )
+                # Fallback to parent character's voice reference if variant didn't copy it
+                if not audio_file and r["parent_id"] and r["parent_id"] in by_id:
+                    p_vc = loads(by_id[r["parent_id"]]["voice_config_json"], {})
+                    audio_file = _resolve_media_file(
+                        p_vc.get("sample_audio_path") if isinstance(p_vc, dict) else None,
+                        p_vc.get("sample_audio_url") if isinstance(p_vc, dict) else None,
+                    )
+                # Fallback to same-character-name peer (e.g. voice uploaded on another outfit of the same character)
+                char_base = _extract_character_base_name(r["name"])
+                if not audio_file and char_base in voice_by_char_name:
+                    audio_file = voice_by_char_name[char_base]
+                if audio_file:
+                    dedup_key = str(audio_file.resolve()).lower()
+                    if dedup_key not in seen_voice_files:
+                        seen_voice_files.add(dedup_key)
+                        arc = unique_arcname("音频", f"{char_base}_音色参考", audio_file.suffix or ".wav")
+                        zf.write(audio_file, arcname=arc)
+                        breakdown["音频"] += 1
+                        voice_count += 1
+                        total_count += 1
+
+    if total_count == 0:
+        zip_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"第 {ep_num} 集暂无可下载的已生成图片或音频文件")
+
+    return {
+        "zip_url": to_media_url(zip_path),
+        "filename": zip_filename,
+        "count": total_count,
+        "voice_count": voice_count,
+        "breakdown": breakdown,
+    }

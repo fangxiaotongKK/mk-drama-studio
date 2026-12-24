@@ -8,7 +8,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from ..config import FFMPEG_BIN, get_project_dir, to_media_url
+from ..config import FFMPEG_BIN, get_project_dir, subprocess_no_window_kwargs, to_media_url
 
 
 def sanitize_filename(name: str) -> str:
@@ -45,6 +45,68 @@ def build_shot_video_label(conn, shot_row) -> tuple[str, int]:
     base = f"{ep_num}-{shot_seq}"
     label = base if existing_count == 0 else f"{base}（{existing_count}）"
     return label, max_v + 1
+
+
+def extract_character_base_name(raw_name: str) -> str:
+    """Extract canonical character name from titles like '人物_伊森_深灰总裁西装_第1集' -> '伊森'."""
+    name = (raw_name or "").strip()
+    if not name:
+        return ""
+    stripped = re.sub(r"^(?:人物|角色|群像)[_\-\s·]+", "", name)
+    parts = re.split(r"[_\-·（(\s]+", stripped, maxsplit=1)
+    base = (parts[0] if parts else stripped).strip()
+    return base.lower()
+
+
+def sync_character_voice_config(
+    conn,
+    project_id: str,
+    asset_id: str,
+    voice_cfg_json: str,
+    ts: str,
+    sync_all_variants: bool = True,
+) -> int:
+    """Update voice_config_json on the target asset and (when enabled) all family + same-character outfits."""
+    asset = conn.execute(
+        "SELECT id, category, parent_id, name FROM assets WHERE id = ? AND project_id = ?",
+        (asset_id, project_id),
+    ).fetchone()
+    if not asset:
+        return 0
+
+    target_ids: set[str] = {asset["id"]}
+    if sync_all_variants:
+        root_id = asset["parent_id"] or asset["id"]
+        fam_rows = conn.execute(
+            "SELECT id FROM assets WHERE project_id = ? AND (id = ? OR parent_id = ?)",
+            (project_id, root_id, root_id),
+        ).fetchall()
+        for r in fam_rows:
+            target_ids.add(r["id"])
+
+        if asset["category"] == "character":
+            base_key = extract_character_base_name(asset["name"])
+            if base_key:
+                char_rows = conn.execute(
+                    "SELECT id, name, parent_id FROM assets WHERE project_id = ? AND category = 'character'",
+                    (project_id,),
+                ).fetchall()
+                matched_roots: set[str] = set()
+                for r in char_rows:
+                    if extract_character_base_name(r["name"]) == base_key:
+                        target_ids.add(r["id"])
+                        matched_roots.add(r["parent_id"] or r["id"])
+                if matched_roots:
+                    for r in char_rows:
+                        if r["parent_id"] in matched_roots or r["id"] in matched_roots:
+                            target_ids.add(r["id"])
+
+    placeholders = ",".join("?" for _ in target_ids)
+    conn.execute(
+        f"UPDATE assets SET voice_config_json = ?, updated_at = ? WHERE project_id = ? AND id IN ({placeholders})",
+        [voice_cfg_json, ts, project_id, *target_ids],
+    )
+    return len(target_ids)
 
 
 def sync_asset_references(
@@ -101,6 +163,45 @@ def sync_asset_references(
             conn.execute(f"UPDATE shots SET {', '.join(updates)} WHERE id = ?", params)
 
 
+def clear_asset_image_references(
+    conn,
+    project_id: str,
+    asset_id: str,
+    old_image_url: str | None = None,
+) -> None:
+    """Clear only the image URL from shots referencing this asset while keeping the asset entry intact."""
+    shot_rows = conn.execute(
+        "SELECT id, bound_assets_json, first_frame_url, last_frame_url FROM shots WHERE project_id = ?",
+        (project_id,),
+    ).fetchall()
+    for sr in shot_rows:
+        changed = False
+        try:
+            ba_list = json.loads(sr["bound_assets_json"] or "[]")
+        except Exception:
+            ba_list = []
+        if isinstance(ba_list, list):
+            for item in ba_list:
+                if isinstance(item, dict) and item.get("asset_id") == asset_id:
+                    if item.get("image_url"):
+                        item["image_url"] = None
+                        changed = True
+        updates = []
+        params = []
+        if changed:
+            updates.append("bound_assets_json = ?")
+            params.append(json.dumps(ba_list, ensure_ascii=False))
+        if old_image_url and sr["first_frame_url"] == old_image_url:
+            updates.append("first_frame_url = NULL")
+            updates.append("first_frame_path = NULL")
+        if old_image_url and sr["last_frame_url"] == old_image_url:
+            updates.append("last_frame_url = NULL")
+            updates.append("last_frame_path = NULL")
+        if updates:
+            params.append(sr["id"])
+            conn.execute(f"UPDATE shots SET {', '.join(updates)} WHERE id = ?", params)
+
+
 def save_uploaded_file(project_id: str, subdir: str, filename: str, content: bytes) -> tuple[Path, str]:
     pdir = get_project_dir(project_id) / subdir
     pdir.mkdir(parents=True, exist_ok=True)
@@ -126,11 +227,11 @@ def capture_video_frame(video_path: Path, timestamp_sec: float, output_path: Pat
         "2",
         str(output_path),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, **subprocess_no_window_kwargs())
     if res.returncode != 0 or not output_path.exists():
         # Retry at 0s if timestamp exceeded video duration
         cmd[3] = "0.000"
-        res2 = subprocess.run(cmd, capture_output=True, text=True)
+        res2 = subprocess.run(cmd, capture_output=True, text=True, **subprocess_no_window_kwargs())
         if res2.returncode != 0 or not output_path.exists():
             raise RuntimeError(f"截取视频帧失败: {res2.stderr[-300:]}")
     return output_path
@@ -170,7 +271,7 @@ def extract_audio_segment(
         cmd.extend(["-acodec", "libmp3lame", "-b:a", "192k"])
     cmd.append(str(output_path))
 
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, **subprocess_no_window_kwargs())
     if res.returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
         err_tail = (res.stderr or "")[-400:]
         if "does not contain any stream" in err_tail or "Output file #0 does not contain any stream" in err_tail or "matches no streams" in err_tail:
@@ -182,6 +283,7 @@ def extract_audio_segment(
         [FFMPEG_BIN, "-i", str(output_path), "-af", "volumedetect", "-f", "null", "-"],
         capture_output=True,
         text=True,
+        **subprocess_no_window_kwargs(),
     )
     m_vol = re.search(r"max_volume:\s*([-0-9.]+)\s*dB", vol.stderr or "")
     if m_vol and float(m_vol.group(1)) <= -75.0:
@@ -218,7 +320,7 @@ def concat_videos_ffmpeg(video_paths: list[Path], output_path: Path) -> Path:
         "+faststart",
         str(output_path),
     ]
-    res = subprocess.run(cmd_copy, capture_output=True, text=True)
+    res = subprocess.run(cmd_copy, capture_output=True, text=True, **subprocess_no_window_kwargs())
     if res.returncode != 0 or not output_path.exists():
         cmd_reencode = [
             FFMPEG_BIN,
@@ -241,7 +343,7 @@ def concat_videos_ffmpeg(video_paths: list[Path], output_path: Path) -> Path:
             "+faststart",
             str(output_path),
         ]
-        res2 = subprocess.run(cmd_reencode, capture_output=True, text=True)
+        res2 = subprocess.run(cmd_reencode, capture_output=True, text=True, **subprocess_no_window_kwargs())
         if res2.returncode != 0:
             list_file.unlink(missing_ok=True)
             raise RuntimeError(f"ffmpeg 拼接粗剪视频失败: {res2.stderr[-400:]}")

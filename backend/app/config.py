@@ -1,5 +1,8 @@
+import os
 from pathlib import Path
 import shutil
+import subprocess
+from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -14,16 +17,40 @@ EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 HOST = "127.0.0.1"
 PORT = 8765
 
+
+def subprocess_no_window_kwargs() -> dict[str, Any]:
+    """Ensure child processes (ffmpeg/git/pip/etc.) never flash a black console window on Windows."""
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
+        return {
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            "startupinfo": si,
+        }
+    return {}
+
+
 def _resolve_ffmpeg() -> str:
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
+    # 1. Prefer bundled ffmpeg inside portable runtime/ if present
+    repo_root = BASE_DIR.parent.parent
+    bundled = repo_root / "runtime" / "ffmpeg" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    if bundled.is_file():
+        return str(bundled)
+    # 2. Prefer bundled imageio-ffmpeg wheel binary (always self-contained, zero external install)
     try:
         import imageio_ffmpeg
 
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return exe
     except Exception:
-        return "ffmpeg"
+        pass
+    # 3. Fallback to system PATH
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    return "ffmpeg"
 
 
 FFMPEG_BIN = _resolve_ffmpeg()

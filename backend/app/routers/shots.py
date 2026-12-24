@@ -9,7 +9,14 @@ from pydantic import BaseModel, Field
 from ..adapters import get_llm_adapter
 from ..config import get_project_dir, to_media_url
 from ..database import db_session, dumps, loads, now_iso
-from ..services.media_service import build_shot_video_label, capture_video_frame, extract_audio_segment, sanitize_filename, save_uploaded_file
+from ..services.media_service import (
+    build_shot_video_label,
+    capture_video_frame,
+    extract_audio_segment,
+    sanitize_filename,
+    save_uploaded_file,
+    sync_character_voice_config,
+)
 from ..services.task_runner import task_manager
 
 router = APIRouter(prefix="/api/projects/{project_id}", tags=["shots"])
@@ -715,16 +722,14 @@ def extract_shot_voice(project_id: str, shot_id: str, body: ExtractVoiceBody):
             "sync_all_variants": body.sync_all_variants,
         }
         with db_session() as conn:
-            conn.execute(
-                "UPDATE assets SET voice_config_json = ?, updated_at = ? WHERE id = ?",
-                (dumps(voice_cfg), ts, target_asset["id"]),
+            sync_character_voice_config(
+                conn,
+                project_id=project_id,
+                asset_id=target_asset["id"],
+                voice_cfg_json=dumps(voice_cfg),
+                ts=ts,
+                sync_all_variants=body.sync_all_variants,
             )
-            if body.sync_all_variants:
-                root_id = target_asset["parent_id"] or target_asset["id"]
-                conn.execute(
-                    "UPDATE assets SET voice_config_json = ?, updated_at = ? WHERE id = ? OR parent_id = ?",
-                    (dumps(voice_cfg), ts, root_id, root_id),
-                )
         bound_id = target_asset["id"]
         bound_name = target_asset["name"]
 

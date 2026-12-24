@@ -1,3 +1,8 @@
+# ===== 打包与安装包构建产物 =====
+.installer_build/
+runtime/
+MK短剧工坊_安装程序.exe
+
 # ===== 私人数据与本机密钥（绝对禁止提交到仓库）=====
 backend/app/data/
 *.db

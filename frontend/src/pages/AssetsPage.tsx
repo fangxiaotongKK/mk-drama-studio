@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Eraser,
   Eye,
   History,
   ImagePlus,
@@ -33,6 +34,7 @@ import { AssetImageEditorModal } from '../components/AssetImageEditorModal'
 import { ImageLightboxModal } from '../components/ImageLightboxModal'
 import { Modal } from '../components/OverlayPrimitives'
 import { QuickAddAssetModal } from '../components/QuickAddAssetModal'
+import { VoiceBindModal } from '../components/VoiceBindModal'
 import {
   extractAssetIdsFromPrompt,
   RichPromptEditor,
@@ -40,6 +42,11 @@ import {
 } from '../components/RichPromptEditor'
 import { useStudio } from '../context/StudioContext'
 import type { Asset, AssetVersion, CatalogModelItem, Episode, Project } from '../types'
+import {
+  buildCharacterCardStyleMap,
+  getCharacterBaseName,
+  renderAssetDisplayName,
+} from '../utils/assetDisplay'
 
 type CategoryTab = 'character' | 'scene' | 'prop'
 
@@ -153,10 +160,6 @@ export function AssetsPage() {
   const [createDefaultEpTags, setCreateDefaultEpTags] = useState<number[]>([1])
 
   const [voiceAsset, setVoiceAsset] = useState<Asset | null>(null)
-  const [voiceName, setVoiceName] = useState('')
-  const [voiceDesc, setVoiceDesc] = useState('')
-  const [voiceSyncAll, setVoiceSyncAll] = useState(true)
-  const [voiceFile, setVoiceFile] = useState<File | null>(null)
   const [editorOpen, setEditorOpen] = useState(false)
   const [editorAutoMask, setEditorAutoMask] = useState(false)
   const [showWashModal, setShowWashModal] = useState(false)
@@ -292,6 +295,8 @@ export function AssetsPage() {
     const list = nonMaterialAssets.filter((a) => a.category === cat)
     return { ready: list.filter((a) => a.status === 'ready').length, total: list.length }
   }
+
+  const characterCardStyleMap = useMemo(() => buildCharacterCardStyleMap(assets), [assets])
 
   const filteredRoots = useMemo(() => {
     return nonMaterialAssets.filter((a) => {
@@ -510,34 +515,25 @@ export function AssetsPage() {
     }
   }
 
-  const handleOpenVoice = (asset: Asset) => {
-    setVoiceAsset(asset)
-    setVoiceName(asset.voice_config?.name || `${asset.name}·原声音色`)
-    setVoiceDesc(asset.voice_config?.description || '')
-    setVoiceSyncAll(asset.voice_config?.sync_all_variants ?? true)
-    setVoiceFile(null)
+  const handleClearAssetImage = async (target: Asset) => {
+    if (!projectId || !target.image_url) return
+    const ok = await confirmDelete({
+      title: `清除「${target.name}」的资产图？`,
+      message: '仅清除当前预览图并恢复为「待生成」状态，资产名称、提示词、集数和音色均会保留。',
+      confirmLabel: '确认清除',
+    })
+    if (!ok) return
+    try {
+      await api.clearAssetImage(projectId, target.id)
+      await loadData()
+      notify(`已清除「${target.name}」的图片`, 'info')
+    } catch (e: any) {
+      notify(e.message || '清除图片失败', 'error')
+    }
   }
 
-  const handleSaveVoice = async (e?: React.FormEvent) => {
-    e?.preventDefault()
-    if (!projectId || !voiceAsset) return
-    if (!voiceFile) {
-      notify('请选择从视频提取或录制的参考音频文件', 'error')
-      return
-    }
-    try {
-      const fd = new FormData()
-      fd.append('voice_name', voiceName)
-      fd.append('description', voiceDesc)
-      fd.append('sync_all_variants', String(voiceSyncAll))
-      fd.append('file', voiceFile)
-      await api.uploadVoiceSample(projectId, voiceAsset.id, fd)
-      await loadData()
-      setVoiceAsset(null)
-      notify('角色参考音色已绑定，分镜引用该人物时将自动携带', 'success')
-    } catch (err: any) {
-      notify(err.message, 'error')
-    }
+  const handleOpenVoice = (asset: Asset) => {
+    setVoiceAsset(asset)
   }
 
   const handleDeleteVoice = async (asset: Asset, syncAll = true) => {
@@ -616,7 +612,7 @@ export function AssetsPage() {
                 title={`${selectedAsset.name}（点击查看完整名称或修改）`}
                 className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-sm font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--accent-text)] transition cursor-pointer"
               >
-                <span>{selectedAsset.name}</span>
+                <span>{renderAssetDisplayName(selectedAsset.name, selectedAsset.category)}</span>
                 <Pencil className="h-3 w-3 opacity-60" />
               </button>
               <span className="pill-badge">{selectedAsset.parent_id ? '子形态' : '主形象'}</span>
@@ -748,6 +744,16 @@ export function AssetsPage() {
                       }}
                     />
                   </label>
+                  {selectedAsset.image_url && !isAssetGenerating(selectedAsset) && (
+                    <button
+                      type="button"
+                      onClick={() => handleClearAssetImage(selectedAsset)}
+                      className="rounded-xl bg-black/60 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-md hover:bg-rose-600/90 transition inline-flex items-center gap-1.5 cursor-pointer"
+                      title="仅清除当前图片（保留资产名称、提示词、集数与音色）"
+                    >
+                      <Eraser className="h-3.5 w-3.5" /> 清除
+                    </button>
+                  )}
                   {selectedAsset.image_url && (
                     <a
                       href={selectedAsset.image_url}
@@ -1405,8 +1411,16 @@ export function AssetsPage() {
                   const variants = getVariants(asset.id)
                   const expanded = expandedParents[asset.id] ?? true
                   const generating = isAssetGenerating(asset)
+                  const cardTintStyle =
+                    asset.category === 'character'
+                      ? characterCardStyleMap.get(getCharacterBaseName(asset.name))
+                      : undefined
                   return (
-                    <div key={asset.id} className="card-surface flex flex-col overflow-hidden">
+                    <div
+                      key={asset.id}
+                      style={cardTintStyle}
+                      className="card-surface flex flex-col overflow-hidden"
+                    >
                       <div className="flex gap-3.5 p-4">
                         <div
                           onClick={() => {
@@ -1429,6 +1443,19 @@ export function AssetsPage() {
                                 alt={asset.name}
                                 className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
                               />
+                              {!generating && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    handleClearAssetImage(asset)
+                                  }}
+                                  title="仅清除当前图片（保留资产条目）"
+                                  className="absolute right-1.5 top-1.5 z-10 inline-flex items-center gap-0.5 rounded-lg bg-black/65 px-1.5 py-0.5 text-[10px] font-medium text-white opacity-0 backdrop-blur-sm transition group-hover:opacity-100 hover:bg-rose-600 cursor-pointer"
+                                >
+                                  <Eraser className="h-2.5 w-2.5" /> 清除
+                                </button>
+                              )}
                               <span className="pointer-events-none absolute bottom-1.5 right-1.5 rounded-lg bg-black/60 p-1 text-white opacity-0 backdrop-blur-sm transition group-hover:opacity-100">
                                 <ZoomIn className="h-3 w-3" />
                               </span>
@@ -1474,7 +1501,7 @@ export function AssetsPage() {
                                 title={`${asset.name}（点击查看完整名称或修改）`}
                                 className="truncate text-left text-sm font-semibold text-[var(--text-primary)] hover:text-[var(--accent-text)] hover:underline transition cursor-pointer"
                               >
-                                {asset.name}
+                                {renderAssetDisplayName(asset.name, asset.category)}
                               </button>
                               <div className="flex items-center gap-1 shrink-0">
                                 {asset.role_type && (
@@ -1658,7 +1685,7 @@ export function AssetsPage() {
                                       title={`${v.name}（点击查看完整名称或修改）`}
                                       className="block w-full truncate text-left text-xs text-[var(--text-primary)] hover:text-[var(--accent-text)] hover:underline transition cursor-pointer"
                                     >
-                                      {v.name}
+                                      {renderAssetDisplayName(v.name, v.category)}
                                     </button>
                                     <div className="mt-0.5 flex flex-wrap items-center gap-1">
                                       {[...v.episode_tags]
@@ -1686,12 +1713,24 @@ export function AssetsPage() {
                                     </div>
                                   </div>
                                 </div>
-                                <button
-                                  onClick={() => handleQuickGenerate(v)}
-                                  className="pill-badge pill-accent hover:opacity-85"
-                                >
-                                  {v.status === 'ready' ? '重绘' : '生成'}
-                                </button>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {v.image_url && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleClearAssetImage(v)}
+                                      className="rounded-lg px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-300 transition cursor-pointer"
+                                      title="仅清除该子形态图片（保留条目）"
+                                    >
+                                      清除
+                                    </button>
+                                  )}
+                                  <button
+                                    onClick={() => handleQuickGenerate(v)}
+                                    className="pill-badge pill-accent hover:opacity-85"
+                                  >
+                                    {v.status === 'ready' ? '重绘' : '生成'}
+                                  </button>
+                                </div>
                               </div>
                             ))}
                           </div>
@@ -1748,108 +1787,18 @@ export function AssetsPage() {
         />
       )}
 
-      {/* Voice Binding Modal (Local Audio Upload / Replace / Delete) */}
-      <Modal
-        open={Boolean(voiceAsset)}
-        onClose={() => setVoiceAsset(null)}
-        title={`${voiceAsset?.voice_config?.sample_audio_url ? '管理角色参考音色' : '上传角色参考音色'} · ${voiceAsset?.name || ''}`}
-        subtitle="上传或替换提取的人物原声音频，在分镜引用该人物时自动同步带出音色参考"
-        footer={
-          <div className="flex w-full items-center justify-between gap-2">
-            <div>
-              {voiceAsset?.voice_config?.sample_audio_url && (
-                <button
-                  type="button"
-                  onClick={() => voiceAsset && handleDeleteVoice(voiceAsset, voiceSyncAll)}
-                  className="inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-medium text-[var(--danger)] hover:bg-[var(--danger-soft)] transition"
-                >
-                  <Trash2 className="h-3.5 w-3.5" /> 删除音色
-                </button>
-              )}
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setVoiceAsset(null)}
-                className="studio-btn text-xs"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSaveVoice()}
-                disabled={!voiceFile}
-                className="studio-btn-primary text-xs"
-              >
-                {voiceAsset?.voice_config?.sample_audio_url ? '替换并保存' : '上传并绑定'}
-              </button>
-            </div>
-          </div>
-        }
-      >
-        <div className="space-y-4">
-          {voiceAsset?.voice_config?.sample_audio_url && (
-            <div className="card-subtle p-3 space-y-2">
-              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
-                <span>当前已绑定：{voiceAsset.voice_config.name || '角色原声'}</span>
-                <button
-                  type="button"
-                  onClick={() => voiceAsset && handleDeleteVoice(voiceAsset, voiceSyncAll)}
-                  className="inline-flex items-center gap-1 text-[var(--danger)] hover:underline"
-                >
-                  <Trash2 className="h-3 w-3" /> 删除
-                </button>
-              </div>
-              <audio
-                controls
-                src={voiceAsset.voice_config.sample_audio_url}
-                className="h-8 w-full"
-              />
-            </div>
-          )}
-
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">音色名称</label>
-            <input
-              className="studio-input text-xs"
-              value={voiceName}
-              onChange={(e) => setVoiceName(e.target.value)}
-            />
-          </div>
-
-          <div className="card-subtle p-5 text-center space-y-2.5">
-            <p className="text-xs text-[var(--text-secondary)]">
-              {voiceAsset?.voice_config?.sample_audio_url
-                ? '选择新的单人原声音频文件以替换当前音色 · MP3 / WAV / M4A'
-                : '上传从生成视频中提取的单人原声 · MP3 / WAV / M4A'}
-            </p>
-            <label className="studio-btn cursor-pointer text-xs bg-[var(--bg-surface)] inline-flex">
-              <Upload className="h-3.5 w-3.5 text-[var(--accent)]" />
-              {voiceFile
-                ? voiceFile.name
-                : voiceAsset?.voice_config?.sample_audio_url
-                  ? '选择新音频替换'
-                  : '选择音频文件'}
-              <input
-                type="file"
-                accept="audio/*"
-                className="hidden"
-                onChange={(e) => setVoiceFile(e.target.files?.[0] || null)}
-              />
-            </label>
-          </div>
-
-          <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={voiceSyncAll}
-              onChange={(e) => setVoiceSyncAll(e.target.checked)}
-              className="rounded accent-[var(--accent)]"
-            />
-            同步至该角色全部子形象
-          </label>
-        </div>
-      </Modal>
+      {/* Voice Binding Modal (Smart Default Name + Conflict/Replace Audition Dialog) */}
+      {projectId && (
+        <VoiceBindModal
+          open={Boolean(voiceAsset)}
+          asset={voiceAsset}
+          assets={assets}
+          projectId={projectId}
+          onClose={() => setVoiceAsset(null)}
+          onSaved={loadData}
+          onDeleteVoice={handleDeleteVoice}
+        />
+      )}
 
       {/* Batch Generate Selective Picker Modal */}
       <Modal

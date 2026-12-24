@@ -1,8 +1,20 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param(
+    [switch]$Restart,
+    [switch]$NoBrowser,
+    [int]$DelayMs = 0
+)
+
+$ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Backend = Join-Path $Root 'backend'
 $VenvPy = Join-Path $Backend '.venv\Scripts\python.exe'
+$VenvPyW = Join-Path $Backend '.venv\Scripts\pythonw.exe'
+$DataDir = Join-Path $Backend 'app\data'
 $Url = 'http://127.0.0.1:8765'
+
+if ($DelayMs -gt 0) {
+    Start-Sleep -Milliseconds $DelayMs
+}
 
 function Test-StudioPort {
     try {
@@ -19,17 +31,38 @@ function Test-StudioPort {
     return $false
 }
 
-if (Test-StudioPort) {
-    Start-Process $Url
+function Stop-StudioServer {
+    try {
+        $conns = Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue
+        if ($conns) {
+            $pids = $conns | Select-Object -ExpandProperty OwningProcess -Unique
+            foreach ($procId in $pids) {
+                if ($procId -gt 0) {
+                    Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+                }
+            }
+            for ($i = 0; $i -lt 30; $i++) {
+                if (-not (Test-StudioPort)) { break }
+                Start-Sleep -Milliseconds 150
+            }
+        }
+    } catch {}
+}
+
+if ($Restart) {
+    Stop-StudioServer
+} elseif (Test-StudioPort) {
+    if (-not $NoBrowser) {
+        Start-Process $Url
+    }
     exit 0
 }
 
-Write-Host '========================================================' -ForegroundColor Cyan
-Write-Host '  MK 短剧工坊 · AI 漫剧全流程本地工作台' -ForegroundColor Cyan
-Write-Host '========================================================' -ForegroundColor Cyan
-Write-Host ''
-
 if (-not (Test-Path $VenvPy)) {
+    Write-Host '========================================================' -ForegroundColor Cyan
+    Write-Host '  MK 短剧工坊 · AI 漫剧全流程本地工作台' -ForegroundColor Cyan
+    Write-Host '========================================================' -ForegroundColor Cyan
+    Write-Host ''
     Write-Host '[首次运行] 正在检测本机 Python 环境...' -ForegroundColor Yellow
     $sysPy = $null
     $sysArgs = @()
@@ -71,15 +104,25 @@ if (-not (Test-Path $VenvPy)) {
     Write-Host ''
 }
 
-Write-Host '[启动] 正在启动 MK 短剧工坊本地服务 (http://127.0.0.1:8765)...' -ForegroundColor Green
-Start-Process -FilePath $VenvPy `
-    -ArgumentList '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8765' `
+if (-not (Test-Path $DataDir)) {
+    New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+}
+$LogOut = Join-Path $DataDir 'server.log'
+$LogErr = Join-Path $DataDir 'server.err.log'
+$ServerExe = if (Test-Path $VenvPyW) { $VenvPyW } else { $VenvPy }
+
+Start-Process -FilePath $ServerExe `
+    -ArgumentList '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8765', '--no-use-colors' `
     -WorkingDirectory $Backend `
-    -WindowStyle Minimized
+    -WindowStyle Hidden `
+    -RedirectStandardOutput $LogOut `
+    -RedirectStandardError $LogErr
 
 for ($i = 0; $i -lt 50; $i++) {
     if (Test-StudioPort) { break }
     Start-Sleep -Milliseconds 200
 }
 
-Start-Process $Url
+if (-not $NoBrowser) {
+    Start-Process $Url
+}

@@ -15,7 +15,12 @@ from ..adapters.base import ImageGenRequest, TTSGenRequest, VideoGenRequest
 from ..config import DATA_DIR, get_project_dir, to_media_url
 from ..database import db_session, dumps, loads, now_iso
 from .head_mask_service import auto_mask_small_heads_file
-from .media_service import build_shot_video_label, sanitize_filename, sync_asset_references
+from .media_service import (
+    build_shot_video_label,
+    sanitize_filename,
+    sync_asset_references,
+    sync_character_voice_config,
+)
 from .prompt_rules import (
     ASSET_PROMPT_UNIVERSAL_RULES,
     DEFAULT_STORYBOARD_RULES,
@@ -462,6 +467,78 @@ class TaskQueueManager:
                     old_image_url=old_image_url,
                     new_name=asset["name"],
                 )
+
+                # If user closed a replace-asset modal with "后台继续", auto-apply onto target asset and drop draft
+                latest_draft = conn.execute(
+                    "SELECT category, parent_id, name, prompt FROM assets WHERE id = ?",
+                    (asset_id,),
+                ).fetchone()
+                if (
+                    latest_draft
+                    and latest_draft["category"] == "__draft__"
+                    and isinstance(latest_draft["parent_id"], str)
+                    and latest_draft["parent_id"].startswith("__replace__:")
+                ):
+                    target_asset_id = latest_draft["parent_id"].split(":", 1)[1].strip()
+                    target_row = conn.execute(
+                        "SELECT * FROM assets WHERE id = ? AND project_id = ?",
+                        (target_asset_id, project_id),
+                    ).fetchone()
+                    if target_row:
+                        t_max_v = conn.execute(
+                            "SELECT COALESCE(MAX(version_number), 0) AS m FROM asset_versions WHERE asset_id = ?",
+                            (target_asset_id,),
+                        ).fetchone()["m"]
+                        t_next_v = int(t_max_v) + 1
+                        conn.execute(
+                            "UPDATE asset_versions SET is_selected = 0 WHERE asset_id = ?",
+                            (target_asset_id,),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO asset_versions (id, asset_id, version_number, label, image_url, image_path, prompt,
+                                                        model_id, resolution, quality, is_selected, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                            """,
+                            (
+                                f"av_{uuid.uuid4().hex[:10]}",
+                                target_asset_id,
+                                t_next_v,
+                                f"V{t_next_v:03d}-替换生图",
+                                final_media_url,
+                                str(final_path),
+                                saved_asset_prompt,
+                                cfg.id,
+                                resolution,
+                                quality,
+                                ts,
+                            ),
+                        )
+                        t_new_name = (latest_draft["name"] or "").strip() or target_row["name"]
+                        conn.execute(
+                            "UPDATE assets SET name = ?, image_url = ?, image_path = ?, prompt = ?, status = 'ready', updated_at = ? WHERE id = ?",
+                            (
+                                t_new_name,
+                                final_media_url,
+                                str(final_path),
+                                saved_asset_prompt or target_row["prompt"],
+                                ts,
+                                target_asset_id,
+                            ),
+                        )
+                        sync_asset_references(
+                            conn,
+                            project_id=project_id,
+                            asset_id=target_asset_id,
+                            new_image_url=final_media_url,
+                            new_image_path=str(final_path),
+                            old_image_url=target_row["image_url"],
+                            new_name=t_new_name,
+                        )
+                        conn.execute(
+                            "DELETE FROM assets WHERE id = ? AND project_id = ?",
+                            (asset_id, project_id),
+                        )
         except Exception:
             fallback_st = "ready" if asset["image_url"] else "pending"
             with db_session() as conn:
@@ -543,18 +620,14 @@ class TaskQueueManager:
         }
         ts = now_iso()
         with db_session() as conn:
-            asset = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
-            if asset:
-                conn.execute(
-                    "UPDATE assets SET voice_config_json = ?, updated_at = ? WHERE id = ?",
-                    (dumps(voice_cfg), ts, asset_id),
-                )
-                if sync_all:
-                    root_id = asset["parent_id"] or asset["id"]
-                    conn.execute(
-                        "UPDATE assets SET voice_config_json = ?, updated_at = ? WHERE id = ? OR parent_id = ?",
-                        (dumps(voice_cfg), ts, root_id, root_id),
-                    )
+            sync_character_voice_config(
+                conn,
+                project_id=project_id,
+                asset_id=asset_id,
+                voice_cfg_json=dumps(voice_cfg),
+                ts=ts,
+                sync_all_variants=sync_all,
+            )
         return {"asset_id": asset_id, "voice_config": voice_cfg}
 
     async def _run_generate_keyframe(

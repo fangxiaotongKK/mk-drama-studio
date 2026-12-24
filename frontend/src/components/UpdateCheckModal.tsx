@@ -23,6 +23,7 @@ export function UpdateCheckModal({ open, onClose }: UpdateCheckModalProps) {
   const { notify } = useStudio()
   const [checking, setChecking] = useState(false)
   const [applying, setApplying] = useState(false)
+  const [restarting, setRestarting] = useState(false)
   const [info, setInfo] = useState<UpdateCheckResult | null>(null)
   const [applyResult, setApplyResult] = useState<ApplyUpdateResult | null>(null)
 
@@ -81,6 +82,31 @@ export function UpdateCheckModal({ open, onClose }: UpdateCheckModalProps) {
     }
   }
 
+  const handleRestartAndReload = async () => {
+    setRestarting(true)
+    try {
+      await api.restartServer()
+    } catch {
+      // Server may begin closing immediately
+    }
+    const deadline = Date.now() + 15000
+    await new Promise((r) => setTimeout(r, 1200))
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch('/api/projects', { cache: 'no-store' })
+        if (res.ok) {
+          window.location.reload()
+          return
+        }
+      } catch {
+        // Still restarting
+      }
+      await new Promise((r) => setTimeout(r, 400))
+    }
+    setRestarting(false)
+    notify('服务重启耗时较长，请稍后手动刷新页面。', 'error')
+  }
+
   return (
     <Modal
       open={open}
@@ -104,13 +130,32 @@ export function UpdateCheckModal({ open, onClose }: UpdateCheckModalProps) {
               关闭
             </button>
             {applyResult?.ok ? (
-              <button
-                type="button"
-                onClick={() => window.location.reload()}
-                className="studio-btn-primary text-xs"
-              >
-                <RefreshCw className="h-3.5 w-3.5" /> 立即刷新页面
-              </button>
+              applyResult.backend_changed ? (
+                <button
+                  type="button"
+                  onClick={handleRestartAndReload}
+                  disabled={restarting}
+                  className="studio-btn-primary text-xs"
+                >
+                  {restarting ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> 正在重启服务...
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className="h-3.5 w-3.5" /> 重启服务并刷新
+                    </>
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="studio-btn-primary text-xs"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" /> 立即刷新页面
+                </button>
+              )
             ) : info?.has_update ? (
               <button
                 type="button"

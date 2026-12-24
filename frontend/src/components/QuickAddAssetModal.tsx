@@ -52,6 +52,7 @@ interface QuickAddAssetModalProps {
   episodes?: Episode[]
   defaultEpisodeTags?: number[]
   defaultResolution?: string
+  replaceAsset?: Asset | null
   assets: Asset[]
   onSuccess: (targetCategory: WorkbenchAssetCategory, created: Asset) => Promise<void> | void
 }
@@ -72,10 +73,12 @@ export function QuickAddAssetModal({
   episodes,
   defaultEpisodeTags,
   defaultResolution = '2K',
+  replaceAsset = null,
   assets,
   onSuccess,
 }: QuickAddAssetModalProps) {
   const { notify, confirmDelete, providers, tasks, taskVersion, refreshTasks } = useStudio()
+  const isReplaceMode = Boolean(replaceAsset)
 
   const [mode, setMode] = useState<'generate' | 'upload'>(
     defaultCategory === 'audio' ? 'upload' : 'generate',
@@ -109,13 +112,14 @@ export function QuickAddAssetModal({
 
   useEffect(() => {
     if (!open) return
-    setCategory(defaultCategory)
-    setMode(defaultCategory === 'audio' ? 'upload' : 'generate')
+    const initCat = ((replaceAsset?.category as WorkbenchAssetCategory) || defaultCategory) as WorkbenchAssetCategory
+    setCategory(initCat)
+    setMode(initCat === 'audio' ? 'upload' : 'generate')
     setEpScope(episodeNumber ? 'episode' : 'all')
     setSelectedEpTags(defaultEpisodeTags ? [...defaultEpisodeTags] : [])
-    setRoleType(defaultRoleType || '主角')
-    setName(defaultName || '')
-    setPrompt('')
+    setRoleType(replaceAsset?.role_type || defaultRoleType || '主角')
+    setName(replaceAsset ? replaceAsset.name : defaultName || '')
+    setPrompt(replaceAsset ? replaceAsset.prompt || '' : '')
     setRatio('auto')
     setDraftAssetId(null)
     setDraftAsset(null)
@@ -129,7 +133,7 @@ export function QuickAddAssetModal({
       if (prev) URL.revokeObjectURL(prev)
       return null
     })
-  }, [open, defaultCategory, episodeNumber, defaultName, defaultRoleType, defaultEpisodeTags])
+  }, [open, replaceAsset, defaultCategory, episodeNumber, defaultName, defaultRoleType, defaultEpisodeTags])
 
   useEffect(() => {
     if (!open) return
@@ -273,8 +277,25 @@ export function QuickAddAssetModal({
   const handleRequestClose = async () => {
     if (adopting || uploading) return
     // If generation is currently running and user closes the modal:
-    // keep generating in background and auto-save directly into the chosen partition!
+    // keep generating in background and auto-apply/save when finished!
     if (draftAssetId && isGenerating) {
+      if (isReplaceMode && replaceAsset) {
+        const finalName = name.trim() || replaceAsset.name
+        try {
+          await api.updateAsset(projectId, draftAssetId, {
+            parent_id: `__replace__:${replaceAsset.id}`,
+            name: finalName,
+            prompt: prompt.trim() || replaceAsset.prompt || '',
+          } as any)
+          setDraftAssetId(null)
+          setDraftAsset(null)
+          notify(`已转入后台继续生图，完成后将自动同步替换「${replaceAsset.name}」`, 'info')
+        } catch (err: any) {
+          notify(err.message || '转入后台失败', 'error')
+        }
+        onClose()
+        return
+      }
       const episodeTags = resolveEpisodeTags()
       const finalName = name.trim() || buildFallbackName()
       try {
@@ -298,7 +319,9 @@ export function QuickAddAssetModal({
     if (draftAssetId && draftVersions.length > 0) {
       const ok = await confirmDelete({
         title: '放弃当前预览并关闭？',
-        message: `已生成 ${draftVersions.length} 版预览图尚未采用，关闭后将不会保存到资产库。`,
+        message: isReplaceMode
+          ? `已生成 ${draftVersions.length} 版候选图尚未替换，关闭后将保留原资产不变。`
+          : `已生成 ${draftVersions.length} 版预览图尚未采用，关闭后将不会保存到资产库。`,
         confirmLabel: '放弃并关闭',
       })
       if (!ok) return
@@ -406,10 +429,25 @@ export function QuickAddAssetModal({
 
   const handleAdoptSelectedVersion = async () => {
     if (!projectId || !draftAssetId || !selectedVersion) return
-    const finalName = name.trim() || buildFallbackName()
-    const episodeTags = resolveEpisodeTags()
     setAdopting(true)
     try {
+      if (isReplaceMode && replaceAsset) {
+        const finalName = name.trim() || replaceAsset.name
+        const replaced = await api.replaceAssetFromDraft(projectId, replaceAsset.id, {
+          draft_asset_id: draftAssetId,
+          version_id: selectedVersion.id,
+          name: finalName,
+          prompt: selectedVersion.prompt?.trim() || prompt.trim(),
+        })
+        setDraftAssetId(null)
+        setDraftAsset(null)
+        await onSuccess(category, replaced)
+        notify(`已同步替换「${replaced.name}」`, 'success')
+        onClose()
+        return
+      }
+      const finalName = name.trim() || buildFallbackName()
+      const episodeTags = resolveEpisodeTags()
       await api.selectAssetVersion(projectId, draftAssetId, selectedVersion.id)
       const promoted = await api.updateAsset(projectId, draftAssetId, {
         category,
@@ -424,7 +462,7 @@ export function QuickAddAssetModal({
       notify(`已添加「${promoted.name}」`, 'success')
       onClose()
     } catch (err: any) {
-      notify(err.message || '保存资产失败', 'error')
+      notify(err.message || (isReplaceMode ? '替换资产失败' : '保存资产失败'), 'error')
     } finally {
       setAdopting(false)
     }
@@ -437,13 +475,32 @@ export function QuickAddAssetModal({
       return
     }
     const episodeTags = resolveEpisodeTags()
-    const finalName = name.trim() || buildFallbackName()
+    const finalName = name.trim() || (replaceAsset ? replaceAsset.name : buildFallbackName())
     setUploading(true)
     try {
       if (draftAssetId) {
         await cleanupDraft(draftAssetId)
         setDraftAssetId(null)
         setDraftAsset(null)
+      }
+      if (isReplaceMode && replaceAsset) {
+        let updated: Asset
+        if (category === 'audio') {
+          const fd = new FormData()
+          fd.append('file', file)
+          fd.append('voice_name', finalName)
+          fd.append('sync_all_variants', 'false')
+          updated = await api.uploadVoiceSample(projectId, replaceAsset.id, fd)
+        } else {
+          updated = await api.uploadAssetImage(projectId, replaceAsset.id, file, '替换上传')
+        }
+        if (finalName && finalName !== replaceAsset.name) {
+          updated = await api.updateAsset(projectId, replaceAsset.id, { name: finalName })
+        }
+        await onSuccess(category, updated)
+        notify(`已同步替换「${updated.name}」`, 'success')
+        onClose()
+        return
       }
       let created: Asset
       if (category === 'audio') {
@@ -466,7 +523,7 @@ export function QuickAddAssetModal({
       notify(`已上传「${created.name}」`, 'success')
       onClose()
     } catch (err: any) {
-      notify(err.message || '上传失败', 'error')
+      notify(err.message || (isReplaceMode ? '替换失败' : '上传失败'), 'error')
     } finally {
       setUploading(false)
     }
@@ -477,7 +534,14 @@ export function QuickAddAssetModal({
       <Modal
         open={open}
         onClose={handleRequestClose}
-        title={title || (lockCategory ? `新增${categoryLabel}` : '新增资产 / 素材')}
+        title={
+          title ||
+          (replaceAsset
+            ? `替换资产 · ${replaceAsset.name}`
+            : lockCategory
+              ? `新增${categoryLabel}`
+              : '新增资产 / 素材')
+        }
         maxWidthClass={mode === 'generate' ? 'max-w-5xl' : 'max-w-2xl'}
         footer={
           <div className="flex w-full items-center justify-between gap-2">
@@ -493,11 +557,12 @@ export function QuickAddAssetModal({
               >
                 {uploading ? (
                   <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> 上传中...
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />{' '}
+                    {isReplaceMode ? '替换中...' : '上传中...'}
                   </>
                 ) : (
                   <>
-                    <Upload className="h-3.5 w-3.5" /> 上传
+                    <Upload className="h-3.5 w-3.5" /> {isReplaceMode ? '确认替换' : '上传'}
                   </>
                 )}
               </button>
@@ -533,11 +598,12 @@ export function QuickAddAssetModal({
                 >
                   {adopting ? (
                     <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> 添加中...
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />{' '}
+                      {isReplaceMode ? '替换中...' : '添加中...'}
                     </>
                   ) : (
                     <>
-                      <Check className="h-3.5 w-3.5" /> 添加
+                      <Check className="h-3.5 w-3.5" /> {isReplaceMode ? '确认替换' : '添加'}
                     </>
                   )}
                 </button>
@@ -557,7 +623,9 @@ export function QuickAddAssetModal({
           <div className={mode === 'generate' ? 'lg:col-span-7 space-y-3.5' : 'space-y-4'}>
             {/* Step 1: Mode Switch */}
             <div>
-              <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">添加方式</label>
+              <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">
+                {isReplaceMode ? '替换方式' : '添加方式'}
+              </label>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -590,8 +658,8 @@ export function QuickAddAssetModal({
               </div>
             </div>
 
-            {/* Step 2: Target Partition (hidden when category is pre-locked in AssetsPage) */}
-            {!lockCategory && (
+            {/* Step 2: Target Partition (hidden when category is pre-locked or replacing) */}
+            {!lockCategory && !isReplaceMode && (
               <div>
                 <div className="mb-1.5 flex items-center justify-between gap-2">
                   <label className="text-xs text-[var(--text-secondary)]">存放分区</label>
@@ -655,8 +723,8 @@ export function QuickAddAssetModal({
               />
             </div>
 
-            {/* Role Classification (whenever category is character) */}
-            {category === 'character' && (
+            {/* Role Classification (whenever category is character and creating) */}
+            {category === 'character' && !isReplaceMode && (
               <div>
                 <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">
                   角色分类
@@ -683,8 +751,8 @@ export function QuickAddAssetModal({
               </div>
             )}
 
-            {/* Optional Multi-Episode Picker (for AssetsPage) */}
-            {useEpisodeMultiSelect && episodes && (
+            {/* Optional Multi-Episode Picker (for AssetsPage creating) */}
+            {useEpisodeMultiSelect && episodes && !isReplaceMode && (
               <div>
                 <div className="mb-1.5 flex items-center justify-between gap-2">
                   <label className="text-xs text-[var(--text-secondary)]">
@@ -859,8 +927,10 @@ export function QuickAddAssetModal({
                             <audio controls src={previewUrl} className="h-7 w-full max-w-[260px]" />
                           ) : (
                             <div className="text-[11px] text-[var(--text-muted)]">
-                              {(file.size / 1024).toFixed(0)} KB · 确认后直接存入「{categoryLabel}
-                              」分区
+                              {(file.size / 1024).toFixed(0)} KB ·{' '}
+                              {isReplaceMode
+                                ? '确认后将同步替换所有已引用的分镜与资产库'
+                                : `确认后直接存入「${categoryLabel}」分区`}
                             </div>
                           )}
                         </div>
@@ -903,7 +973,9 @@ export function QuickAddAssetModal({
                           : '本地图片（PNG / JPG / WEBP 等）'}
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)]">
-                        上传后将自动归入「{categoryLabel}」分区并支持在分镜提示词中 @ 引用
+                        {isReplaceMode
+                          ? '替换后将自动同步更新资产库以及所有引用该资产的分镜'
+                          : `上传后将自动归入「${categoryLabel}」分区并支持在分镜提示词中 @ 引用`}
                       </div>
                       <input
                         type="file"
@@ -943,6 +1015,18 @@ export function QuickAddAssetModal({
                     <span className="pointer-events-none absolute left-2.5 top-2.5 rounded-lg bg-black/65 px-2 py-0.5 text-[10.5px] font-medium text-white backdrop-blur-sm">
                       {selectedVersion.label}
                       {selectedVersion.resolution ? ` · ${selectedVersion.resolution}` : ''}
+                    </span>
+                  </>
+                ) : !isGenerating && isReplaceMode && replaceAsset?.image_url ? (
+                  <>
+                    <img
+                      src={replaceAsset.image_url}
+                      alt={replaceAsset.name}
+                      onClick={() => setLightboxOpen(true)}
+                      className="max-h-[360px] w-full object-contain cursor-zoom-in opacity-90"
+                    />
+                    <span className="pointer-events-none absolute left-2.5 top-2.5 rounded-lg bg-black/65 px-2 py-0.5 text-[10.5px] font-medium text-white backdrop-blur-sm">
+                      当前原图
                     </span>
                   </>
                 ) : !isGenerating ? (
@@ -1036,9 +1120,15 @@ export function QuickAddAssetModal({
       </Modal>
 
       <ImageLightboxModal
-        open={lightboxOpen && Boolean(selectedVersion?.image_url)}
-        src={selectedVersion?.image_url || null}
-        title={selectedVersion ? `${name.trim() || categoryLabel} · ${selectedVersion.label}` : undefined}
+        open={lightboxOpen && Boolean(selectedVersion?.image_url || (isReplaceMode && replaceAsset?.image_url))}
+        src={selectedVersion?.image_url || (isReplaceMode ? replaceAsset?.image_url || null : null)}
+        title={
+          selectedVersion
+            ? `${name.trim() || categoryLabel} · ${selectedVersion.label}`
+            : replaceAsset
+              ? `${replaceAsset.name} · 当前原图`
+              : undefined
+        }
         onClose={() => setLightboxOpen(false)}
       />
     </>

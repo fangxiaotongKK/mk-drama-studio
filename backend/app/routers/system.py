@@ -9,6 +9,7 @@
 import asyncio
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,8 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter
+
+from ..config import subprocess_no_window_kwargs
 
 router = APIRouter(prefix="/api/system", tags=["system"])
 
@@ -42,6 +45,7 @@ def _run_git(args: list[str], timeout: int = 25) -> tuple[int, str, str]:
             encoding="utf-8",
             errors="ignore",
             timeout=timeout,
+            **subprocess_no_window_kwargs(),
         )
         return res.returncode, res.stdout.strip(), res.stderr.strip()
     except subprocess.TimeoutExpired:
@@ -118,6 +122,7 @@ def _install_requirements() -> bool:
         encoding="utf-8",
         errors="ignore",
         timeout=180,
+        **subprocess_no_window_kwargs(),
     )
     if pip_res.returncode != 0:
         subprocess.run(
@@ -128,6 +133,7 @@ def _install_requirements() -> bool:
             encoding="utf-8",
             errors="ignore",
             timeout=180,
+            **subprocess_no_window_kwargs(),
         )
     return True
 
@@ -256,7 +262,7 @@ def _apply_update_via_github_zip() -> dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "message": f"下载更新包失败：{exc}"}
 
-    protected_prefixes = ("backend/app/data/", "backend/.venv/", "frontend/node_modules/", ".git/")
+    protected_prefixes = ("backend/app/data/", "backend/.venv/", "runtime/", "frontend/node_modules/", ".git/")
     old_req = (REPO_ROOT / "backend" / "requirements.txt").read_bytes() if (REPO_ROOT / "backend" / "requirements.txt").is_file() else b""
     backend_changed = False
     frontend_changed = False
@@ -301,7 +307,7 @@ def _apply_update_via_github_zip() -> dict[str, Any]:
     if written == 0:
         msg = "当前已是最新版本，无需更新。"
     elif backend_changed:
-        msg = f"已更新 {written} 个文件！本次包含后端改动，请关闭黑色后端窗口后重新双击「启动短剧工坊.bat」生效。"
+        msg = f"已更新 {written} 个文件！本次包含后端改动，点击下方「重启服务并刷新」即可自动生效。"
     else:
         msg = f"已更新 {written} 个文件！点击下方「立即刷新页面」即可使用新版。"
 
@@ -427,7 +433,7 @@ def _apply_update_sync() -> dict[str, Any]:
     if not changed_files:
         msg = "当前已是最新版本，无需更新。"
     elif backend_changed:
-        msg = "更新完成！本次包含后端代码改动，请关闭黑色后端窗口后重新双击「启动短剧工坊.bat」生效。"
+        msg = "更新完成！本次包含后端代码改动，点击下方「重启服务并刷新」即可自动生效。"
     else:
         msg = "更新完成！点击下方「立即刷新页面」即可使用新版界面。"
 
@@ -450,3 +456,46 @@ async def check_update():
 @router.post("/apply-update")
 async def apply_update():
     return await asyncio.to_thread(_apply_update_sync)
+
+
+@router.post("/restart")
+async def restart_server():
+    """静默重启本地后端服务（无黑框），用于后端代码更新后一键生效。"""
+    launcher_exe = REPO_ROOT / "MK短剧工坊.exe"
+    ps1 = REPO_ROOT / "launch_studio.ps1"
+    creation_flags = 0
+    if os.name == "nt":
+        creation_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+    if launcher_exe.is_file():
+        cmd = [str(launcher_exe), "--restart", "--no-browser", "--delay", "600"]
+    elif ps1.is_file():
+        cmd = [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(ps1),
+            "-Restart",
+            "-NoBrowser",
+            "-DelayMs",
+            "600",
+        ]
+    else:
+        return {"ok": False, "message": "未找到启动程序"}
+    subprocess.Popen(
+        cmd,
+        cwd=str(REPO_ROOT),
+        creationflags=creation_flags,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    return {"ok": True, "message": "正在静默重启本地服务..."}

@@ -35,6 +35,7 @@ import { Drawer, Modal } from '../components/OverlayPrimitives'
 import { BatchScheduleModal, SingleShotScheduleModal } from '../components/ScheduleVideoModal'
 import { QuickAddAssetModal, type WorkbenchAssetCategory } from '../components/QuickAddAssetModal'
 import { SlateContinuityModal } from '../components/SlateContinuityModal'
+import { VoiceBindModal } from '../components/VoiceBindModal'
 import { VoiceExtractModal } from '../components/VoiceExtractModal'
 import {
   extractAssetIdsFromPrompt,
@@ -44,6 +45,7 @@ import {
 } from '../components/RichPromptEditor'
 import { useStudio } from '../context/StudioContext'
 import type { Asset, BoundAsset, CatalogModelItem, Episode, Project, ScheduledVideoJob, Shot, ShotVersion } from '../types'
+import { renderAssetDisplayName } from '../utils/assetDisplay'
 
 const DURATION_PRESETS = [4, 5, 8, 10, 15, 20, 25, 30]
 
@@ -103,7 +105,10 @@ export function ShotWorkbenchPage() {
   const [showLabelerModal, setShowLabelerModal] = useState(false)
   const [showVoiceExtractModal, setShowVoiceExtractModal] = useState(false)
   const [showQuickAddAssetModal, setShowQuickAddAssetModal] = useState(false)
+  const [replacingAsset, setReplacingAsset] = useState<Asset | null>(null)
+  const [downloadingEpAssets, setDownloadingEpAssets] = useState(false)
   const [voicePreviewAssetId, setVoicePreviewAssetId] = useState<string | null>(null)
+  const [voiceBindAsset, setVoiceBindAsset] = useState<Asset | null>(null)
   const [lightbox, setLightbox] = useState<{ src: string; title: string } | null>(null)
   const [renamingAsset, setRenamingAsset] = useState<Asset | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
@@ -699,6 +704,32 @@ export function ShotWorkbenchPage() {
     }
   }
 
+  const handleDownloadEpisodeAssets = async () => {
+    if (!projectId || !currentEp || downloadingEpAssets) return
+    setDownloadingEpAssets(true)
+    try {
+      const res = await api.downloadEpisodeAssetsZip(projectId, currentEp.episode_number)
+      const link = document.createElement('a')
+      link.href = `${res.zip_url}?t=${Date.now()}`
+      link.download = res.filename
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      const parts = Object.entries(res.breakdown || {})
+        .filter(([, n]) => n > 0)
+        .map(([k, n]) => `${k}${n}`)
+        .join(' / ')
+      notify(
+        `已开始下载「${res.filename}」（共 ${res.count} 个文件${parts ? `：${parts}` : ''}）`,
+        'success',
+      )
+    } catch (err: any) {
+      notify(err.message || '打包下载本集资产失败', 'error')
+    } finally {
+      setDownloadingEpAssets(false)
+    }
+  }
+
   const handleBatchGenerate = async () => {
     if (!projectId || selectedBatchIds.length === 0) return
     try {
@@ -1097,26 +1128,40 @@ export function ShotWorkbenchPage() {
                                   <Sparkles className="h-3 w-3" /> 去生图
                                 </button>
                               )}
-                              {currentShot && (
+                              <div className="flex w-full items-center gap-1">
                                 <button
-                                  onClick={() => handleInsertAssetIntoPrompt(a)}
-                                  className={`w-full rounded-lg py-1 text-[10.5px] font-medium text-white shadow hover:opacity-90 active:scale-95 transition inline-flex items-center justify-center gap-1 ${
-                                    hasVoice ? 'bg-emerald-600' : 'bg-[var(--accent)]'
-                                  }`}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    setReplacingAsset(a)
+                                  }}
+                                  className="shrink-0 rounded-lg bg-white/95 px-2 py-1 text-[10.5px] font-semibold text-slate-800 shadow-sm ring-1 ring-black/12 hover:bg-white active:scale-95 transition inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                                  title="替换该资产（支持自定义上传或选模型生图，全项目同步更新）"
                                 >
-                                  {isAudio ? (
-                                    <>
-                                      <Volume2 className="h-3 w-3" /> 引用音频
-                                    </>
-                                  ) : hasVoice ? (
-                                    <>
-                                      <Volume2 className="h-3 w-3" /> 引用图+音色
-                                    </>
-                                  ) : (
-                                    '+ 引用到提示词'
-                                  )}
+                                  <RefreshCw className="h-2.5 w-2.5 text-[var(--accent)]" /> 替换
                                 </button>
-                              )}
+                                {currentShot && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInsertAssetIntoPrompt(a)}
+                                    className={`flex-1 min-w-0 truncate rounded-lg py-1 px-1.5 text-[10.5px] font-medium text-white shadow hover:opacity-90 active:scale-95 transition inline-flex items-center justify-center gap-1 cursor-pointer ${
+                                      hasVoice ? 'bg-emerald-600' : 'bg-[var(--accent)]'
+                                    }`}
+                                  >
+                                    {isAudio ? (
+                                      <>
+                                        <Volume2 className="h-3 w-3 shrink-0" /> 引用
+                                      </>
+                                    ) : hasVoice ? (
+                                      <>
+                                        <Volume2 className="h-3 w-3 shrink-0" /> 图+音色
+                                      </>
+                                    ) : (
+                                      '+ 引用'
+                                    )}
+                                  </button>
+                                )}
+                              </div>
                             </div>
 
                             {hasVoice && !assetGen && (
@@ -1143,7 +1188,7 @@ export function ShotWorkbenchPage() {
                             title={`${a.name}（点击查看完整名称或修改）`}
                             className="block w-full truncate px-2 py-1.5 text-left text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-text)] transition cursor-pointer"
                           >
-                            {a.name}
+                            {renderAssetDisplayName(a.name, a.category)}
                           </button>
                         </div>
                       )
@@ -1151,6 +1196,30 @@ export function ShotWorkbenchPage() {
                   </div>
                 )}
               </div>
+
+              {currentEp && (
+                <div className="shrink-0 border-t border-[var(--hairline)] bg-[var(--bg-surface)]/80 p-2.5">
+                  <button
+                    type="button"
+                    onClick={handleDownloadEpisodeAssets}
+                    disabled={downloadingEpAssets}
+                    className="studio-btn w-full justify-center py-2 text-xs font-medium cursor-pointer disabled:opacity-60"
+                    title="打包下载本集人物、场景、道具、截帧、未定义及所有人物音色参考音频"
+                  >
+                    {downloadingEpAssets ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />{' '}
+                        正在打包...
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-3.5 w-3.5 text-[var(--accent)]" /> 下载第
+                        {currentEp.episode_number}集所有资产
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
             </aside>
 
             {/* Center Column: Ultra-Clean Full-Space Rich Prompt Editor (No Keyframes / No Staging / No Redundant Strip) */}
@@ -2195,7 +2264,14 @@ export function ShotWorkbenchPage() {
                     <button
                       type="button"
                       disabled={voiceBusy}
-                      onClick={() => voiceReplaceInputRef.current?.click()}
+                      onClick={() => {
+                        if (previewAsset.category === 'character') {
+                          setVoicePreviewAssetId(null)
+                          setVoiceBindAsset(previewAsset)
+                        } else {
+                          voiceReplaceInputRef.current?.click()
+                        }
+                      }}
                       className="studio-btn text-xs"
                     >
                       <Upload className="h-3.5 w-3.5" /> 替换音频
@@ -2418,6 +2494,32 @@ export function ShotWorkbenchPage() {
             setLeftTab(targetCategory)
             await loadData()
           }}
+        />
+      )}
+
+      {projectId && (
+        <QuickAddAssetModal
+          open={Boolean(replacingAsset)}
+          onClose={() => setReplacingAsset(null)}
+          projectId={projectId}
+          replaceAsset={replacingAsset}
+          defaultCategory={(replacingAsset?.category as WorkbenchAssetCategory) || leftTab}
+          defaultResolution={project?.image_resolution || '2K'}
+          assets={assets}
+          onSuccess={async () => {
+            await loadData()
+          }}
+        />
+      )}
+
+      {projectId && (
+        <VoiceBindModal
+          open={Boolean(voiceBindAsset)}
+          asset={voiceBindAsset}
+          assets={assets}
+          projectId={projectId}
+          onClose={() => setVoiceBindAsset(null)}
+          onSaved={loadData}
         />
       )}
 
