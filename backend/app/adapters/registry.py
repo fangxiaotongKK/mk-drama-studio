@@ -1326,15 +1326,306 @@ class DingdangVideoAdapter(BaseVideoAdapter):
 
 
 class OnionCreateVideoAdapter(BaseVideoAdapter):
-    """洋葱创作 (https://ai.onioncreate.xyz) 视频生成 API 适配器"""
+    """洋葱创作 (https://ai.onioncreate.xyz) 视频生成 API 适配器（严格遵循官方 v2.5.18 接口文档）"""
+
+    @staticmethod
+    def _guess_mime_and_bytes(file_path: Path, kind: str) -> tuple[str, str, bytes]:
+        ext = file_path.suffix.lower()
+        raw = file_path.read_bytes()
+        if kind == "image":
+            if ext in (".jpg", ".jpeg"):
+                return "image/jpeg", ".jpg", raw
+            if ext == ".webp":
+                return "image/webp", ".webp", raw
+            if ext == ".png":
+                return "image/png", ".png", raw
+            # Convert exotic image formats (e.g. bmp) to PNG in memory
+            from io import BytesIO
+            from PIL import Image
+
+            buf = BytesIO()
+            with Image.open(BytesIO(raw)) as im:
+                im.convert("RGB").save(buf, format="PNG")
+            return "image/png", ".png", buf.getvalue()
+        else:
+            if ext == ".mp3":
+                return "audio/mpeg", ".mp3", raw
+            if ext in (".m4a", ".mp4"):
+                return "audio/mp4", ".m4a", raw
+            if ext == ".wav":
+                return "audio/wav", ".wav", raw
+            if ext == ".webm":
+                return "audio/webm", ".webm", raw
+            return "audio/mpeg", ".mp3", raw
 
     async def generate_video(self, req: VideoGenRequest) -> Path:
-        if not self.provider.api_key:
+        api_key = (self.provider.api_key or "").strip()
+        if not api_key:
             raise ValueError("请先在「模型与 API → 视频模型」中填入洋葱创作 API Key (vsk_live_...)。")
-        raise NotImplementedError(
-            f"已收到洋葱创作 API Key 并就绪（模型 {self.provider.model_name}，共携带 {len(req.reference_paths)} 张无损原图 + {len(req.audio_reference_paths)} 段人物音色参考），"
-            "还差洋葱创作 `/api-docs` 里的提交任务/轮询端点字段。请将登录后的接口文档复制给助手，补齐后即可真实出片！"
-        )
+
+        base = (self.provider.base_url or "https://ai.onioncreate.xyz").rstrip("/")
+        model = (self.provider.model_name or "on-seedance2.6-2").strip()
+        auth_headers = {
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "MK-Drama-Studio/1.0",
+        }
+
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
+            # 1. Fetch live model capability metadata from GET /v1/models
+            model_meta: dict[str, Any] = {}
+            try:
+                m_resp = await client.get(f"{base}/v1/models", headers=auth_headers, timeout=20.0)
+                if m_resp.status_code < 400:
+                    for item in (m_resp.json().get("data") or []):
+                        if str(item.get("model") or item.get("id") or "") == model:
+                            model_meta = item
+                            break
+            except Exception:
+                pass
+
+            max_images = int(model_meta.get("max_images") if model_meta.get("max_images") is not None else 9)
+            max_audios = int(model_meta.get("max_audios") if model_meta.get("max_audios") is not None else 3)
+
+            # 2. Collect media paths
+            raw_image_paths: list[Path] = []
+            if req.generation_mode == "first_last_frame" and req.first_frame_path:
+                fp1 = Path(req.first_frame_path)
+                if fp1.is_file():
+                    raw_image_paths.append(fp1)
+                if req.last_frame_path:
+                    fp2 = Path(req.last_frame_path)
+                    if fp2.is_file():
+                        raw_image_paths.append(fp2)
+            else:
+                for p in req.reference_paths:
+                    fp = Path(p)
+                    if fp.is_file():
+                        raw_image_paths.append(fp)
+            if max_images <= 0:
+                raw_image_paths = []
+            else:
+                raw_image_paths = raw_image_paths[:max_images]
+
+            raw_audio_items: list[tuple[Path, str]] = []
+            for item in (req.audio_reference_paths or []):
+                if isinstance(item, dict) and item.get("path"):
+                    ap = Path(str(item["path"]))
+                    if ap.is_file():
+                        raw_audio_items.append((ap, str(item.get("name") or "").strip()))
+            if max_audios <= 0:
+                raw_audio_items = []
+            else:
+                raw_audio_items = raw_audio_items[:max_audios]
+
+            # 3. Upload local media via POST /v1/assets (raw binary body + ASCII X-Filename)
+            image_asset_ids: list[str] = []
+            for idx, fp in enumerate(raw_image_paths, start=1):
+                mime, ext, raw_bytes = self._guess_mime_and_bytes(fp, "image")
+                up_resp = await client.post(
+                    f"{base}/v1/assets",
+                    content=raw_bytes,
+                    headers={
+                        **auth_headers,
+                        "Content-Type": mime,
+                        "X-Filename": f"ref_image_{idx}{ext}",
+                    },
+                    timeout=120.0,
+                )
+                if up_resp.status_code == 401:
+                    raise RuntimeError("洋葱创作 API Key 鉴权失败 (401)，请检查密钥。")
+                if up_resp.status_code >= 400:
+                    err_txt = ""
+                    try:
+                        err_txt = up_resp.json().get("error") or up_resp.text[:240]
+                    except Exception:
+                        err_txt = up_resp.text[:240]
+                    raise RuntimeError(f"洋葱创作上传参考图 {idx} 失败 ({up_resp.status_code}): {err_txt}")
+                aid = (up_resp.json() or {}).get("id")
+                if not aid:
+                    raise RuntimeError(f"洋葱创作上传参考图 {idx} 未返回素材 ID: {up_resp.text[:200]}")
+                image_asset_ids.append(str(aid))
+
+            audio_asset_ids: list[str] = []
+            uploaded_audio_names: list[str] = []
+            for idx, (ap, cname) in enumerate(raw_audio_items, start=1):
+                mime, ext, raw_bytes = self._guess_mime_and_bytes(ap, "audio")
+                up_resp = await client.post(
+                    f"{base}/v1/assets",
+                    content=raw_bytes,
+                    headers={
+                        **auth_headers,
+                        "Content-Type": mime,
+                        "X-Filename": f"ref_audio_{idx}{ext}",
+                    },
+                    timeout=120.0,
+                )
+                if up_resp.status_code >= 400:
+                    err_txt = ""
+                    try:
+                        err_txt = up_resp.json().get("error") or up_resp.text[:240]
+                    except Exception:
+                        err_txt = up_resp.text[:240]
+                    raise RuntimeError(f"洋葱创作上传参考音频 {idx} 失败 ({up_resp.status_code}): {err_txt}")
+                aid = (up_resp.json() or {}).get("id")
+                if not aid:
+                    raise RuntimeError(f"洋葱创作上传参考音频 {idx} 未返回素材 ID: {up_resp.text[:200]}")
+                audio_asset_ids.append(str(aid))
+                uploaded_audio_names.append(cname)
+
+            # 4. Rewrite prompt media references strictly to Onion's @imageN / @audioN syntax
+            prompt = (req.prompt or "").strip()
+
+            def _repl_img(m: re.Match) -> str:
+                n = int(m.group(1))
+                return f"@image{n}" if 1 <= n <= len(image_asset_ids) else ""
+
+            def _repl_aud(m: re.Match) -> str:
+                n = int(m.group(1))
+                return f"@audio{n}" if 1 <= n <= len(audio_asset_ids) else ""
+
+            prompt = re.sub(r"@(?:图片|图像)(\d+)", _repl_img, prompt)
+            prompt = re.sub(r"@音频(\d+)", _repl_aud, prompt)
+
+            voice_hints: list[str] = []
+            for idx in range(len(audio_asset_ids)):
+                slot = idx + 1
+                marker = f"@audio{slot}"
+                if marker not in prompt:
+                    cname = uploaded_audio_names[idx] or f"音频{slot}"
+                    voice_hints.append(f"{cname}声音参考{marker}")
+            if voice_hints:
+                prompt = f"{prompt}\n【音频参考】{'，'.join(voice_hints)}。".strip()
+            if len(prompt) < 3:
+                prompt = f"{prompt} 电影级高清漫剧镜头画面".strip()
+            if len(prompt) > 6000:
+                prompt = prompt[:6000]
+
+            # 5. Match duration, aspect_ratio, and resolution against live model metadata
+            duration = int(req.duration or 5)
+            allowed_durs = [int(d) for d in (model_meta.get("allowed_durations") or []) if str(d).isdigit()]
+            if allowed_durs and duration not in allowed_durs:
+                duration = min(allowed_durs, key=lambda d: abs(d - duration))
+
+            ratio = (req.ratio or "9:16").strip()
+            allowed_ratios = [str(r) for r in (model_meta.get("allowed_ratios") or []) if r]
+            if allowed_ratios and ratio not in allowed_ratios:
+                ratio = allowed_ratios[0]
+
+            payload: dict[str, Any] = {
+                "model": model,
+                "prompt": prompt,
+                "duration": duration,
+                "aspect_ratio": ratio,
+            }
+
+            res_opts = model_meta.get("resolution_options") or []
+            res_list = model_meta.get("resolutions") or []
+            req_res_low = (req.resolution or "720p").strip().lower()
+            if res_opts:
+                vals = [str(o.get("value") or "") for o in res_opts if isinstance(o, dict) and o.get("value")]
+                matched_res = next((v for v in vals if v.lower() == req_res_low), vals[0] if vals else "")
+                if matched_res:
+                    payload["resolution"] = matched_res
+            elif res_list:
+                vals = [str(v) for v in res_list if v]
+                matched_res = next((v for v in vals if v.lower() == req_res_low), vals[0] if vals else "")
+                if matched_res:
+                    payload["resolution"] = matched_res
+            elif not model_meta:
+                payload["resolution"] = req_res_low if req_res_low in ("480p", "720p", "1080p") else "720p"
+
+            if image_asset_ids:
+                payload["image_asset_ids"] = image_asset_ids
+            if audio_asset_ids:
+                payload["audio_asset_ids"] = audio_asset_ids
+
+            # 6. Submit POST /v1/videos with Idempotency-Key (supports HTTP 201 and HTTP 202)
+            import uuid as _uuid
+
+            idem_key = f"mk_{_uuid.uuid4().hex}"
+            submit_resp = None
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    submit_resp = await client.post(
+                        f"{base}/v1/videos",
+                        json=payload,
+                        headers={
+                            **auth_headers,
+                            "Content-Type": "application/json",
+                            "Idempotency-Key": idem_key,
+                        },
+                        timeout=120.0,
+                    )
+                    break
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        await asyncio.sleep(3.0)
+                        continue
+                    raise RuntimeError(f"洋葱创作提交视频任务网络异常：{exc}") from exc
+            if submit_resp is None:
+                raise RuntimeError(f"洋葱创作提交视频任务失败：{last_exc}")
+
+            if submit_resp.status_code == 401:
+                raise RuntimeError("洋葱创作 API Key 鉴权失败 (401)，请检查密钥。")
+            if submit_resp.status_code == 402:
+                raise RuntimeError("洋葱创作积分不足 (402)，请充值后重试。")
+            if submit_resp.status_code not in (200, 201, 202):
+                err_msg = ""
+                try:
+                    err_msg = submit_resp.json().get("error") or submit_resp.text[:320]
+                except Exception:
+                    err_msg = submit_resp.text[:320]
+                raise RuntimeError(f"洋葱创作提交视频任务失败 ({submit_resp.status_code}): {err_msg}")
+
+            sdata = submit_resp.json() or {}
+            task_id = sdata.get("id") or (sdata.get("data") or {}).get("id")
+            if not task_id:
+                raise RuntimeError(f"洋葱创作未返回任务 ID: {str(sdata)[:300]}")
+
+            # 7. Poll GET /v1/videos/{task_id} every 30s per official API docs (up to 25 minutes)
+            content_url: str | None = None
+            for _ in range(50):
+                await asyncio.sleep(30.0)
+                try:
+                    poll_resp = await client.get(
+                        f"{base}/v1/videos/{task_id}",
+                        headers=auth_headers,
+                        timeout=30.0,
+                    )
+                except (httpx.TimeoutException, httpx.TransportError):
+                    continue
+                if poll_resp.status_code >= 500 or poll_resp.status_code == 429:
+                    continue
+                if poll_resp.status_code == 401:
+                    raise RuntimeError("洋葱创作轮询任务鉴权失败 (401)。")
+                if poll_resp.status_code >= 400:
+                    continue
+                pdata = poll_resp.json() or {}
+                data = pdata.get("data") if isinstance(pdata.get("data"), dict) else pdata
+                status = str(data.get("status") or "").lower()
+                if status == "succeeded":
+                    content_url = data.get("content_url")
+                    break
+                if status in ("failed", "cancelled", "canceled"):
+                    err_msg = data.get("error_message") or data.get("error") or f"任务状态：{status}"
+                    refund_hint = "（积分已退回）" if data.get("refunded") == 1 else ""
+                    raise RuntimeError(f"洋葱创作视频生成失败：{err_msg}{refund_hint}")
+
+            # 8. Download finished video (prefer signed content_url, fallback to authenticated /content)
+            req.output_path.parent.mkdir(parents=True, exist_ok=True)
+            if content_url:
+                dl = await client.get(content_url, headers={"User-Agent": "MK-Drama-Studio/1.0"}, timeout=300.0)
+                if dl.status_code >= 400:
+                    dl = await client.get(f"{base}/v1/videos/{task_id}/content", headers=auth_headers, timeout=300.0)
+            else:
+                dl = await client.get(f"{base}/v1/videos/{task_id}/content", headers=auth_headers, timeout=300.0)
+                if dl.status_code >= 400:
+                    raise TimeoutError(f"洋葱创作视频任务 {task_id} 轮询超时，请稍后到洋葱创作控制台查看。")
+            dl.raise_for_status()
+            req.output_path.write_bytes(dl.content)
+            return req.output_path
 
 
 class CustomAsyncVideoAdapter(BaseVideoAdapter):

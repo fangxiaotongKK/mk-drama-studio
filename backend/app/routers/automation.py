@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from ..config import EXPORTS_DIR
+from ..config import DATA_DIR, EXPORTS_DIR
 from ..database import db_session, dumps, loads, now_iso
 from ..services.media_service import sanitize_filename
 from ..services.prompt_rules import (
@@ -742,14 +742,30 @@ def _parse_slate_meta(
 ) -> tuple[str, str, str, int]:
     """Return (slate_code, scene_code, scene_title, duration_sec)."""
     slate_code = ""
-    sc_num_str = ""
+    primary_code = ""
+    display_code = ""
 
-    # Parse EpX-ScY-SlateZ from 【场记】
-    m_code = re.search(r"Ep\s*(\d+)\s*[-－—]\s*Sc\s*(\d+)(?:\s*[-－—]\s*Slate\s*(\d+))?", slate_text, re.IGNORECASE)
+    def _norm_sc_token(tok: str) -> str:
+        t = re.sub(r"\s+", "", tok or "").replace("－", "-")
+        if not t:
+            return ""
+        return t if "-" in t else f"{ep_num}-{t}"
+
+    # Parse EpX-ScY-SlateZ / Ep2-Sc2-1-Slate1 / Ep2-Sc2-1~2-2-Slate1 from 【场记】
+    m_code = re.search(
+        r"Ep\s*(\d+)\s*[-－—]\s*Sc\s*(\d+(?:\s*[-－]\s*\d+)?)(?:\s*[~～到至]\s*(\d+(?:\s*[-－]\s*\d+)?))?(?:\s*[-－—]\s*Slate\s*(\d+))?",
+        slate_text,
+        re.IGNORECASE,
+    )
     if m_code:
-        sc_num_str = m_code.group(2)
-        slate_idx = m_code.group(3)
-        slate_code = f"Ep{m_code.group(1)}-Sc{sc_num_str}" + (f"-Slate{slate_idx}" if slate_idx else "")
+        raw_start = re.sub(r"\s+", "", m_code.group(2)).replace("－", "-")
+        raw_end = re.sub(r"\s+", "", m_code.group(3) or "").replace("－", "-")
+        slate_idx = m_code.group(4)
+        primary_code = _norm_sc_token(raw_start)
+        end_code = _norm_sc_token(raw_end) if raw_end else ""
+        display_code = f"{primary_code}~{end_code}" if end_code and end_code != primary_code else primary_code
+        sc_span = f"{raw_start}~{raw_end}" if raw_end else raw_start
+        slate_code = f"Ep{m_code.group(1)}-Sc{sc_span}" + (f"-Slate{slate_idx}" if slate_idx else "")
 
     # Parse total duration from 【场记】 line first
     duration = 15
@@ -767,14 +783,13 @@ def _parse_slate_meta(
             duration = round(sum(shot_durs))
     duration = max(4, min(30, int(duration)))
 
-    # Match real scene header from episode script
-    scene_code = f"{ep_num}-{sc_num_str or '1'}"
+    # Match real scene header from episode script using primary_code (e.g. '2-1' for '2-1~2-2')
+    scene_code = display_code or f"{ep_num}-1"
     scene_title = ""
-    if sc_num_str:
-        target_code = f"{ep_num}-{sc_num_str}"
+    if primary_code:
         for code, full_title in script_scenes:
-            if code == target_code:
-                scene_code = code
+            if code == primary_code:
+                scene_code = display_code or code
                 scene_title = full_title
                 break
 
@@ -1064,9 +1079,103 @@ class OpenEpisodeAssetsFolderRequest(BaseModel):
     open_folder: bool = True
 
 
+def _load_cjk_font(size: int):
+    from PIL import ImageFont
+
+    candidates = [
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+    ]
+    for fp in candidates:
+        if Path(fp).is_file():
+            try:
+                return ImageFont.truetype(fp, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _render_ai_vision_labeled_jpg(
+    src_path: Path,
+    label_text: str,
+    dest_path: Path,
+    max_side: int = 1280,
+) -> bool:
+    """Create a lightweight RGB JPG with a crisp top banner stamping '@AssetName' outside the artwork."""
+    try:
+        from PIL import Image, ImageDraw, ImageOps
+
+        with Image.open(src_path) as raw_im:
+            im = ImageOps.exif_transpose(raw_im)
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                im = bg
+            elif im.mode != "RGB":
+                im = im.convert("RGB")
+
+            w, h = im.size
+            if max(w, h) > max_side:
+                scale = max_side / float(max(w, h))
+                nw = max(1, int(round(w * scale)))
+                nh = max(1, int(round(h * scale)))
+                im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+                w, h = nw, nh
+
+        pad_x = max(14, int(w * 0.018))
+        avail_w = max(80, w - pad_x * 2)
+        font_size = max(20, min(34, int(w * 0.032)))
+        font = _load_cjk_font(font_size)
+        probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+        while font_size > 14:
+            bbox = probe.textbbox((0, 0), label_text, font=font)
+            tw = bbox[2] - bbox[0]
+            if tw <= avail_w:
+                break
+            font_size -= 2
+            font = _load_cjk_font(font_size)
+
+        bbox = probe.textbbox((0, 0), label_text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        banner_h = max(44, th + 22)
+
+        canvas = Image.new("RGB", (w, h + banner_h), (20, 22, 31))
+        draw = ImageDraw.Draw(canvas)
+        # Subtle theme accent bar at bottom edge of header banner
+        draw.rectangle([0, banner_h - 3, w, banner_h], fill=(91, 110, 225))
+        tx = max(pad_x, (w - tw) // 2)
+        ty = max(4, (banner_h - 3 - th) // 2 - bbox[1])
+        draw.text((tx, ty), label_text, fill=(255, 255, 255), font=font)
+        canvas.paste(im, (0, banner_h))
+        canvas.save(dest_path, format="JPEG", quality=86, optimize=True)
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_asset_image_file(asset_row: Any) -> Path | None:
+    raw_path = asset_row["image_path"] if "image_path" in asset_row.keys() else None
+    if raw_path:
+        p = Path(raw_path)
+        if p.is_file():
+            return p
+    raw_url = asset_row["image_url"] if "image_url" in asset_row.keys() else None
+    if raw_url and isinstance(raw_url, str) and raw_url.startswith("/media/"):
+        cand = DATA_DIR / Path(raw_url[len("/media/"):].lstrip("/"))
+        if cand.is_file():
+            return cand
+    return None
+
+
 @router.post("/bridge/open-episode-assets-folder")
 def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderRequest):
-    """Copy all ready images of this episode into a clean folder named by exact @AssetName and open Explorer."""
+    """Export lightweight labeled JPG copies (with top '@AssetName' banner) for Gemini / AI Studio and open Explorer."""
     with db_session() as conn:
         proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not proj:
@@ -1083,16 +1192,19 @@ def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderReq
         ).fetchall()
 
     ep_num = int(ep["episode_number"])
-    matched = [
-        a
-        for a in all_assets
-        if _asset_matches_episode(a, ep_num) and a["image_path"] and Path(a["image_path"]).is_file()
-    ]
-    if not matched:
+    matched_pairs: list[tuple[Any, Path]] = []
+    for a in all_assets:
+        if not _asset_matches_episode(a, ep_num):
+            continue
+        img_file = _resolve_asset_image_file(a)
+        if img_file:
+            matched_pairs.append((a, img_file))
+
+    if not matched_pairs:
         raise HTTPException(status_code=400, detail=f"第{ep_num}集暂无已出图的资产，请先在资产库生成或上传本集的场景/人物图。")
 
     proj_slug = sanitize_filename(proj["name"] or project_id)[:24]
-    out_dir = EXPORTS_DIR / f"{proj_slug}_第{ep_num}集_发给Gemini看图"
+    out_dir = EXPORTS_DIR / f"{proj_slug}_第{ep_num}集_AI看图带标版"
     if out_dir.exists():
         shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1101,20 +1213,27 @@ def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderReq
     used_names: set[str] = set()
     # Order: scenes first, then characters, then props
     cat_order = {"scene": 0, "character": 1, "prop": 2}
-    matched.sort(key=lambda r: (cat_order.get(r["category"], 9), r["created_at"] or ""))
+    matched_pairs.sort(key=lambda pair: (cat_order.get(pair[0]["category"], 9), pair[0]["created_at"] or ""))
 
-    for a in matched:
-        src = Path(a["image_path"])
-        ext = src.suffix.lower() or ".png"
-        stem = sanitize_filename(a["name"] or a["id"])
-        fname = f"{stem}{ext}"
+    for a, src in matched_pairs:
+        raw_name = (a["name"] or a["id"]).strip()
+        stem = sanitize_filename(raw_name)
+        fname = f"{stem}.jpg"
         idx = 2
         while fname.lower() in used_names:
-            fname = f"{stem}_{idx}{ext}"
+            fname = f"{stem}_{idx}.jpg"
             idx += 1
         used_names.add(fname.lower())
-        shutil.copy2(src, out_dir / fname)
-        exported_files.append(fname)
+        dest = out_dir / fname
+        label_text = f"@{raw_name}"
+        ok = _render_ai_vision_labeled_jpg(src, label_text, dest, max_side=1280)
+        if not ok:
+            fallback_ext = src.suffix.lower() or ".png"
+            fallback_name = f"{stem}{fallback_ext}"
+            shutil.copy2(src, out_dir / fallback_name)
+            exported_files.append(fallback_name)
+        else:
+            exported_files.append(fname)
 
     opened = False
     if body.open_folder and os.name == "nt":

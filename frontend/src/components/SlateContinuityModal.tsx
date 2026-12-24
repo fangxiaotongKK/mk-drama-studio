@@ -159,7 +159,7 @@ export function SlateContinuityModal({
     try {
       const res = await api.openEpisodeAssetsFolder(projectId, episode.id)
       notify(
-        `已整理本集 ${res.count} 张资产图并打开文件夹（Ctrl+A 拖进 Gemini 对话框即可看图排分镜）`,
+        `已生成 ${res.count} 张带顶部 @资产名 标签的轻量看图 JPG 并打开文件夹（不改动原图，直接拖进 Gemini / AI Studio 即可精准识别）`,
         'success',
       )
     } catch (e: any) {
@@ -212,22 +212,32 @@ export function SlateContinuityModal({
       maxWidthClass="max-w-3xl"
       footer={
         tab === 'prep' ? (
-          <div className="flex w-full items-center justify-between gap-2">
-            <a
-              href="https://gemini.google.com/app"
-              target="_blank"
-              rel="noreferrer"
-              className="studio-btn text-xs"
-            >
-              <ExternalLink className="h-3.5 w-3.5 text-[var(--accent)]" /> 打开 Gemini
-            </a>
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <a
+                href="https://gemini.google.com/app"
+                target="_blank"
+                rel="noreferrer"
+                className="studio-btn text-xs"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-[var(--accent)]" /> Gemini
+              </a>
+              <a
+                href="https://aistudio.google.com/prompts/new_chat"
+                target="_blank"
+                rel="noreferrer"
+                className="studio-btn text-xs"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> AI Studio
+              </a>
+            </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={handleOpenEpisodeAssets}
                 disabled={openingAssetsDir || (prepMeta?.ready_image_count ?? 1) === 0}
                 className="studio-btn text-xs"
-                title="自动将本集已出图的场景/人物/道具按 @资产名 整理到一个文件夹并打开，方便 Ctrl+A 拖进 Gemini 看图"
+                title="自动导出轻量看图 JPG（顶部自动印上 @资产名 标签，不改原图）并打开文件夹，拖进 Gemini / AI Studio 免手打图号"
               >
                 {openingAssetsDir ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
@@ -258,15 +268,25 @@ export function SlateContinuityModal({
             </div>
           </div>
         ) : (
-          <div className="flex w-full items-center justify-between gap-2">
-            <a
-              href="https://gemini.google.com/app"
-              target="_blank"
-              rel="noreferrer"
-              className="studio-btn text-xs"
-            >
-              <ExternalLink className="h-3.5 w-3.5 text-[var(--accent)]" /> 打开 Gemini
-            </a>
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <a
+                href="https://gemini.google.com/app"
+                target="_blank"
+                rel="noreferrer"
+                className="studio-btn text-xs"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-[var(--accent)]" /> Gemini
+              </a>
+              <a
+                href="https://aistudio.google.com/prompts/new_chat"
+                target="_blank"
+                rel="noreferrer"
+                className="studio-btn text-xs"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> AI Studio
+              </a>
+            </div>
             <div className="flex items-center gap-2">
               <button type="button" onClick={onClose} className="studio-btn text-xs">
                 取消
@@ -411,7 +431,11 @@ export function SlateContinuityModal({
             </div>
 
             <div className="rounded-xl bg-[var(--bg-subtle)]/65 px-3 py-2 text-[11px] text-[var(--text-secondary)] leading-relaxed">
-              开拍步骤：点右下角 <strong>「打开本集资产图」</strong> 把本集场景/人物/道具图 <kbd className="font-mono">Ctrl+A</kbd> 拖进 Gemini 对话框 → 粘贴 <strong>备料包</strong> 让它看图提取真实地标与连戏 Bible → 每条视频出片后点 <strong>「截帧自动标人」</strong> 下载 PNG 拖回 Gemini 发 <strong>继续</strong> 即可接戏。
+              开拍步骤：点右下角 <strong>「打开本集资产图」</strong> 自动生成顶部带{' '}
+              <code className="font-mono">@资产名</code> 标牌的轻量看图 JPG（不改原图）→ 直接拖进{' '}
+              <strong>Gemini / AI Studio</strong>（无需说明图号）并粘贴 <strong>备料包</strong> →
+              每条视频出片后点 <strong>「截帧自动标人」</strong> 下载 PNG 拖回发 <strong>继续</strong>{' '}
+              即可接戏。
             </div>
           </div>
         ) : (
