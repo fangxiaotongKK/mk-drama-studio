@@ -1497,8 +1497,6 @@ class OnionCreateVideoAdapter(BaseVideoAdapter):
                 prompt = f"{prompt}\n【音频参考】{'，'.join(voice_hints)}。".strip()
             if len(prompt) < 3:
                 prompt = f"{prompt} 电影级高清漫剧镜头画面".strip()
-            if len(prompt) > 6000:
-                prompt = prompt[:6000]
 
             # 5. Match duration, aspect_ratio, and resolution against live model metadata
             duration = int(req.duration or 5)

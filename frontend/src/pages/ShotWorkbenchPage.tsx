@@ -1299,6 +1299,23 @@ export function ShotWorkbenchPage() {
                           <span className="text-xs font-semibold text-[var(--text-secondary)]">
                             分镜提示词
                           </span>
+                          {(() => {
+                            const charCount = draftPrompt
+                              .replace(/\[\[asset:[^|\]]+\|([^\]]+)\]\]/g, '@$1')
+                              .trim().length
+                            return (
+                              <span
+                                className={`font-mono text-[11px] ${
+                                  charCount > 6000
+                                    ? 'text-amber-600 dark:text-amber-400 font-medium'
+                                    : 'text-[var(--text-muted)]'
+                                }`}
+                                title="当前分镜提示词总字数"
+                              >
+                                {charCount.toLocaleString()} 字
+                              </span>
+                            )
+                          })()}
                           {autoSaveState === 'saving' && (
                             <span className="text-[11px] text-[var(--accent-text)]">自动保存中...</span>
                           )}
