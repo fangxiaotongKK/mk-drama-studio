@@ -496,9 +496,9 @@ class ManjuImageAdapter(BaseImageAdapter):
         }
 
         async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
-            # 1. Upload up to 15 local lossless reference images
+            # 1. Upload ALL local lossless reference images (never silently truncate)
             ref_urls: list[str] = []
-            for rp in req.reference_paths[:15]:
+            for rp in req.reference_paths:
                 p = Path(rp)
                 if p.is_file():
                     ref_urls.append(await self._upload_ref(client, base, api_key, p))
@@ -598,20 +598,19 @@ class ZZAIImageAdapter(BaseImageAdapter):
         }
 
         async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
-            # 1. Upload local lossless reference images via free /v1/files/upload
+            # 1. Upload ALL local lossless reference images via free /v1/files/upload (never silently truncate)
             uploaded_urls: list[str] = []
-            for rp in req.reference_paths[:15]:
+            for rp in req.reference_paths:
                 p = Path(rp)
                 if p.is_file():
                     uploaded_urls.append(await self._upload_local_file(client, base, headers, p))
 
-            # 2. Compose prompt cleanly (avoid duplicating style if prompt already carries full spec)
+            # 2. Compose prompt cleanly (never truncate user prompt)
             raw_prompt = (req.prompt or "").strip()
             if req.style_prompt and req.style_prompt[:8] not in raw_prompt and "图片尺寸为：" not in raw_prompt and "画幅" not in raw_prompt:
                 full_prompt = f"{req.style_prompt}。{raw_prompt}".strip("。")
             else:
                 full_prompt = raw_prompt or req.title or "高质量漫剧设定图"
-            full_prompt = full_prompt[:4900]
 
             res_lower = (req.resolution or "2K").lower()
             if res_lower not in ("1k", "1.5k", "2k", "4k"):
@@ -892,6 +891,177 @@ class DingdangImageAdapter(BaseImageAdapter):
 # =========================
 
 
+async def _parallel_range_download(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    part_path: Path,
+    total_size: int,
+    chunk_size: int = 2 * 1024 * 1024,
+    concurrency: int = 6,
+) -> bool:
+    """Fast multi-connection Range download for large MP4s (avoids long-lived single-stream CDN drops)."""
+    if total_size < 4 * 1024 * 1024:
+        return False
+    ranges = [(s, min(s + chunk_size - 1, total_size - 1)) for s in range(0, total_size, chunk_size)]
+    with part_path.open("wb") as fh:
+        fh.truncate(total_size)
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _fetch_chunk(start: int, end: int) -> None:
+        expected = end - start + 1
+        async with sem:
+            last_exc: Exception | None = None
+            for attempt in range(1, 6):
+                try:
+                    buf = bytearray()
+                    async with client.stream(
+                        "GET",
+                        url,
+                        headers={**headers, "Range": f"bytes={start}-{end}"},
+                        timeout=httpx.Timeout(connect=20.0, read=60.0, write=30.0, pool=20.0),
+                    ) as resp:
+                        if resp.status_code != 206:
+                            raise RuntimeError(f"Range chunk status {resp.status_code}")
+                        async for ch in resp.aiter_bytes(chunk_size=131_072):
+                            if ch:
+                                buf.extend(ch)
+                    if len(buf) != expected:
+                        raise httpx.RemoteProtocolError(f"分片不完整 ({len(buf)}/{expected})")
+                    with part_path.open("r+b") as fh:
+                        fh.seek(start)
+                        fh.write(buf)
+                    return
+                except (httpx.HTTPError, OSError, RuntimeError) as exc:
+                    last_exc = exc
+                    if attempt < 5:
+                        await asyncio.sleep(1.5 * attempt)
+            raise RuntimeError(f"分片下载失败: {last_exc}")
+
+    await asyncio.gather(*(_fetch_chunk(s, e) for s, e in ranges))
+    return part_path.exists() and part_path.stat().st_size == total_size
+
+
+async def _download_video_with_retry(
+    client: httpx.AsyncClient,
+    output_path: Path,
+    primary_url: str | None,
+    primary_headers: dict[str, str] | None = None,
+    fallback_url: str | None = None,
+    fallback_headers: dict[str, str] | None = None,
+    max_attempts: int = 6,
+) -> Path:
+    """
+    Resilient streaming video downloader with parallel Range chunking, sequential Range resume & fallback URL.
+    Prevents losing an already-paid 40MB+ generated video when the CDN drops TCP mid-download.
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = output_path.with_suffix(output_path.suffix + ".part")
+    candidates: list[tuple[str, dict[str, str]]] = []
+    if primary_url:
+        candidates.append((primary_url, dict(primary_headers or {"User-Agent": "MK-Drama-Studio/1.0"})))
+    if fallback_url and fallback_url != primary_url:
+        candidates.append((fallback_url, dict(fallback_headers or {"User-Agent": "MK-Drama-Studio/1.0"})))
+    if not candidates:
+        raise RuntimeError("视频生成完成但未返回可用的下载地址。")
+
+    last_err: Exception | None = None
+    for url, base_headers in candidates:
+        if part_path.exists():
+            try:
+                part_path.unlink()
+            except OSError:
+                pass
+
+        # Fast path: probe 1-byte Range support -> 6-way parallel 2MB chunk download
+        try:
+            probe = await client.get(
+                url,
+                headers={**base_headers, "Range": "bytes=0-0"},
+                timeout=httpx.Timeout(connect=20.0, read=30.0, write=20.0, pool=20.0),
+            )
+            if probe.status_code == 206:
+                cr = probe.headers.get("Content-Range") or ""
+                m_cr = re.search(r"/(\d+)$", cr)
+                if m_cr:
+                    total_sz = int(m_cr.group(1))
+                    if await _parallel_range_download(client, url, base_headers, part_path, total_sz):
+                        part_path.replace(output_path)
+                        return output_path
+        except (httpx.HTTPError, OSError, RuntimeError) as exc:
+            last_err = exc
+            if part_path.exists():
+                try:
+                    part_path.unlink()
+                except OSError:
+                    pass
+
+        expected_total: int | None = None
+        for attempt in range(1, max_attempts + 1):
+            downloaded = part_path.stat().st_size if part_path.exists() else 0
+            req_headers = dict(base_headers)
+            if downloaded > 0:
+                req_headers["Range"] = f"bytes={downloaded}-"
+            try:
+                async with client.stream(
+                    "GET",
+                    url,
+                    headers=req_headers,
+                    timeout=httpx.Timeout(connect=30.0, read=120.0, write=60.0, pool=30.0),
+                ) as resp:
+                    if resp.status_code == 416 and expected_total and downloaded >= expected_total:
+                        break
+                    if resp.status_code in (401, 403, 404, 410):
+                        last_err = RuntimeError(f"视频下载链接失效 ({resp.status_code})")
+                        break
+                    resp.raise_for_status()
+
+                    if resp.status_code == 206:
+                        cr = resp.headers.get("Content-Range") or ""
+                        m_cr = re.search(r"/(\d+)$", cr)
+                        if m_cr:
+                            expected_total = int(m_cr.group(1))
+                        mode = "ab"
+                    else:
+                        cl = resp.headers.get("Content-Length")
+                        if cl and cl.isdigit():
+                            expected_total = int(cl)
+                        downloaded = 0
+                        mode = "wb"
+
+                    with part_path.open(mode) as fh:
+                        async for chunk in resp.aiter_bytes(chunk_size=262_144):
+                            if chunk:
+                                fh.write(chunk)
+                                downloaded += len(chunk)
+
+                if expected_total is not None and downloaded < expected_total:
+                    raise httpx.RemoteProtocolError(
+                        f"视频下载不完整 ({downloaded}/{expected_total} bytes)"
+                    )
+                if downloaded <= 0:
+                    raise RuntimeError("下载到的视频文件为空")
+
+                part_path.replace(output_path)
+                return output_path
+            except (httpx.HTTPError, OSError, RuntimeError) as exc:
+                last_err = exc
+                if attempt < max_attempts:
+                    await asyncio.sleep(min(10.0, 2.0 * attempt))
+                    continue
+        if part_path.exists() and expected_total and part_path.stat().st_size >= expected_total:
+            part_path.replace(output_path)
+            return output_path
+
+    if part_path.exists():
+        try:
+            part_path.unlink()
+        except OSError:
+            pass
+    err_detail = str(last_err).strip() or (type(last_err).__name__ if last_err else "未知网络中断")
+    raise RuntimeError(f"视频已生成，但从服务器下载成片多次重试仍中断：{err_detail}")
+
+
 class MockVideoAdapter(BaseVideoAdapter):
     async def generate_video(self, req: VideoGenRequest) -> Path:
         await asyncio.sleep(0.8)
@@ -972,23 +1142,20 @@ class ManjuVideoAdapter(BaseVideoAdapter):
             "User-Agent": "MK-Drama-Studio/1.0",
         }
 
-        supports_audio = model != "seedance-2.0-fast"
-        max_images = 9 if model == "seedance-2.0-fast" else (50 if model == "happywan" else 30)
-
         async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
-            # 1. Upload lossless reference images
+            # 1. Upload ALL lossless reference images (never silently truncate)
             image_urls: list[str] = []
-            for rp in req.reference_paths[:max_images]:
+            for rp in req.reference_paths:
                 p = Path(rp)
                 if p.is_file():
                     image_urls.append(await self._upload_media(client, base, api_key, p, "image"))
 
-            # 2. Upload lossless audio references (character voices + standalone @音频 assets)
+            # 2. Upload ALL lossless audio references (never silently truncate)
             audio_urls: list[str] = []
             voice_hints: list[str] = []
             prompt = (req.prompt or "").strip()
-            if supports_audio and req.audio_reference_paths:
-                for idx, item in enumerate(req.audio_reference_paths[:10], start=1):
+            if req.audio_reference_paths:
+                for idx, item in enumerate(req.audio_reference_paths, start=1):
                     ap = Path(item.get("path") or "")
                     if ap.is_file():
                         audio_urls.append(await self._upload_media(client, base, api_key, ap, "audio"))
@@ -1047,6 +1214,11 @@ class ManjuVideoAdapter(BaseVideoAdapter):
             task_id = task_data.get("id")
             if not task_id:
                 raise RuntimeError(f"manju.my 未返回视频任务 ID: {task_data}")
+            if callable(req.on_remote_task_created):
+                try:
+                    req.on_remote_task_created(str(task_id))
+                except Exception:
+                    pass
 
             # 5. Poll every 10 seconds until completed or failed (up to 15 min)
             video_url: str | None = None
@@ -1076,21 +1248,52 @@ class ManjuVideoAdapter(BaseVideoAdapter):
             if not video_url:
                 raise TimeoutError(f"manju.my 视频任务 {task_id} 轮询超时，请稍后到控制台查看。")
 
-            # 6. Download finished MP4 locally immediately (links expire in 15-20 min, files in 24h)
-            req.output_path.parent.mkdir(parents=True, exist_ok=True)
-            dl = await client.get(video_url, headers={"User-Agent": "MK-Drama-Studio/1.0"})
-            if dl.status_code == 403:
-                # Re-sign temporary download link via /content endpoint
-                dl = await client.get(
-                    f"{base}/v1/videos/{task_id}/content",
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "User-Agent": "MK-Drama-Studio/1.0",
-                    },
-                )
-            dl.raise_for_status()
-            req.output_path.write_bytes(dl.content)
-            return req.output_path
+            # 6. Download finished MP4 locally immediately with Range resume & retry (links expire in 15-20 min)
+            return await _download_video_with_retry(
+                client,
+                req.output_path,
+                primary_url=video_url,
+                primary_headers={"User-Agent": "MK-Drama-Studio/1.0"},
+                fallback_url=f"{base}/v1/videos/{task_id}/content",
+                fallback_headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "MK-Drama-Studio/1.0",
+                },
+            )
+
+    async def recover_video(self, remote_task_id: str, output_path: Path) -> Path:
+        api_key = _resolve_manju_api_key(self.provider.api_key)
+        if not api_key:
+            raise ValueError("manju.my 未配置 API Key。")
+        base = (self.provider.base_url or "https://manju.my").rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        auth_headers = {"Authorization": f"Bearer {api_key}", "User-Agent": "MK-Drama-Studio/1.0"}
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
+            video_url: str | None = None
+            for attempt in range(30):
+                poll_resp = await client.get(f"{base}/v1/videos/{remote_task_id}", headers=auth_headers)
+                if poll_resp.status_code >= 400:
+                    raise RuntimeError(f"查询 manju.my 任务失败 ({poll_resp.status_code}): {poll_resp.text[:200]}")
+                pdata = poll_resp.json() or {}
+                status = str(pdata.get("status") or "").lower()
+                if status == "completed":
+                    video_url = pdata.get("url")
+                    break
+                if status == "failed":
+                    err = pdata.get("error") or {}
+                    emsg = err.get("message") if isinstance(err, dict) else str(err)
+                    raise RuntimeError(f"manju.my 远程任务已失败：{emsg or pdata}")
+                if attempt < 29:
+                    await asyncio.sleep(10.0)
+            return await _download_video_with_retry(
+                client,
+                output_path,
+                primary_url=video_url,
+                primary_headers={"User-Agent": "MK-Drama-Studio/1.0"},
+                fallback_url=f"{base}/v1/videos/{remote_task_id}/content",
+                fallback_headers=auth_headers,
+            )
 
 
 class DingdangVideoAdapter(BaseVideoAdapter):
@@ -1148,16 +1351,19 @@ class DingdangVideoAdapter(BaseVideoAdapter):
             max_images, max_audios = 10, 3
             min_sec, max_sec = 4, 30
 
-        # Prepare local lossless images and audio references as inline data URIs (keeping total <= 26MB)
+        # Prepare ALL local lossless images and audio references as inline data URIs (never silently truncate count)
         audio_paths: list[tuple[str, str]] = []
-        if max_audios > 0 and req.audio_reference_paths:
-            for item in req.audio_reference_paths[:max_audios]:
+        if req.audio_reference_paths:
+            for item in req.audio_reference_paths:
                 ap = str(item.get("path") or "")
                 if ap and Path(ap).is_file():
                     audio_paths.append((ap, str(item.get("name") or "")))
 
         audio_uris = _encode_media_batch_under_budget(
-            [p for p, _ in audio_paths], kind="audio", max_count=max_audios, total_budget_bytes=8_000_000
+            [p for p, _ in audio_paths],
+            kind="audio",
+            max_count=max(len(audio_paths), 1),
+            total_budget_bytes=8_000_000,
         )
         audio_used_bytes = sum((len(u) * 3) // 4 for u in audio_uris)
         img_budget = max(8_000_000, 26_000_000 - audio_used_bytes)
@@ -1168,7 +1374,10 @@ class DingdangVideoAdapter(BaseVideoAdapter):
             image_uris = _encode_media_batch_under_budget(fl_paths, kind="image", max_count=2, total_budget_bytes=img_budget)
         else:
             image_uris = _encode_media_batch_under_budget(
-                req.reference_paths, kind="image", max_count=max_images, total_budget_bytes=img_budget
+                req.reference_paths,
+                kind="image",
+                max_count=max(len(req.reference_paths), 1),
+                total_budget_bytes=img_budget,
             )
 
         # Normalize prompt reference syntax per Dingdang model family
@@ -1288,6 +1497,11 @@ class DingdangVideoAdapter(BaseVideoAdapter):
             task_id = inner_data.get("task_id") or sdata.get("task_id")
             if not task_id:
                 raise RuntimeError(f"叮当共振未返回视频 task_id: {str(sdata)[:300]}")
+            if callable(req.on_remote_task_created):
+                try:
+                    req.on_remote_task_created(str(task_id))
+                except Exception:
+                    pass
 
             # Poll GET /v1/skills/task-status?task_id=... every 5s (up to ~15 min)
             video_url: str | None = None
@@ -1318,11 +1532,51 @@ class DingdangVideoAdapter(BaseVideoAdapter):
             if not video_url:
                 raise TimeoutError(f"叮当共振视频任务 {task_id} 轮询超时，请稍后到控制台查看。")
 
-            req.output_path.parent.mkdir(parents=True, exist_ok=True)
-            dl = await client.get(video_url, headers={"User-Agent": "MK-Drama-Studio/1.0"})
-            dl.raise_for_status()
-            req.output_path.write_bytes(dl.content)
-            return req.output_path
+            return await _download_video_with_retry(
+                client,
+                req.output_path,
+                primary_url=video_url,
+                primary_headers={"User-Agent": "MK-Drama-Studio/1.0"},
+            )
+
+    async def recover_video(self, remote_task_id: str, output_path: Path) -> Path:
+        api_key = _resolve_dingdang_api_key(self.provider.api_key)
+        if not api_key:
+            raise ValueError("叮当共振未配置 API Key。")
+        base = (self.provider.base_url or "https://api.lk888.ai").rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        auth_headers = {"Authorization": f"Bearer {api_key}", "User-Agent": "MK-Drama-Studio/1.0"}
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
+            video_url: str | None = None
+            for attempt in range(40):
+                poll_resp = await client.get(
+                    f"{base}/v1/skills/task-status",
+                    params={"task_id": remote_task_id},
+                    headers=auth_headers,
+                )
+                if poll_resp.status_code >= 400:
+                    raise RuntimeError(f"查询叮当共振任务失败 ({poll_resp.status_code}): {poll_resp.text[:200]}")
+                pdata = poll_resp.json() or {}
+                state = str(pdata.get("state") or "").lower()
+                is_final = bool(pdata.get("is_final"))
+                if state == "success" or (is_final and state != "failed"):
+                    urls = pdata.get("result_urls") or []
+                    video_url = (urls[0] if isinstance(urls, list) and urls else None) or pdata.get("result_url")
+                    if video_url:
+                        break
+                    raise RuntimeError("叮当共振任务已完成但未返回视频链接。")
+                if state == "failed" or is_final:
+                    err = pdata.get("error") or pdata.get("status") or str(pdata)[:200]
+                    raise RuntimeError(f"叮当共振远程任务已失败：{err}")
+                if attempt < 39:
+                    await asyncio.sleep(5.0)
+            return await _download_video_with_retry(
+                client,
+                output_path,
+                primary_url=video_url,
+                primary_headers={"User-Agent": "MK-Drama-Studio/1.0"},
+            )
 
 
 class OnionCreateVideoAdapter(BaseVideoAdapter):
@@ -1383,10 +1637,7 @@ class OnionCreateVideoAdapter(BaseVideoAdapter):
             except Exception:
                 pass
 
-            max_images = int(model_meta.get("max_images") if model_meta.get("max_images") is not None else 9)
-            max_audios = int(model_meta.get("max_audios") if model_meta.get("max_audios") is not None else 3)
-
-            # 2. Collect media paths
+            # 2. Collect ALL media paths (never silently truncate user's reference images or audios)
             raw_image_paths: list[Path] = []
             if req.generation_mode == "first_last_frame" and req.first_frame_path:
                 fp1 = Path(req.first_frame_path)
@@ -1401,10 +1652,6 @@ class OnionCreateVideoAdapter(BaseVideoAdapter):
                     fp = Path(p)
                     if fp.is_file():
                         raw_image_paths.append(fp)
-            if max_images <= 0:
-                raw_image_paths = []
-            else:
-                raw_image_paths = raw_image_paths[:max_images]
 
             raw_audio_items: list[tuple[Path, str]] = []
             for item in (req.audio_reference_paths or []):
@@ -1412,65 +1659,80 @@ class OnionCreateVideoAdapter(BaseVideoAdapter):
                     ap = Path(str(item["path"]))
                     if ap.is_file():
                         raw_audio_items.append((ap, str(item.get("name") or "").strip()))
-            if max_audios <= 0:
-                raw_audio_items = []
-            else:
-                raw_audio_items = raw_audio_items[:max_audios]
 
-            # 3. Upload local media via POST /v1/assets (raw binary body + ASCII X-Filename)
-            image_asset_ids: list[str] = []
-            for idx, fp in enumerate(raw_image_paths, start=1):
-                mime, ext, raw_bytes = self._guess_mime_and_bytes(fp, "image")
-                up_resp = await client.post(
-                    f"{base}/v1/assets",
-                    content=raw_bytes,
-                    headers={
-                        **auth_headers,
-                        "Content-Type": mime,
-                        "X-Filename": f"ref_image_{idx}{ext}",
-                    },
-                    timeout=120.0,
-                )
-                if up_resp.status_code == 401:
-                    raise RuntimeError("洋葱创作 API Key 鉴权失败 (401)，请检查密钥。")
-                if up_resp.status_code >= 400:
-                    err_txt = ""
+            # 3. Upload local media via POST /v1/assets (with 3x automatic retry on transient network drops)
+            async def _upload_onion_asset(raw_bytes: bytes, mime: str, x_filename: str, label: str) -> str:
+                last_exc: Exception | None = None
+                for attempt in range(1, 4):
                     try:
-                        err_txt = up_resp.json().get("error") or up_resp.text[:240]
-                    except Exception:
-                        err_txt = up_resp.text[:240]
-                    raise RuntimeError(f"洋葱创作上传参考图 {idx} 失败 ({up_resp.status_code}): {err_txt}")
-                aid = (up_resp.json() or {}).get("id")
-                if not aid:
-                    raise RuntimeError(f"洋葱创作上传参考图 {idx} 未返回素材 ID: {up_resp.text[:200]}")
-                image_asset_ids.append(str(aid))
+                        up_resp = await client.post(
+                            f"{base}/v1/assets",
+                            content=raw_bytes,
+                            headers={
+                                **auth_headers,
+                                "Content-Type": mime,
+                                "X-Filename": x_filename,
+                            },
+                            timeout=120.0,
+                        )
+                    except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
+                        last_exc = exc
+                        if attempt < 3:
+                            await asyncio.sleep(2.0 * attempt)
+                            continue
+                        err_detail = str(exc).strip() or type(exc).__name__
+                        raise RuntimeError(f"洋葱创作上传{label}网络超时/中断：{err_detail}") from exc
+
+                    if up_resp.status_code == 401:
+                        raise RuntimeError("洋葱创作 API Key 鉴权失败 (401)，请检查密钥。")
+                    if up_resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                        await asyncio.sleep(2.0 * attempt)
+                        continue
+                    if up_resp.status_code >= 400:
+                        err_txt = ""
+                        try:
+                            err_txt = up_resp.json().get("error") or up_resp.text[:240]
+                        except Exception:
+                            err_txt = up_resp.text[:240]
+                        raise RuntimeError(f"洋葱创作上传{label}失败 ({up_resp.status_code}): {err_txt}")
+                    aid = (up_resp.json() or {}).get("id")
+                    if not aid:
+                        raise RuntimeError(f"洋葱创作上传{label}未返回素材 ID: {up_resp.text[:200]}")
+                    return str(aid)
+                err_detail = str(last_exc).strip() or (type(last_exc).__name__ if last_exc else "网络异常")
+                raise RuntimeError(f"洋葱创作上传{label}失败：{err_detail}")
+
+            # Upload images & audios with 4-way concurrency while strictly preserving @imageN / @audioN order
+            upload_sem = asyncio.Semaphore(4)
+
+            async def _upload_indexed(idx: int, path_obj: Path, kind: str) -> tuple[int, str]:
+                async with upload_sem:
+                    mime, ext, raw_bytes = self._guess_mime_and_bytes(path_obj, kind)
+                    prefix = "ref_image" if kind == "image" else "ref_audio"
+                    label = f"参考图 {idx}" if kind == "image" else f"参考音频 {idx}"
+                    aid = await _upload_onion_asset(raw_bytes, mime, f"{prefix}_{idx}{ext}", label)
+                    return idx, aid
+
+            image_asset_ids: list[str] = []
+            if raw_image_paths:
+                img_results = await asyncio.gather(
+                    *(_upload_indexed(idx, fp, "image") for idx, fp in enumerate(raw_image_paths, start=1))
+                )
+                img_results.sort(key=lambda x: x[0])
+                image_asset_ids = [aid for _, aid in img_results]
 
             audio_asset_ids: list[str] = []
             uploaded_audio_names: list[str] = []
-            for idx, (ap, cname) in enumerate(raw_audio_items, start=1):
-                mime, ext, raw_bytes = self._guess_mime_and_bytes(ap, "audio")
-                up_resp = await client.post(
-                    f"{base}/v1/assets",
-                    content=raw_bytes,
-                    headers={
-                        **auth_headers,
-                        "Content-Type": mime,
-                        "X-Filename": f"ref_audio_{idx}{ext}",
-                    },
-                    timeout=120.0,
+            if raw_audio_items:
+                aud_results = await asyncio.gather(
+                    *(
+                        _upload_indexed(idx, ap, "audio")
+                        for idx, (ap, _) in enumerate(raw_audio_items, start=1)
+                    )
                 )
-                if up_resp.status_code >= 400:
-                    err_txt = ""
-                    try:
-                        err_txt = up_resp.json().get("error") or up_resp.text[:240]
-                    except Exception:
-                        err_txt = up_resp.text[:240]
-                    raise RuntimeError(f"洋葱创作上传参考音频 {idx} 失败 ({up_resp.status_code}): {err_txt}")
-                aid = (up_resp.json() or {}).get("id")
-                if not aid:
-                    raise RuntimeError(f"洋葱创作上传参考音频 {idx} 未返回素材 ID: {up_resp.text[:200]}")
-                audio_asset_ids.append(str(aid))
-                uploaded_audio_names.append(cname)
+                aud_results.sort(key=lambda x: x[0])
+                audio_asset_ids = [aid for _, aid in aud_results]
+                uploaded_audio_names = [cname for _, cname in raw_audio_items]
 
             # 4. Rewrite prompt media references strictly to Onion's @imageN / @audioN syntax
             prompt = (req.prompt or "").strip()
@@ -1502,7 +1764,8 @@ class OnionCreateVideoAdapter(BaseVideoAdapter):
             duration = int(req.duration or 5)
             allowed_durs = [int(d) for d in (model_meta.get("allowed_durations") or []) if str(d).isdigit()]
             if allowed_durs and duration not in allowed_durs:
-                duration = min(allowed_durs, key=lambda d: abs(d - duration))
+                longer = [d for d in sorted(allowed_durs) if d >= duration]
+                duration = longer[0] if longer else max(allowed_durs)
 
             ratio = (req.ratio or "9:16").strip()
             allowed_ratios = [str(r) for r in (model_meta.get("allowed_ratios") or []) if r]
@@ -1581,6 +1844,11 @@ class OnionCreateVideoAdapter(BaseVideoAdapter):
             task_id = sdata.get("id") or (sdata.get("data") or {}).get("id")
             if not task_id:
                 raise RuntimeError(f"洋葱创作未返回任务 ID: {str(sdata)[:300]}")
+            if callable(req.on_remote_task_created):
+                try:
+                    req.on_remote_task_created(str(task_id))
+                except Exception:
+                    pass
 
             # 7. Poll GET /v1/videos/{task_id} every 30s per official API docs (up to 25 minutes)
             content_url: str | None = None
@@ -1611,19 +1879,68 @@ class OnionCreateVideoAdapter(BaseVideoAdapter):
                     refund_hint = "（积分已退回）" if data.get("refunded") == 1 else ""
                     raise RuntimeError(f"洋葱创作视频生成失败：{err_msg}{refund_hint}")
 
-            # 8. Download finished video (prefer signed content_url, fallback to authenticated /content)
-            req.output_path.parent.mkdir(parents=True, exist_ok=True)
-            if content_url:
-                dl = await client.get(content_url, headers={"User-Agent": "MK-Drama-Studio/1.0"}, timeout=300.0)
-                if dl.status_code >= 400:
-                    dl = await client.get(f"{base}/v1/videos/{task_id}/content", headers=auth_headers, timeout=300.0)
-            else:
-                dl = await client.get(f"{base}/v1/videos/{task_id}/content", headers=auth_headers, timeout=300.0)
-                if dl.status_code >= 400:
-                    raise TimeoutError(f"洋葱创作视频任务 {task_id} 轮询超时，请稍后到洋葱创作控制台查看。")
-            dl.raise_for_status()
-            req.output_path.write_bytes(dl.content)
-            return req.output_path
+            # 8. Download finished video with Range resume & retry (prefer signed content_url, fallback to /content)
+            if not content_url:
+                try:
+                    return await _download_video_with_retry(
+                        client,
+                        req.output_path,
+                        primary_url=f"{base}/v1/videos/{task_id}/content",
+                        primary_headers=auth_headers,
+                    )
+                except Exception as exc:
+                    raise TimeoutError(
+                        f"洋葱创作视频任务 {task_id} 轮询超时，请稍后到洋葱创作控制台查看。（{exc}）"
+                    ) from exc
+
+            return await _download_video_with_retry(
+                client,
+                req.output_path,
+                primary_url=content_url,
+                primary_headers={"User-Agent": "MK-Drama-Studio/1.0"},
+                fallback_url=f"{base}/v1/videos/{task_id}/content",
+                fallback_headers=auth_headers,
+            )
+
+    async def recover_video(self, remote_task_id: str, output_path: Path) -> Path:
+        api_key = (self.provider.api_key or "").strip()
+        if not api_key:
+            raise ValueError("洋葱创作未配置 API Key。")
+        base = (self.provider.base_url or "https://ai.onioncreate.xyz").rstrip("/")
+        auth_headers = {"Authorization": f"Bearer {api_key}", "User-Agent": "MK-Drama-Studio/1.0"}
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
+            content_url: str | None = None
+            for attempt in range(30):
+                poll_resp = await client.get(
+                    f"{base}/v1/videos/{remote_task_id}",
+                    headers=auth_headers,
+                    timeout=30.0,
+                )
+                if poll_resp.status_code == 404:
+                    raise RuntimeError(f"洋葱创作未找到任务 ID「{remote_task_id}」，请核对是否复制完整。")
+                if poll_resp.status_code == 401:
+                    raise RuntimeError("洋葱创作 API Key 鉴权失败 (401)。")
+                if poll_resp.status_code >= 400:
+                    raise RuntimeError(f"查询洋葱创作任务失败 ({poll_resp.status_code}): {poll_resp.text[:200]}")
+                pdata = poll_resp.json() or {}
+                data = pdata.get("data") if isinstance(pdata.get("data"), dict) else pdata
+                status = str(data.get("status") or "").lower()
+                if status == "succeeded":
+                    content_url = data.get("content_url")
+                    break
+                if status in ("failed", "cancelled", "canceled"):
+                    err_msg = data.get("error_message") or data.get("error") or f"任务状态：{status}"
+                    raise RuntimeError(f"洋葱创作远程任务已失败：{err_msg}")
+                if attempt < 29:
+                    await asyncio.sleep(15.0)
+            return await _download_video_with_retry(
+                client,
+                output_path,
+                primary_url=content_url,
+                primary_headers={"User-Agent": "MK-Drama-Studio/1.0"},
+                fallback_url=f"{base}/v1/videos/{remote_task_id}/content",
+                fallback_headers=auth_headers,
+            )
 
 
 class CustomAsyncVideoAdapter(BaseVideoAdapter):

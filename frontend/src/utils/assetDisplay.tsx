@@ -136,3 +136,80 @@ export function renderAssetDisplayName(name: string, category?: string): ReactNo
     </>
   )
 }
+
+/**
+ * Formats sorted episode numbers into concise Chinese drama range notation:
+ * e.g. [2..17, 27, 30, 33, 35] -> "第2-17+27+30+33+35集"
+ * e.g. [2, 4, 5, 6, 8..16, 18, 24, 25, 34] -> "第2+4-6+8-16+18+24+25+34集"
+ */
+export function formatEpisodeRangeLabel(episodes: number[]): string {
+  const nums = Array.from(
+    new Set(episodes.map((n) => Math.trunc(Number(n))).filter((n) => Number.isFinite(n) && n > 0)),
+  ).sort((a, b) => a - b)
+  if (nums.length === 0) return ''
+
+  const parts: string[] = []
+  let start = nums[0]
+  let end = nums[0]
+
+  const flush = () => {
+    if (start === end) {
+      parts.push(String(start))
+    } else if (end === start + 1) {
+      parts.push(`${start}+${end}`)
+    } else {
+      parts.push(`${start}-${end}`)
+    }
+  }
+
+  for (let i = 1; i < nums.length; i++) {
+    if (nums[i] === end + 1) {
+      end = nums[i]
+    } else {
+      flush()
+      start = nums[i]
+      end = nums[i]
+    }
+  }
+  flush()
+  return `第${parts.join('+')}集`
+}
+
+const EPISODE_TAG_IN_NAME_RE = /第\d+(?:[-+~,、～]\d+)*集/
+
+/**
+ * Synchronizes the episode segment inside an asset name (e.g. "..._第2-17+27集")
+ * whenever the checked episode tags change.
+ * - If name already contains "第...集": replaces it in place (or strips it cleanly if episodes is empty).
+ * - If name does not yet contain "第...集": appends "_第...集" when appendIfMissing is true and name is non-empty.
+ */
+export function syncNameWithEpisodes(
+  name: string,
+  episodes: number[],
+  appendIfMissing = true,
+): string {
+  const trimmed = (name || '').trim()
+  if (!trimmed) return name
+  const epLabel = formatEpisodeRangeLabel(episodes)
+
+  if (EPISODE_TAG_IN_NAME_RE.test(trimmed)) {
+    if (!epLabel) {
+      return trimmed
+        .replace(/[_\-\s·]*第\d+(?:[-+~,、～]\d+)*集[_\-\s·]*/g, (match, offset, full) => {
+          const atStart = offset === 0
+          const atEnd = offset + match.length >= full.length
+          if (atStart || atEnd) return ''
+          return '_'
+        })
+        .replace(/_{2,}/g, '_')
+        .replace(/^[_-]+|[_-]+$/g, '')
+    }
+    return trimmed.replace(EPISODE_TAG_IN_NAME_RE, epLabel)
+  }
+
+  if (epLabel && appendIfMissing) {
+    const sep = trimmed.endsWith('_') || trimmed.endsWith('-') ? '' : '_'
+    return `${trimmed}${sep}${epLabel}`
+  }
+  return name
+}

@@ -6,22 +6,40 @@ import {
   Eraser,
   Eye,
   EyeOff,
+  FileText,
+  Image as ImageIcon,
   Loader2,
-  MousePointer2,
+  PanelRightClose,
+  PanelRightOpen,
   Pencil,
   Pipette,
   Redo2,
   ScanFace,
+  Sparkles,
   Square,
   SquareCheck,
   Trash2,
   Undo2,
+  Upload,
   X,
 } from 'lucide-react'
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { api } from '../api/client'
+import type { Asset, CatalogModelItem } from '../types'
 import { ensureVisionEngine } from '../utils/visionEngine'
+import { extractClipboardImageFiles } from '../utils/clipboardImage'
+import {
+  getLastImageModelKey,
+  resolvePreferredCatalogKey,
+  setLastImageModelKey,
+} from '../utils/modelPreferences'
+import {
+  RichPromptEditor,
+  type RichPromptEditorHandle,
+  extractAssetIdsFromPrompt,
+} from './RichPromptEditor'
 
-export type EditorTool = 'select' | 'pen' | 'arrow' | 'rect' | 'circle' | 'fillRect' | 'eyedropper'
+export type EditorTool = 'pen' | 'arrow' | 'rect' | 'circle' | 'fillRect' | 'eyedropper'
 
 interface Point {
   x: number
@@ -51,6 +69,15 @@ interface Props {
   autoMaskOnOpen?: boolean
   onSave: (file: File, versionLabel: string) => Promise<void>
   onNotify?: (msg: string, type?: 'success' | 'error' | 'info') => void
+  projectId?: string
+  asset?: Asset | null
+  assets?: Asset[]
+  imageCatalog?: CatalogModelItem[]
+  defaultModelKey?: string
+  defaultRes?: string
+  defaultRatio?: string
+  defaultQuality?: string
+  onRegenerateSubmitted?: () => Promise<void> | void
 }
 
 const COLOR_PRESETS = [
@@ -199,10 +226,21 @@ export function AssetImageEditorModal({
   autoMaskOnOpen = false,
   onSave,
   onNotify,
+  projectId,
+  asset,
+  assets = [],
+  imageCatalog = [],
+  defaultModelKey = '',
+  defaultRes = '2K',
+  defaultRatio = 'auto',
+  defaultQuality = '标准画质',
+  onRegenerateSubmitted,
 }: Props) {
   const [tool, setTool] = useState<EditorTool>('fillRect')
+  const [hoverCursor, setHoverCursor] = useState<string>('crosshair')
+  const lastDrawToolRef = useRef<Exclude<EditorTool, 'eyedropper'>>('fillRect')
   const [color, setColor] = useState<string>('#FFFFFF')
-  const [strokeWidth, setStrokeWidth] = useState<number>(6)
+  const [strokeWidth, setStrokeWidth] = useState<number>(3)
   const [shapes, setShapes] = useState<EditorShape[]>([])
   const [history, setHistory] = useState<EditorShape[][]>([[]])
   const [historyIdx, setHistoryIdx] = useState<number>(0)
@@ -214,10 +252,49 @@ export function AssetImageEditorModal({
   const [imgLoaded, setImgLoaded] = useState<boolean>(false)
   const [displaySize, setDisplaySize] = useState<{ w: number; h: number }>({ w: 960, h: 540 })
 
+  // AI Redraw / Regenerate panel state
+  const canAiRedraw = Boolean(projectId && asset && imageCatalog.length > 0)
+  const [showAiPanel, setShowAiPanel] = useState<boolean>(true)
+  const [useCanvasRef, setUseCanvasRef] = useState<boolean>(true)
+  const [aiPrompt, setAiPrompt] = useState<string>('')
+  const [aiModelKey, setAiModelKey] = useState<string>(defaultModelKey)
+  const [aiRes, setAiRes] = useState<string>(defaultRes)
+  const [aiRatio, setAiRatio] = useState<string>(defaultRatio)
+  const [aiQuality, setAiQuality] = useState<string>(defaultQuality)
+  const [aiSubmitting, setAiSubmitting] = useState<boolean>(false)
+  const [localRefAssets, setLocalRefAssets] = useState<Asset[]>([])
+  const [localRefUploading, setLocalRefUploading] = useState<boolean>(false)
+  const aiEditorRef = useRef<RichPromptEditorHandle | null>(null)
+  const localRefInputRef = useRef<HTMLInputElement | null>(null)
+
   const imgRef = useRef<HTMLImageElement | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const autoTriggeredRef = useRef<boolean>(false)
+
+  const activeAiModel = useMemo(
+    () => imageCatalog.find((m) => m.key === aiModelKey) || imageCatalog[0] || null,
+    [imageCatalog, aiModelKey],
+  )
+  const supportedAiRes = useMemo(
+    () => (activeAiModel?.resolutions?.length ? activeAiModel.resolutions : ['2K', '4K']),
+    [activeAiModel],
+  )
+  const supportedAiRatios = useMemo(() => {
+    const raw = (activeAiModel?.allowed_ratios || []).filter((r) => r && r !== 'auto')
+    return raw.length > 0 ? raw : ['16:9', '9:16', '1:1', '3:4', '4:3', '21:9']
+  }, [activeAiModel])
+  const showAiQuality = ['zhenzhen-image-g-v2.6-lowprice', 'tt-image-2.5', 'tt-image-2.6'].includes(
+    activeAiModel?.model_id || '',
+  )
+  const mentionableAssets = useMemo(() => {
+    const base = assets.filter(
+      (a) => a.category !== 'audio' && (a.category as string) !== '__draft__' && Boolean(a.image_url),
+    )
+    if (localRefAssets.length === 0) return base
+    const seen = new Set(base.map((a) => a.id))
+    return [...base, ...localRefAssets.filter((a) => !seen.has(a.id))]
+  }, [assets, localRefAssets])
 
   // Live drag state (kept in ref for 60fps pointer updates)
   const dragRef = useRef<{
@@ -227,6 +304,7 @@ export function AssetImageEditorModal({
     handle?: HandleKind
     startPt?: Point
     origShape?: EditorShape
+    moved?: boolean
   }>({ mode: 'none' })
   const [draftShape, setDraftShape] = useState<EditorShape | null>(null)
 
@@ -255,9 +333,27 @@ export function AssetImageEditorModal({
     setSelectedId(null)
   }, [history, historyIdx])
 
+  const initDefaultsRef = useRef({
+    defaultModelKey,
+    defaultRes,
+    defaultRatio,
+    defaultQuality,
+    imageCatalog,
+    onNotify,
+  })
+  initDefaultsRef.current = {
+    defaultModelKey,
+    defaultRes,
+    defaultRatio,
+    defaultQuality,
+    imageCatalog,
+    onNotify,
+  }
+
   // Load image when modal opens
   useEffect(() => {
     if (!open || !imageUrl) return
+    const defs = initDefaultsRef.current
     setShapes([])
     setHistory([[]])
     setHistoryIdx(0)
@@ -266,8 +362,29 @@ export function AssetImageEditorModal({
     setImgLoaded(false)
     setShowGuides(true)
     autoTriggeredRef.current = false
-    setTool(autoMaskOnOpen ? 'select' : 'fillRect')
+    setTool('fillRect')
+    lastDrawToolRef.current = 'fillRect'
+    setHoverCursor('crosshair')
+    setStrokeWidth(3)
     setColor(autoMaskOnOpen ? '#FFFFFF' : '#EF4444')
+    setUseCanvasRef(true)
+    setAiPrompt('')
+    setLocalRefAssets([])
+    const initialKey = resolvePreferredCatalogKey(
+      defs.imageCatalog,
+      getLastImageModelKey(),
+      defs.defaultModelKey,
+    )
+    setAiModelKey(initialKey)
+    const initModel = defs.imageCatalog.find((m) => m.key === initialKey) || defs.imageCatalog[0]
+    setAiRes(
+      initModel && initModel.resolutions.length > 0 && !initModel.resolutions.includes(defs.defaultRes)
+        ? initModel.resolutions[0]
+        : defs.defaultRes,
+    )
+    setAiRatio(defs.defaultRatio || 'auto')
+    setAiQuality(defs.defaultQuality || '标准画质')
+    setShowAiPanel(!autoMaskOnOpen)
 
     const img = new Image()
     img.crossOrigin = 'anonymous'
@@ -276,10 +393,15 @@ export function AssetImageEditorModal({
       setImgLoaded(true)
     }
     img.onerror = () => {
-      onNotify?.('加载资产图失败，请刷新重试', 'error')
+      initDefaultsRef.current.onNotify?.('加载资产图失败，请刷新重试', 'error')
     }
     img.src = imageUrl
-  }, [open, imageUrl, autoMaskOnOpen, onNotify])
+  }, [open, imageUrl, autoMaskOnOpen])
+
+  useEffect(() => {
+    if (!open || aiModelKey || imageCatalog.length === 0) return
+    setAiModelKey(resolvePreferredCatalogKey(imageCatalog, getLastImageModelKey(), defaultModelKey))
+  }, [open, aiModelKey, imageCatalog, defaultModelKey])
 
   // Compute responsive display size inside container
   const updateDisplaySize = useCallback(() => {
@@ -351,7 +473,8 @@ export function AssetImageEditorModal({
 
       const merged = [...manualOnly, ...newMasks]
       commitShapes(merged)
-      setTool('select')
+      setTool('fillRect')
+      lastDrawToolRef.current = 'fillRect'
       setSelectedId(newMasks[0]?.id || null)
       setShowGuides(true)
       const msg = `已自动遮盖 ${newMasks.length} 处全身小脸（耗时 ${res.elapsedMs}ms），可点击拖动白块微调范围`
@@ -374,10 +497,20 @@ export function AssetImageEditorModal({
     }
   }, [open, imgLoaded, autoMaskOnOpen, handleAutoMaskSmallHeads])
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts (ignore while typing in inputs / RichPromptEditor)
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault()
         if (e.shiftKey) redo()
@@ -397,6 +530,19 @@ export function AssetImageEditorModal({
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [open, selectedId, shapes, undo, redo, commitShapes, onClose])
+
+  // Support Ctrl+V pasting a clipboard image as an extra local reference in the AI Redraw panel
+  useEffect(() => {
+    if (!open || !canAiRedraw || !showAiPanel) return
+    const onPaste = (e: ClipboardEvent) => {
+      const files = extractClipboardImageFiles(e)
+      if (files.length === 0) return
+      e.preventDefault()
+      handleUploadLocalRef(files)
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  }, [open, canAiRedraw, showAiPanel, projectId])
 
   // Get handle positions in pixel space for a selected shape
   const getHandlesPx = useCallback(
@@ -509,7 +655,28 @@ export function AssetImageEditorModal({
     return { x, y }
   }
 
-  // Hit-test shape (reverse z-order so topmost wins)
+  // Hit-test resize/endpoint handles of currently selected shape
+  const hitTestHandle = (pt: Point): { shape: EditorShape; handle: HandleKind } | null => {
+    if (!selectedId) return null
+    const sel = shapes.find((s) => s.id === selectedId)
+    if (!sel) return null
+    const { w, h } = displaySize
+    const px = pt.x * w
+    const py = pt.y * h
+    const handles = getHandlesPx(sel, w, h)
+    const hit = handles.find((hd) => Math.hypot(hd.x - px, hd.y - py) <= 10)
+    return hit ? { shape: sel, handle: hit.kind } : null
+  }
+
+  const getHandleCursor = (kind: HandleKind): string => {
+    if (kind === 'nw' || kind === 'se') return 'nwse-resize'
+    if (kind === 'ne' || kind === 'sw') return 'nesw-resize'
+    if (kind === 'n' || kind === 's') return 'ns-resize'
+    if (kind === 'e' || kind === 'w') return 'ew-resize'
+    return 'grab'
+  }
+
+  // Hit-test shape (reverse z-order so topmost wins; hollow rect/circle hit on border so interior stays drawable)
   const hitTestShape = (pt: Point): EditorShape | null => {
     const { w, h } = displaySize
     const px = pt.x * w
@@ -523,11 +690,34 @@ export function AssetImageEditorModal({
         if (px >= b.x * w - 4 && px <= (b.x + b.w) * w + 4 && py >= b.y * h - 4 && py <= (b.y + b.h) * h + 4) {
           return s
         }
-      } else if (s.type === 'rect' || s.type === 'circle') {
+      } else if (s.type === 'rect') {
         const b = normalizeBox(s)
-        const inOuter =
-          px >= b.x * w - tol && px <= (b.x + b.w) * w + tol && py >= b.y * h - tol && py <= (b.y + b.h) * h + tol
-        if (inOuter) return s
+        const left = b.x * w
+        const right = (b.x + b.w) * w
+        const top = b.y * h
+        const bottom = (b.y + b.h) * h
+        const inOuter = px >= left - tol && px <= right + tol && py >= top - tol && py <= bottom + tol
+        if (!inOuter) continue
+        if (right - left <= tol * 2.6 || bottom - top <= tol * 2.6) return s
+        const nearEdge =
+          Math.abs(px - left) <= tol ||
+          Math.abs(px - right) <= tol ||
+          Math.abs(py - top) <= tol ||
+          Math.abs(py - bottom) <= tol
+        if (nearEdge) return s
+      } else if (s.type === 'circle') {
+        const b = normalizeBox(s)
+        const cx = (b.x + b.w / 2) * w
+        const cy = (b.y + b.h / 2) * h
+        const rx = Math.max(1, (b.w * w) / 2)
+        const ry = Math.max(1, (b.h * h) / 2)
+        const nr = Math.hypot((px - cx) / rx, (py - cy) / ry)
+        if (Math.min(rx, ry) <= tol * 1.3) {
+          if (nr <= 1.25) return s
+        } else {
+          const approxDist = Math.abs(nr - 1) * Math.min(rx, ry)
+          if (approxDist <= tol + 2) return s
+        }
       } else if (s.type === 'arrow') {
         const d = distancePointToSegment(
           px,
@@ -574,62 +764,53 @@ export function AssetImageEditorModal({
         const updated = shapes.map((s) => (s.id === selectedId ? { ...s, color: hex } : s))
         commitShapes(updated)
       }
-      setTool('fillRect')
-      setStatusMsg(`已吸取画布颜色 ${hex}，已切换至色块工具`)
+      const nextTool = lastDrawToolRef.current || 'fillRect'
+      setTool(nextTool)
+      setStatusMsg(`已吸取画布颜色 ${hex}`)
       return
     }
 
-    if (tool === 'select') {
-      const { w, h } = displaySize
-      const px = pt.x * w
-      const py = pt.y * h
-      // Check selected shape handles first
-      if (selectedId) {
-        const sel = shapes.find((s) => s.id === selectedId)
-        if (sel) {
-          const handles = getHandlesPx(sel, w, h)
-          const hitHandle = handles.find((hd) => Math.hypot(hd.x - px, hd.y - py) <= 9)
-          if (hitHandle) {
-            // Normalize box coordinates before resizing
-            const normSel: EditorShape =
-              sel.type === 'arrow'
-                ? { ...sel }
-                : (() => {
-                    const b = normalizeBox(sel)
-                    return { ...sel, x1: b.x, y1: b.y, x2: b.x + b.w, y2: b.y + b.h }
-                  })()
-            dragRef.current = {
-              mode: 'resize',
-              targetId: sel.id,
-              handle: hitHandle.kind,
-              startPt: pt,
-              origShape: normSel,
-            }
-            return
-          }
-        }
-      }
-
-      const hit = hitTestShape(pt)
-      if (hit) {
-        setSelectedId(hit.id)
-        dragRef.current = {
-          mode: 'move',
-          targetId: hit.id,
-          startPt: pt,
-          origShape: {
-            ...hit,
-            points: hit.points ? hit.points.map((p) => ({ ...p })) : undefined,
-          },
-        }
-      } else {
-        setSelectedId(null)
-        dragRef.current = { mode: 'none' }
+    // Unified select + draw:
+    // 1) If clicking a handle on the currently selected shape -> resize it
+    const hh = hitTestHandle(pt)
+    if (hh) {
+      const sel = hh.shape
+      const normSel: EditorShape =
+        sel.type === 'arrow'
+          ? { ...sel }
+          : (() => {
+              const b = normalizeBox(sel)
+              return { ...sel, x1: b.x, y1: b.y, x2: b.x + b.w, y2: b.y + b.h }
+            })()
+      dragRef.current = {
+        mode: 'resize',
+        targetId: sel.id,
+        handle: hh.handle,
+        startPt: pt,
+        origShape: normSel,
+        moved: false,
       }
       return
     }
 
-    // Start drawing a new shape
+    // 2) If clicking on an existing shape -> select & move it
+    const hit = hitTestShape(pt)
+    if (hit) {
+      setSelectedId(hit.id)
+      dragRef.current = {
+        mode: 'move',
+        targetId: hit.id,
+        startPt: pt,
+        origShape: {
+          ...hit,
+          points: hit.points ? hit.points.map((p) => ({ ...p })) : undefined,
+        },
+        moved: false,
+      }
+      return
+    }
+
+    // 3) Otherwise start drawing a new shape with the active tool
     const newShape: EditorShape =
       tool === 'pen'
         ? { id: uid(), type: 'pen', color, strokeWidth, points: [pt] }
@@ -650,8 +831,23 @@ export function AssetImageEditorModal({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const d = dragRef.current
-    if (d.mode === 'none') return
     const pt = getNormPoint(e)
+    if (d.mode === 'none') {
+      if (tool === 'eyedropper') {
+        if (hoverCursor !== 'crosshair') setHoverCursor('crosshair')
+        return
+      }
+      const hh = hitTestHandle(pt)
+      if (hh) {
+        const c = getHandleCursor(hh.handle)
+        if (hoverCursor !== c) setHoverCursor(c)
+        return
+      }
+      const hit = hitTestShape(pt)
+      const nextCursor = hit ? 'move' : 'crosshair'
+      if (hoverCursor !== nextCursor) setHoverCursor(nextCursor)
+      return
+    }
 
     if (d.mode === 'draw' && d.draft) {
       if (d.draft.type === 'pen') {
@@ -667,6 +863,7 @@ export function AssetImageEditorModal({
     } else if (d.mode === 'move' && d.targetId && d.startPt && d.origShape) {
       const dx = pt.x - d.startPt.x
       const dy = pt.y - d.startPt.y
+      if (Math.abs(dx) > 0.0005 || Math.abs(dy) > 0.0005) d.moved = true
       const orig = d.origShape
       setShapes((prev) =>
         prev.map((s) => {
@@ -690,6 +887,7 @@ export function AssetImageEditorModal({
         }),
       )
     } else if (d.mode === 'resize' && d.targetId && d.handle && d.origShape) {
+      d.moved = true
       const orig = d.origShape
       const hd = d.handle
       setShapes((prev) =>
@@ -727,12 +925,12 @@ export function AssetImageEditorModal({
       if (isValid) {
         const next = [...shapes, shp]
         commitShapes(next)
+        // Auto-select newly drawn shape for immediate adjustment while keeping active drawing tool
         setSelectedId(shp.id)
-        setTool('select')
       }
       setDraftShape(null)
-    } else if (d.mode === 'move' || d.mode === 'resize') {
-      // Push updated position/size onto undo stack
+    } else if ((d.mode === 'move' || d.mode === 'resize') && d.moved) {
+      // Push updated position/size onto undo stack only if actually moved/resized
       commitShapes(shapes)
     }
     dragRef.current = { mode: 'none' }
@@ -793,6 +991,98 @@ export function AssetImageEditorModal({
     }
   }
 
+  const handleUploadLocalRef = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0 || !projectId) return
+    setLocalRefUploading(true)
+    try {
+      const uploaded: Asset[] = []
+      for (const f of Array.from(files)) {
+        if (!f.type.startsWith('image/')) continue
+        const cleanName = f.name.replace(/\.[^.]+$/, '') || '本地参考图'
+        const draft = await api.createAsset(projectId, {
+          category: '__draft__',
+          name: cleanName,
+          role_type: '参考',
+          prompt: '',
+          episode_tags: [],
+        })
+        const withImg = await api.uploadAssetImage(projectId, draft.id, f, '参考图')
+        uploaded.push(withImg)
+      }
+      if (uploaded.length > 0) {
+        setLocalRefAssets((prev) => [...prev, ...uploaded])
+        for (const u of uploaded) {
+          aiEditorRef.current?.insertAsset(u)
+        }
+        onNotify?.(`已添加 ${uploaded.length} 张本地参考图到提示词`, 'success')
+      }
+    } catch (e: any) {
+      onNotify?.(e?.message || '上传本地参考图失败', 'error')
+    } finally {
+      setLocalRefUploading(false)
+      if (localRefInputRef.current) localRefInputRef.current.value = ''
+    }
+  }
+
+  const handleAiRegenerate = async () => {
+    if (!projectId || !asset) return
+    const promptText = aiPrompt.trim()
+    if (!promptText) {
+      onNotify?.('请先输入重绘修改提示词（例如“去掉红框里的物体”或点击填入原提示词）', 'info')
+      aiEditorRef.current?.focus()
+      return
+    }
+    setAiSubmitting(true)
+    try {
+      const refIds: string[] = []
+      if (useCanvasRef) {
+        if (shapes.length > 0) {
+          setStatusMsg('正在合成编辑后的参考图…')
+          const blob = await exportLosslessBlob()
+          const file = new File([blob], `${assetName}_编辑参考.png`, { type: 'image/png' })
+          const draft = await api.createAsset(projectId, {
+            category: '__draft__',
+            name: `${assetName}_编辑参考`,
+            role_type: '参考',
+            prompt: '',
+            episode_tags: [],
+          })
+          await api.uploadAssetImage(projectId, draft.id, file, '编辑参考')
+          refIds.push(draft.id)
+        } else {
+          refIds.push(asset.id)
+        }
+      }
+      for (const pid of extractAssetIdsFromPrompt(promptText)) {
+        if (!refIds.includes(pid)) refIds.push(pid)
+      }
+
+      setStatusMsg('正在提交 AI 重绘任务…')
+      await api.generateAssetImage(projectId, asset.id, {
+        provider_id: aiModelKey || undefined,
+        prompt: promptText,
+        resolution: aiRes,
+        quality: aiQuality,
+        ratio: aiRatio,
+        mode: 'edit_ref',
+        reference_asset_ids: refIds,
+      })
+      await onRegenerateSubmitted?.()
+      onNotify?.(
+        `已提交「${assetName}」AI 重绘任务（${
+          useCanvasRef ? (shapes.length > 0 ? '已引用编辑后的标注图' : '已引用当前资产图') : '未引用画布图'
+        }），生成后将自动存为新版本`,
+        'success',
+      )
+      onClose()
+    } catch (e: any) {
+      onNotify?.(e?.message || '提交 AI 重绘失败', 'error')
+      setStatusMsg(e?.message || '提交 AI 重绘失败')
+    } finally {
+      setAiSubmitting(false)
+    }
+  }
+
   const handleSelectColor = (hex: string) => {
     setColor(hex)
     // Also immediately recolor selected shape if one is active
@@ -804,18 +1094,14 @@ export function AssetImageEditorModal({
 
   const handleToolSelect = (nextTool: EditorTool) => {
     setTool(nextTool)
-    if (nextTool === 'fillRect' && color !== '#FFFFFF' && shapes.every((s) => s.color !== color)) {
-      // Keep user's selected color unless they just opened from default red and want white block
-    }
-    if (nextTool !== 'select') {
-      setSelectedId(null)
+    if (nextTool !== 'eyedropper') {
+      lastDrawToolRef.current = nextTool
     }
   }
 
   if (!open) return null
 
   const toolButtons: Array<{ id: EditorTool; label: string; icon: React.ReactNode }> = [
-    { id: 'select', label: '选择调整', icon: <MousePointer2 className="h-3.5 w-3.5" /> },
     { id: 'pen', label: '画笔', icon: <Pencil className="h-3.5 w-3.5" /> },
     { id: 'arrow', label: '箭头', icon: <ArrowUpRight className="h-3.5 w-3.5" /> },
     { id: 'rect', label: '矩形框', icon: <Square className="h-3.5 w-3.5" /> },
@@ -823,13 +1109,6 @@ export function AssetImageEditorModal({
     { id: 'fillRect', label: '色块', icon: <SquareCheck className="h-3.5 w-3.5" /> },
     { id: 'eyedropper', label: '取色', icon: <Pipette className="h-3.5 w-3.5" /> },
   ]
-
-  const cursorClass =
-    tool === 'select'
-      ? 'cursor-default'
-      : tool === 'eyedropper'
-      ? 'cursor-crosshair'
-      : 'cursor-crosshair'
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ backgroundColor: 'rgba(15, 23, 42, 0.56)', backdropFilter: 'blur(8px)' }}>
@@ -928,6 +1207,25 @@ export function AssetImageEditorModal({
               {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
               保存为新版本
             </button>
+            {canAiRedraw && (
+              <button
+                type="button"
+                onClick={() => setShowAiPanel((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                  showAiPanel
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent)]/35'
+                    : 'studio-btn'
+                }`}
+                title={showAiPanel ? '收起 AI 重绘面板' : '展开 AI 重绘生图面板'}
+              >
+                {showAiPanel ? (
+                  <PanelRightClose className="h-3.5 w-3.5" />
+                ) : (
+                  <PanelRightOpen className="h-3.5 w-3.5" />
+                )}
+                AI 重绘
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -1039,31 +1337,255 @@ export function AssetImageEditorModal({
           </div>
         </div>
 
-        {/* Interactive Canvas Workspace */}
-        <div
-          ref={containerRef}
-          className="relative flex flex-1 items-center justify-center overflow-hidden select-none"
-          style={{ backgroundColor: 'var(--bg-media)' }}
-        >
-          {!imgLoaded ? (
-            <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
-              <Loader2 className="h-4 w-4 animate-spin" /> 正在载入原图…
-            </div>
-          ) : (
-            <canvas
-              ref={canvasRef}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
-              onPointerCancel={handlePointerUp}
-              style={{
-                width: displaySize.w,
-                height: displaySize.h,
-                boxShadow: '0 12px 36px rgba(15, 23, 42, 0.16)',
-                touchAction: 'none',
-              }}
-              className={`rounded-lg bg-white ${cursorClass}`}
-            />
+        {/* Main Split: Interactive Canvas Workspace + Optional AI Redraw Sidebar */}
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <div
+            ref={containerRef}
+            className="relative flex flex-1 min-w-0 items-center justify-center overflow-hidden select-none"
+            style={{ backgroundColor: 'var(--bg-media)' }}
+          >
+            {!imgLoaded ? (
+              <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+                <Loader2 className="h-4 w-4 animate-spin" /> 正在载入原图…
+              </div>
+            ) : (
+              <canvas
+                ref={canvasRef}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerUp}
+                style={{
+                  width: displaySize.w,
+                  height: displaySize.h,
+                  boxShadow: '0 12px 36px rgba(15, 23, 42, 0.16)',
+                  touchAction: 'none',
+                  cursor: hoverCursor,
+                }}
+                className="rounded-lg bg-white"
+              />
+            )}
+          </div>
+
+          {canAiRedraw && showAiPanel && (
+            <aside
+              className="flex w-[348px] shrink-0 flex-col border-l border-[var(--hairline)] overflow-hidden"
+              style={{ backgroundColor: 'var(--bg-surface)' }}
+            >
+              <div className="flex items-center justify-between border-b border-[var(--hairline)] px-4 py-3">
+                <div className="flex items-center gap-1.5">
+                  <Sparkles className="h-4 w-4 text-[var(--accent-text)]" />
+                  <h4 className="text-xs font-semibold text-[var(--text-primary)]">AI 参考图重绘</h4>
+                </div>
+                <span className="text-[10.5px] text-[var(--text-muted)]">保留原历史版本</span>
+              </div>
+
+              <div className="flex-1 space-y-3.5 overflow-y-auto px-4 py-3.5">
+                {/* Canvas Reference Toggle Card */}
+                <div className="rounded-2xl border border-[var(--hairline)] bg-[var(--bg-subtle)] p-3 space-y-2">
+                  <label className="flex items-start gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={useCanvasRef}
+                      onChange={(e) => setUseCanvasRef(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 rounded accent-[var(--accent)] cursor-pointer"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-[var(--text-primary)]">
+                        引用当前画布图作为参考图（图1）
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        {useCanvasRef ? (
+                          shapes.length > 0 ? (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-text)]">
+                              <ImageIcon className="h-3 w-3" />
+                              含 {shapes.length} 处编辑标注 · 自动合成传入
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                              <ImageIcon className="h-3 w-3" />
+                              使用当前资产原图作为图1
+                            </span>
+                          )
+                        ) : (
+                          <span className="text-[10.5px] text-[var(--text-muted)]">
+                            未引用画布图（仅按下方提示词 / @引用图生成）
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </label>
+                  <p className="text-[10.5px] leading-relaxed text-[var(--text-muted)]">
+                    可先用左侧画笔、红框、箭头或色块标出修改位置，再在下方输入修改指令；输入 <code className="rounded bg-[var(--bg-surface)] px-1 py-0.5 text-[10px]">@</code> 可继续引用项目其他资产图作为图2、图3。
+                  </p>
+                </div>
+
+                {/* Model Selector */}
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-[var(--text-secondary)]">生图模型</label>
+                    {activeAiModel?.price_label && (
+                      <span
+                        className="rounded-md bg-amber-500/12 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-amber-700 dark:text-amber-300"
+                        title="实时模型单价"
+                      >
+                        {activeAiModel.price_label}
+                      </span>
+                    )}
+                  </div>
+                  <select
+                    className="studio-input text-xs"
+                    value={aiModelKey}
+                    onChange={(e) => {
+                      const nextKey = e.target.value
+                      setAiModelKey(nextKey)
+                      setLastImageModelKey(nextKey)
+                      const m = imageCatalog.find((x) => x.key === nextKey)
+                      if (m && m.resolutions.length > 0 && !m.resolutions.includes(aiRes)) {
+                        setAiRes(m.resolutions[0])
+                      }
+                      const validRatios = (m?.allowed_ratios || []).filter((r) => r && r !== 'auto')
+                      if (aiRatio !== 'auto' && validRatios.length > 0 && !validRatios.includes(aiRatio)) {
+                        setAiRatio('auto')
+                      }
+                    }}
+                  >
+                    {imageCatalog.map((m) => (
+                      <option key={m.key} value={m.key}>
+                        {m.name} · {m.price_label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Ratio / Resolution / Quality */}
+                <div className={`grid gap-2 ${showAiQuality ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                  <div>
+                    <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">尺寸比例</label>
+                    <select
+                      className="studio-input text-xs"
+                      value={aiRatio}
+                      onChange={(e) => setAiRatio(e.target.value)}
+                    >
+                      <option value="auto">自动</option>
+                      {supportedAiRatios.map((r) => (
+                        <option key={r} value={r}>
+                          {r}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">分辨率</label>
+                    <select
+                      className="studio-input text-xs"
+                      value={aiRes}
+                      onChange={(e) => setAiRes(e.target.value)}
+                    >
+                      {supportedAiRes.map((r) => (
+                        <option key={r} value={r}>
+                          {r}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {showAiQuality && (
+                    <div>
+                      <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">画质</label>
+                      <select
+                        className="studio-input text-xs"
+                        value={aiQuality}
+                        onChange={(e) => setAiQuality(e.target.value)}
+                      >
+                        {['低画质', '标准画质', '高清画质'].map((q) => (
+                          <option key={q} value={q}>
+                            {q}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+
+                {/* Redraw Prompt Editor with @ mentions & local reference upload */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-[var(--text-secondary)]">
+                      重绘提示词
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      {asset?.prompt?.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => setAiPrompt(asset.prompt)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                          title="把当前资产的原提示词填入下方，在此基础上微调"
+                        >
+                          <FileText className="h-3 w-3" />
+                          填入原提示词
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={localRefUploading}
+                        onClick={() => localRefInputRef.current?.click()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] transition cursor-pointer disabled:opacity-50"
+                        title="上传额外本地参考图并插入到提示词中"
+                      >
+                        {localRefUploading ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Upload className="h-3 w-3" />
+                        )}
+                        本地参考图
+                      </button>
+                      <input
+                        ref={localRefInputRef}
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => handleUploadLocalRef(e.target.files)}
+                      />
+                    </div>
+                  </div>
+                  <RichPromptEditor
+                    ref={aiEditorRef}
+                    value={aiPrompt}
+                    onChange={(val) => setAiPrompt(val)}
+                    assets={mentionableAssets}
+                    mentionAssets={mentionableAssets}
+                    placeholder="输入修改指令，例如：参考图1，去掉红框里的黄色外卖电动车，保持建筑和地面自然延续。按 @ 可继续引用其他资产图…"
+                    editorClassName="min-h-[150px] max-h-[260px] text-xs leading-relaxed"
+                  />
+                </div>
+              </div>
+
+              <div className="border-t border-[var(--hairline)] p-3.5">
+                <button
+                  type="button"
+                  onClick={handleAiRegenerate}
+                  disabled={aiSubmitting || !imgLoaded || !aiPrompt.trim()}
+                  className="studio-btn-primary w-full py-2.5 text-xs font-semibold disabled:opacity-50"
+                >
+                  {aiSubmitting ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      正在提交重绘任务…
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {useCanvasRef && shapes.length > 0
+                        ? '使用编辑图 AI 重绘生图'
+                        : useCanvasRef
+                          ? '引用资产图 AI 重绘生图'
+                          : 'AI 重绘生图'}
+                    </>
+                  )}
+                </button>
+              </div>
+            </aside>
           )}
         </div>
 
@@ -1071,7 +1593,7 @@ export function AssetImageEditorModal({
         <div className="flex items-center justify-between border-t border-[var(--hairline)] px-5 py-2 text-[11px] text-[var(--text-muted)]">
           <div className="truncate">
             {statusMsg ||
-              '提示：可用「色块」涂纯白遮盖或用「画笔 / 箭头 / 矩形框 / 圆框」标注；「选择调整」模式可拖动、缩放任意色块或按 Delete 删除'}
+              '提示：画完任意标注会自动选中，可直接拖动位置、拖拽角点缩放或按 Delete 删除；在空白处拖动即可继续绘制'}
           </div>
           <div className="shrink-0 pl-4">
             共 {shapes.length} 处编辑 · 保存后保留原历史版本

@@ -24,9 +24,11 @@ import {
   Upload,
   Volume2,
   Wand2,
+  X,
   ZoomIn,
 } from 'lucide-react'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { AppLayout } from '../components/AppLayout'
@@ -46,7 +48,14 @@ import {
   buildCharacterCardStyleMap,
   getCharacterBaseName,
   renderAssetDisplayName,
+  syncNameWithEpisodes,
 } from '../utils/assetDisplay'
+import { extractClipboardImageFiles } from '../utils/clipboardImage'
+import {
+  getLastImageModelKey,
+  resolvePreferredCatalogKey,
+  setLastImageModelKey,
+} from '../utils/modelPreferences'
 
 type CategoryTab = 'character' | 'scene' | 'prop'
 
@@ -59,7 +68,10 @@ function getAssetEntityKey(asset: Pick<Asset, 'category' | 'name'>): string {
     return base.toLowerCase()
   }
   if (asset.category === 'scene') {
-    let stripped = raw.replace(/^场景[_\-\s·]+/, '')
+    let stripped = raw.replace(
+      /^(?:(?:反打|正打|左侧?|右侧?|前|后|内|外|远景|近景|特写|俯拍|仰拍|全景|中景)[\s_\-·]*)?场景[_\-\s·]+/,
+      '',
+    )
     stripped = stripped.replace(/^第[\d+\-,、~～]+集[_\-\s·]+/, '')
     const base = stripped.split(/[_\-·（(\s]/)[0]?.trim() || stripped
     return base.toLowerCase()
@@ -119,8 +131,22 @@ const WASH_PRESETS: Array<{ id: string; label: string; prompt: string }> = [
   },
 ]
 
-export function AssetsPage() {
-  const { projectId } = useParams<{ projectId: string }>()
+export interface AssetsPageProps {
+  modalProjectId?: string
+  modalAssetId?: string | null
+  onModalClose?: () => void
+  onModalAssetsChanged?: () => void
+}
+
+export function AssetsPage({
+  modalProjectId,
+  modalAssetId,
+  onModalClose,
+  onModalAssetsChanged,
+}: AssetsPageProps = {}) {
+  const isModalMode = Boolean(modalProjectId && onModalClose)
+  const { projectId: routeProjectId } = useParams<{ projectId: string }>()
+  const projectId = modalProjectId || routeProjectId
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
   const { notify, confirmDelete, refreshTasks, taskVersion, providers, tasks } = useStudio()
@@ -128,6 +154,7 @@ export function AssetsPage() {
   const [project, setProject] = useState<Project | null>(null)
   const [episodes, setEpisodes] = useState<Episode[]>([])
   const [assets, setAssets] = useState<Asset[]>([])
+  const [initialLoading, setInitialLoading] = useState(true)
   const [tab, setTab] = useState<CategoryTab>(
     (searchParams.get('category') as CategoryTab) || 'character',
   )
@@ -135,10 +162,13 @@ export function AssetsPage() {
   const [search, setSearch] = useState('')
   const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({})
 
-  const returnTo = searchParams.get('returnTo') || ''
+  const returnTo = isModalMode ? '' : searchParams.get('returnTo') || ''
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(
-    searchParams.get('assetId') || null,
+    modalAssetId ?? searchParams.get('assetId') ?? null,
   )
+  const hasLoadedOnceRef = useRef(false)
+  const onModalAssetsChangedRef = useRef(onModalAssetsChanged)
+  onModalAssetsChangedRef.current = onModalAssetsChanged
   const [draftAssetId, setDraftAssetId] = useState('')
   const [detailPrompt, setDetailPrompt] = useState('')
   const [detailModelId, setDetailModelId] = useState('')
@@ -147,6 +177,29 @@ export function AssetsPage() {
   const [detailRatio, setDetailRatio] = useState('auto')
   const [detailQuality, setDetailQuality] = useState('标准画质')
   const [refTab, setRefTab] = useState<'peers' | 'upload'>('peers')
+  const [refDragging, setRefDragging] = useState(false)
+  const [refUploading, setRefUploading] = useState(false)
+  const [hoverRefPreview, setHoverRefPreview] = useState<{
+    src: string
+    name: string
+    top: number
+    left: number
+  } | null>(null)
+
+  const openRefHoverPreview = (e: React.MouseEvent<HTMLElement>, src: string, name: string) => {
+    const rect = e.currentTarget.getBoundingClientRect()
+    const cardW = 304
+    const cardH = 264
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    // Prefer floating to the left of the right-hand inspector so it never covers the reference list
+    const left =
+      rect.left >= cardW + 20
+        ? rect.left - cardW - 12
+        : Math.max(12, Math.min(vw - cardW - 12, rect.right + 12))
+    const top = Math.max(12, Math.min(vh - cardH - 12, rect.top - 36))
+    setHoverRefPreview({ src, name, top, left })
+  }
   const detailEditorRef = useRef<RichPromptEditorHandle | null>(null)
   const [promptSaveState, setPromptSaveState] = useState<'idle' | 'saving' | 'saved'>('idle')
   const savedDetailPromptRef = useRef<string>('')
@@ -156,6 +209,7 @@ export function AssetsPage() {
   const [createParentId, setCreateParentId] = useState<string | null>(null)
   const [createCategory, setCreateCategory] = useState<CategoryTab>('character')
   const [createDefaultName, setCreateDefaultName] = useState('')
+  const [createDefaultPrompt, setCreateDefaultPrompt] = useState('')
   const [createDefaultRoleType, setCreateDefaultRoleType] = useState('主角')
   const [createDefaultEpTags, setCreateDefaultEpTags] = useState<number[]>([1])
 
@@ -211,7 +265,9 @@ export function AssetsPage() {
       .listModelCatalog('image')
       .then((list) => {
         setImageCatalog(list)
-        setDetailModelId((prev) => (list.some((m) => m.key === prev) ? prev : list[0]?.key || ''))
+        setDetailModelId((prev) =>
+          resolvePreferredCatalogKey(list, prev, getLastImageModelKey()),
+        )
       })
       .catch(() => {})
   }, [providers])
@@ -237,10 +293,28 @@ export function AssetsPage() {
       setEpisodes(eps)
       setAssets(asts)
       setDetailRes((prev) => prev || proj.image_resolution || '2K')
+      if (hasLoadedOnceRef.current) {
+        onModalAssetsChangedRef.current?.()
+      } else {
+        hasLoadedOnceRef.current = true
+      }
     } catch (e: any) {
       notify(e.message, 'error')
+    } finally {
+      setInitialLoading(false)
     }
   }
+
+  useEffect(() => {
+    setInitialLoading(true)
+    hasLoadedOnceRef.current = false
+  }, [projectId])
+
+  useEffect(() => {
+    if (isModalMode && modalAssetId) {
+      setSelectedAssetId(modalAssetId)
+    }
+  }, [isModalMode, modalAssetId])
 
   useEffect(() => {
     loadData()
@@ -259,8 +333,134 @@ export function AssetsPage() {
       savedDetailPromptRef.current = `${selectedAsset.id}::${nextP}`
       setPromptSaveState('idle')
       setDetailRatio('auto')
+      if (
+        selectedAsset.category === 'character' ||
+        selectedAsset.category === 'scene' ||
+        selectedAsset.category === 'prop'
+      ) {
+        setTab(selectedAsset.category)
+      }
     }
   }, [selectedAsset?.id])
+
+  const handleCloseModal = () => {
+    if (detailSaveTimerRef.current && projectId && selectedAsset && draftAssetId === selectedAsset.id) {
+      window.clearTimeout(detailSaveTimerRef.current)
+      detailSaveTimerRef.current = null
+      const key = `${selectedAsset.id}::${detailPrompt}`
+      if (savedDetailPromptRef.current && key !== savedDetailPromptRef.current) {
+        savedDetailPromptRef.current = key
+        api.updateAsset(projectId, selectedAsset.id, { prompt: detailPrompt }).catch(() => {})
+      }
+    }
+    onModalAssetsChangedRef.current?.()
+    onModalClose?.()
+  }
+
+  useEffect(() => {
+    if (!isModalMode) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (
+        editorOpen ||
+        showWashModal ||
+        showCreateModal ||
+        voiceAsset ||
+        inspectingVersion ||
+        lightbox ||
+        renamingAsset ||
+        editingEpAsset
+      ) {
+        return
+      }
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      handleCloseModal()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    isModalMode,
+    editorOpen,
+    showWashModal,
+    showCreateModal,
+    voiceAsset,
+    inspectingVersion,
+    lightbox,
+    renamingAsset,
+    editingEpAsset,
+  ])
+
+  // Support Ctrl+V pasting clipboard image directly in Asset Detail Workbench
+  // (when on 'upload' reference tab -> adds reference image; otherwise -> uploads/replaces this asset's image)
+  useEffect(() => {
+    if (!selectedAsset || !projectId) return
+    if (
+      editorOpen ||
+      showWashModal ||
+      showCreateModal ||
+      voiceAsset ||
+      inspectingVersion ||
+      lightbox ||
+      renamingAsset ||
+      editingEpAsset
+    ) {
+      return
+    }
+    const onPaste = async (e: ClipboardEvent) => {
+      const files = extractClipboardImageFiles(e)
+      if (files.length === 0) return
+      e.preventDefault()
+      if (refTab === 'upload') {
+        if (refUploading) return
+        setRefUploading(true)
+        try {
+          const uploaded: Asset[] = []
+          for (const f of files) {
+            const created = await api.uploadMaterial(projectId, f, f.name, 'material')
+            uploaded.push(created)
+            detailEditorRef.current?.insertAsset(created)
+          }
+          await loadData()
+          notify(
+            uploaded.length === 1
+              ? `已粘贴上传参考图并自动引用：${uploaded[0].name}`
+              : `已粘贴上传并引用 ${uploaded.length} 张参考图`,
+            'success',
+          )
+        } catch (err: any) {
+          notify(err?.message || '粘贴上传参考图失败', 'error')
+        } finally {
+          setRefUploading(false)
+        }
+      } else {
+        await handleUploadImage(selectedAsset.id, files[0])
+      }
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  }, [
+    selectedAsset?.id,
+    projectId,
+    refTab,
+    refUploading,
+    editorOpen,
+    showWashModal,
+    showCreateModal,
+    voiceAsset,
+    inspectingVersion,
+    lightbox,
+    renamingAsset,
+    editingEpAsset,
+  ])
 
   // Auto-save asset prompt on any change (500ms debounce, strictly gated by draftAssetId === selectedAsset.id)
   useEffect(() => {
@@ -333,12 +533,16 @@ export function AssetsPage() {
   const handleSaveEpisodes = async () => {
     if (!projectId || !editingEpAsset || editingEpSaving) return
     const sorted = Array.from(new Set(editingEpDraft)).sort((a, b) => a - b)
+    const syncedName = syncNameWithEpisodes(editingEpAsset.name, sorted, false)
     setEditingEpSaving(true)
     try {
-      await api.updateAsset(projectId, editingEpAsset.id, { episode_tags: sorted })
+      await api.updateAsset(projectId, editingEpAsset.id, {
+        episode_tags: sorted,
+        ...(syncedName && syncedName !== editingEpAsset.name ? { name: syncedName } : {}),
+      })
       setEditingEpAsset(null)
       await loadData()
-      notify(`已更新「${editingEpAsset.name}」关联集数，分集视频已同步`, 'success')
+      notify(`已更新「${syncedName || editingEpAsset.name}」关联集数，名称与分集视频已同步`, 'success')
     } catch (e: any) {
       notify(e.message || '更新集数失败', 'error')
     } finally {
@@ -355,10 +559,14 @@ export function AssetsPage() {
     })
     if (!ok) return
     const nextTags = asset.episode_tags.filter((x) => x !== epNum).sort((a, b) => a - b)
+    const syncedName = syncNameWithEpisodes(asset.name, nextTags, false)
     try {
-      await api.updateAsset(projectId, asset.id, { episode_tags: nextTags })
+      await api.updateAsset(projectId, asset.id, {
+        episode_tags: nextTags,
+        ...(syncedName && syncedName !== asset.name ? { name: syncedName } : {}),
+      })
       await loadData()
-      notify(`已将「${asset.name}」从第 ${epNum} 集移除`, 'info')
+      notify(`已将「${syncedName || asset.name}」从第 ${epNum} 集移除`, 'info')
     } catch (e: any) {
       notify(e.message || '移除集数失败', 'error')
     }
@@ -383,6 +591,7 @@ export function AssetsPage() {
     setCreateParentId(parentId)
     setCreateCategory(targetCat)
     setCreateDefaultName(parent ? parent.name : '')
+    setCreateDefaultPrompt(parent ? parent.prompt || parent.versions?.[0]?.prompt || '' : '')
     setCreateDefaultRoleType(parent?.role_type || '主角')
     setCreateDefaultEpTags(defaultEps)
     setShowCreateModal(true)
@@ -426,7 +635,11 @@ export function AssetsPage() {
   }, [batchEligibleAssets, batchCatFilter, batchSearch])
 
   const openBatchModal = () => {
-    const defaultKey = detailModelId || imageCatalog[0]?.key || ''
+    const defaultKey = resolvePreferredCatalogKey(
+      imageCatalog,
+      getLastImageModelKey(),
+      detailModelId,
+    )
     setBatchModelId(defaultKey)
     const m = imageCatalog.find((x) => x.key === defaultKey)
     setBatchRes(m?.resolutions?.[0] || project?.image_resolution || '2K')
@@ -532,6 +745,35 @@ export function AssetsPage() {
     }
   }
 
+  const handleDeleteAsset = async (target: Asset) => {
+    if (!projectId) return
+    const isSub = Boolean(target.parent_id)
+    const ok = await confirmDelete({
+      title: isSub ? `删除子形态「${target.name}」？` : `删除资产「${target.name}」？`,
+      message: isSub
+        ? '删除后该子形态及其所有历史出图版本将被永久移除，不可恢复。'
+        : '删除后该资产及其子形态和历史出图版本将被永久移除，不可恢复。',
+      confirmLabel: '确认删除',
+    })
+    if (!ok) return
+    try {
+      await api.deleteAsset(projectId, target.id)
+      if (selectedAssetId === target.id) {
+        if (isModalMode && !target.parent_id) {
+          notify(`已删除资产：${target.name}`, 'info')
+          onModalAssetsChangedRef.current?.()
+          onModalClose?.()
+          return
+        }
+        setSelectedAssetId(target.parent_id || null)
+      }
+      await loadData()
+      notify(`已删除${isSub ? '子形态' : '资产'}：${target.name}`, 'info')
+    } catch (e: any) {
+      notify(e.message || '删除失败', 'error')
+    }
+  }
+
   const handleOpenVoice = (asset: Asset) => {
     setVoiceAsset(asset)
   }
@@ -567,42 +809,34 @@ export function AssetsPage() {
   }, [selectedAsset, assets])
 
   const catLabel = tab === 'character' ? '角色' : tab === 'scene' ? '场景' : '道具'
+  const detailCatLabel =
+    selectedAsset?.category === 'character'
+      ? '角色'
+      : selectedAsset?.category === 'scene'
+        ? '场景'
+        : selectedAsset?.category === 'prop'
+          ? '道具'
+          : selectedAsset?.category === 'material'
+            ? '截帧'
+            : '资产'
 
-  return (
-    <AppLayout
-      project={project}
-      backTo={selectedAsset ? undefined : `/projects/${projectId}/script`}
-      backLabel={selectedAsset ? undefined : '剧本'}
-      onRatioChange={async (ratio) => {
-        if (!projectId) return
-        const p = await api.updateProject(projectId, { video_ratio: ratio })
-        setProject(p)
-      }}
-      topRight={
-        !selectedAsset && (
-          <div className="flex items-center gap-2">
-            <button onClick={handleDownloadZip} className="studio-btn text-xs">
-              <Download className="h-3.5 w-3.5" /> 打包下载
-            </button>
-            <button
-              onClick={openBatchModal}
-              disabled={batchEligibleAssets.length === 0}
-              className="studio-btn-primary text-xs"
-            >
-              <Sparkles className="h-3.5 w-3.5" /> 批量生图 ({pendingCount})
-            </button>
-          </div>
-        )
-      }
-    >
-      {selectedAsset ? (
+  const innerContent = (
+    <>
+      {initialLoading && assets.length === 0 && selectedAssetId ? (
+        <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
+          <Loader2 className="h-7 w-7 animate-spin text-[var(--accent)]" />
+          <div className="text-xs font-medium text-[var(--text-secondary)]">正在加载...</div>
+        </div>
+      ) : selectedAsset ? (
         /* ================== Asset Detail Workbench ================== */
         <div className="flex h-full flex-col overflow-hidden">
           <div className="flex items-center justify-between border-b border-[var(--hairline)] px-6 py-3">
-            <div className="flex items-center gap-3">
-              <button onClick={() => setSelectedAssetId(null)} className="studio-btn text-xs">
-                <ArrowLeft className="h-3.5 w-3.5" /> 资产库
-              </button>
+            <div className="flex items-center gap-3 min-w-0">
+              {!isModalMode && (
+                <button onClick={() => setSelectedAssetId(null)} className="studio-btn text-xs">
+                  <ArrowLeft className="h-3.5 w-3.5" /> 资产库
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -610,16 +844,37 @@ export function AssetsPage() {
                   setRenameDraft(selectedAsset.name)
                 }}
                 title={`${selectedAsset.name}（点击查看完整名称或修改）`}
-                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-sm font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--accent-text)] transition cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-sm font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--accent-text)] transition cursor-pointer min-w-0"
               >
-                <span>{renderAssetDisplayName(selectedAsset.name, selectedAsset.category)}</span>
-                <Pencil className="h-3 w-3 opacity-60" />
+                <span className="truncate">{renderAssetDisplayName(selectedAsset.name, selectedAsset.category)}</span>
+                <Pencil className="h-3 w-3 shrink-0 opacity-60" />
               </button>
-              <span className="pill-badge">{selectedAsset.parent_id ? '子形态' : '主形象'}</span>
+              <span className="pill-badge shrink-0">{selectedAsset.parent_id ? '子形态' : '主形象'}</span>
               {selectedAsset.category === 'character' && (
-                <button onClick={() => handleOpenVoice(selectedAsset)} className="studio-btn text-xs">
+                <button onClick={() => handleOpenVoice(selectedAsset)} className="studio-btn text-xs shrink-0">
                   <Mic className="h-3.5 w-3.5 text-[var(--success)]" />
                   {selectedAsset.voice_config?.name || '绑定音色'}
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleDeleteAsset(selectedAsset)}
+                className="studio-btn text-xs text-[var(--text-secondary)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] cursor-pointer"
+                title={selectedAsset.parent_id ? '删除当前子形态' : '删除当前资产'}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {selectedAsset.parent_id ? '删除子形态' : '删除资产'}
+              </button>
+              {isModalMode && (
+                <button
+                  type="button"
+                  onClick={handleCloseModal}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[var(--hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                  title="关闭弹窗返回原页面 (Esc)"
+                >
+                  <X className="h-3.5 w-3.5" /> 关闭
                 </button>
               )}
             </div>
@@ -690,7 +945,11 @@ export function AssetsPage() {
                           selectedAsset.category === 'scene' ? WASH_PRESETS[3] : WASH_PRESETS[0]
                         setWashPresetId(defaultPreset.id)
                         setWashPrompt(defaultPreset.prompt)
-                        const chosenModel = detailModelId || imageCatalog[0]?.key || ''
+                        const chosenModel = resolvePreferredCatalogKey(
+                          imageCatalog,
+                          getLastImageModelKey(),
+                          detailModelId,
+                        )
                         setWashModelId(chosenModel)
                         const mObj = imageCatalog.find((x) => x.key === chosenModel)
                         setWashRes(mObj?.resolutions?.[1] || mObj?.resolutions?.[0] || detailRes || '2K')
@@ -732,7 +991,10 @@ export function AssetsPage() {
                       <Pencil className="h-3.5 w-3.5" /> 编辑
                     </button>
                   )}
-                  <label className="cursor-pointer rounded-xl bg-black/60 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-md hover:bg-black/75 transition inline-flex items-center gap-1.5">
+                  <label
+                    className="cursor-pointer rounded-xl bg-black/60 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-md hover:bg-black/75 transition inline-flex items-center gap-1.5"
+                    title="点击选择本地图片，或直接按 Ctrl+V 粘贴剪贴板图片上传"
+                  >
                     <Upload className="h-3.5 w-3.5" /> {selectedAsset.image_url ? '替换' : '上传'}
                     <input
                       type="file"
@@ -793,7 +1055,7 @@ export function AssetsPage() {
                               setSelectedAssetId(item.id)
                             }
                           }}
-                          className={`flex w-28 shrink-0 flex-col overflow-hidden rounded-xl text-left transition cursor-pointer ${
+                          className={`group/var flex w-28 shrink-0 flex-col overflow-hidden rounded-xl text-left transition cursor-pointer ${
                             item.id === selectedAsset.id
                               ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]'
                               : 'bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)]'
@@ -816,10 +1078,22 @@ export function AssetsPage() {
                                 <span>生成中...</span>
                               </div>
                             )}
-                            {!item.parent_id && (
+                            {!item.parent_id ? (
                               <span className="absolute left-1.5 top-1.5 rounded-md bg-black/65 px-1.5 py-0.5 text-[9px] text-white">
                                 主
                               </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  handleDeleteAsset(item)
+                                }}
+                                title={`删除子形态「${item.name}」`}
+                                className="absolute right-1 top-1 z-10 rounded-md bg-black/65 p-1 text-white/90 opacity-0 transition group-hover/var:opacity-100 hover:bg-rose-600 cursor-pointer"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
                             )}
                           </div>
                           <button
@@ -974,22 +1248,41 @@ export function AssetsPage() {
               {/* 2-Category Multi-Reference & Fast-Switch Picker: 同实体其他形态 / 本地上传 */}
               {(() => {
                 const selectedRootId = selectedAsset.parent_id || selectedAsset.id
-                const selectedEntityKey = getAssetEntityKey(selectedAsset)
+                const selectedRootAsset =
+                  assets.find((a) => a.id === selectedRootId) || selectedAsset
+                const selectedEntityKeys = new Set(
+                  [getAssetEntityKey(selectedAsset), getAssetEntityKey(selectedRootAsset)].filter(
+                    Boolean,
+                  ),
+                )
+                // Collect all matched root family IDs so every matched scene/character/prop also pulls in ALL its sub-variants
+                const matchedRootIds = new Set<string>([selectedRootId])
+                for (const a of assets) {
+                  if (a.category !== selectedAsset.category) continue
+                  const aKey = getAssetEntityKey(a)
+                  if (aKey && selectedEntityKeys.has(aKey)) {
+                    matchedRootIds.add(a.parent_id || a.id)
+                  }
+                }
                 const peerCandidates = assets
                   .filter((a) => {
                     if (a.id === selectedAsset.id || a.category !== selectedAsset.category) {
                       return false
                     }
-                    const sameFamily = (a.parent_id || a.id) === selectedRootId
-                    const sameEntity =
-                      Boolean(selectedEntityKey) && getAssetEntityKey(a) === selectedEntityKey
-                    return sameFamily || sameEntity
+                    const aRootId = a.parent_id || a.id
+                    const aKey = getAssetEntityKey(a)
+                    return (
+                      matchedRootIds.has(aRootId) ||
+                      (Boolean(aKey) && selectedEntityKeys.has(aKey))
+                    )
                   })
                   .sort((a, b) => {
                     const rank = (item: Asset) =>
                       item.image_url ? 0 : isAssetGenerating(item) ? 1 : 2
                     const diff = rank(a) - rank(b)
                     if (diff !== 0) return diff
+                    const subDiff = (a.parent_id ? 1 : 0) - (b.parent_id ? 1 : 0)
+                    if (subDiff !== 0) return subDiff
                     return a.name.localeCompare(b.name, 'zh-CN')
                   })
                 const uploadCandidates = assets.filter(
@@ -1041,26 +1334,48 @@ export function AssetsPage() {
 
                       {refTab === 'upload' && (
                         <label className="studio-btn cursor-pointer px-2.5 py-1 text-[11px]">
-                          <Upload className="h-3 w-3 text-[var(--accent)]" /> 上传参考图
+                          {refUploading ? (
+                            <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />
+                          ) : (
+                            <Upload className="h-3 w-3 text-[var(--accent)]" />
+                          )}{' '}
+                          {refUploading ? '上传中...' : '上传参考图'}
                           <input
                             type="file"
                             accept="image/*"
+                            multiple
+                            disabled={refUploading}
                             className="hidden"
                             onChange={async (e) => {
-                              const f = e.target.files?.[0]
-                              if (!f || !projectId) return
+                              const fl = e.target.files
+                              if (!fl || fl.length === 0 || !projectId) return
+                              const files = Array.from(fl).filter((f) => f.type.startsWith('image/'))
+                              e.target.value = ''
+                              if (files.length === 0) return
+                              setRefUploading(true)
                               try {
-                                const created = await api.uploadMaterial(
-                                  projectId,
-                                  f,
-                                  f.name,
-                                  'material',
-                                )
+                                const uploaded: Asset[] = []
+                                for (const f of files) {
+                                  const created = await api.uploadMaterial(
+                                    projectId,
+                                    f,
+                                    f.name,
+                                    'material',
+                                  )
+                                  uploaded.push(created)
+                                  detailEditorRef.current?.insertAsset(created)
+                                }
                                 await loadData()
-                                detailEditorRef.current?.insertAsset(created)
-                                notify(`已上传并引用：${created.name}`, 'success')
+                                notify(
+                                  uploaded.length === 1
+                                    ? `已上传并引用：${uploaded[0].name}`
+                                    : `已批量上传并引用 ${uploaded.length} 张参考图`,
+                                  'success',
+                                )
                               } catch (err: any) {
-                                notify(err.message, 'error')
+                                notify(err.message || '上传失败', 'error')
+                              } finally {
+                                setRefUploading(false)
                               }
                             }}
                           />
@@ -1068,12 +1383,85 @@ export function AssetsPage() {
                       )}
                     </div>
 
-                    <div className="card-subtle max-h-48 overflow-y-auto p-2">
+                    <div
+                      onDragEnter={(e) => {
+                        if (refTab !== 'upload') return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setRefDragging(true)
+                      }}
+                      onDragOver={(e) => {
+                        if (refTab !== 'upload') return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        e.dataTransfer.dropEffect = 'copy'
+                        if (!refDragging) setRefDragging(true)
+                      }}
+                      onDragLeave={(e) => {
+                        if (refTab !== 'upload') return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setRefDragging(false)
+                        }
+                      }}
+                      onDrop={async (e) => {
+                        if (refTab !== 'upload') return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setRefDragging(false)
+                        if (!projectId) return
+                        const files = Array.from(e.dataTransfer.files || []).filter((f) =>
+                          f.type.startsWith('image/'),
+                        )
+                        if (files.length === 0) {
+                          notify('请拖入图片文件（PNG / JPG / WEBP 等）', 'error')
+                          return
+                        }
+                        setRefUploading(true)
+                        try {
+                          const uploaded: Asset[] = []
+                          for (const f of files) {
+                            const created = await api.uploadMaterial(
+                              projectId,
+                              f,
+                              f.name,
+                              'material',
+                            )
+                            uploaded.push(created)
+                            detailEditorRef.current?.insertAsset(created)
+                          }
+                          await loadData()
+                          notify(
+                            uploaded.length === 1
+                              ? `已上传并引用：${uploaded[0].name}`
+                              : `已批量上传并引用 ${uploaded.length} 张参考图`,
+                            'success',
+                          )
+                        } catch (err: any) {
+                          notify(err.message || '上传失败', 'error')
+                        } finally {
+                          setRefUploading(false)
+                        }
+                      }}
+                      onScroll={() => setHoverRefPreview(null)}
+                      onMouseLeave={() => setHoverRefPreview(null)}
+                      className={`card-subtle relative max-h-48 overflow-y-auto p-2 transition ${
+                        refTab === 'upload' && refDragging
+                          ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]/35'
+                          : ''
+                      }`}
+                    >
+                      {refTab === 'upload' && refDragging && (
+                        <div className="pointer-events-none sticky inset-0 z-10 flex items-center justify-center rounded-xl border border-dashed border-[var(--accent)] bg-[var(--bg-elevated)]/90 py-6 text-xs font-medium text-[var(--accent-text)]">
+                          <Upload className="mr-1.5 h-4 w-4" /> 松手上传参考图并自动引用
+                        </div>
+                      )}
                       {list.length === 0 ? (
                         <div className="py-5 text-center text-[11px] text-[var(--text-muted)]">
                           {refTab === 'peers'
                             ? peerEmptyText
-                            : '暂无本地上传参考图，点击右上角上传'}
+                            : '暂无本地上传参考图，可拖拽图片到此处或点击右上角上传'}
                         </div>
                       ) : (
                         <div className="grid grid-cols-2 gap-1.5">
@@ -1145,7 +1533,12 @@ export function AssetsPage() {
                                 >
                                   <img
                                     src={a.image_url!}
-                                    className="h-7 w-7 shrink-0 rounded-lg object-cover"
+                                    alt={a.name}
+                                    onMouseEnter={(e) =>
+                                      openRefHoverPreview(e, a.image_url!, a.name)
+                                    }
+                                    onMouseLeave={() => setHoverRefPreview(null)}
+                                    className="h-7 w-7 shrink-0 rounded-lg object-cover ring-1 ring-transparent hover:ring-[var(--accent)] transition"
                                   />
                                   <span className="truncate">{a.name}</span>
                                 </button>
@@ -1237,6 +1630,7 @@ export function AssetsPage() {
                   onChange={(e) => {
                     const nextKey = e.target.value
                     setDetailModelId(nextKey)
+                    setLastImageModelKey(nextKey)
                     const m = imageCatalog.find((x) => x.key === nextKey)
                     if (m && m.resolutions.length > 0 && !m.resolutions.includes(detailRes)) {
                       setDetailRes(m.resolutions[0])
@@ -1325,12 +1719,12 @@ export function AssetsPage() {
                   </>
                 ) : (
                   <>
-                    <Sparkles className="h-4 w-4" /> 生成{catLabel}形象
+                    <Sparkles className="h-4 w-4" /> 生成{detailCatLabel}形象
                   </>
                 )}
               </button>
 
-              {returnTo && (
+              {!isModalMode && returnTo && (
                 <button
                   type="button"
                   onClick={() => navigate(returnTo)}
@@ -1397,7 +1791,12 @@ export function AssetsPage() {
           </div>
 
           <div className="flex-1 overflow-y-auto px-7 py-6">
-            {filteredRoots.length === 0 ? (
+            {initialLoading && assets.length === 0 ? (
+              <div className="card-surface flex flex-col items-center justify-center py-24 text-center space-y-3">
+                <Loader2 className="h-7 w-7 animate-spin text-[var(--accent)]" />
+                <div className="text-xs font-medium text-[var(--text-secondary)]">正在加载...</div>
+              </div>
+            ) : filteredRoots.length === 0 ? (
               <div className="card-surface flex flex-col items-center justify-center py-20 text-center space-y-3">
                 <Layers className="h-9 w-9 text-[var(--text-muted)] opacity-45" />
                 <div className="text-xs text-[var(--text-muted)]">暂无{catLabel}资产</div>
@@ -1726,9 +2125,17 @@ export function AssetsPage() {
                                   )}
                                   <button
                                     onClick={() => handleQuickGenerate(v)}
-                                    className="pill-badge pill-accent hover:opacity-85"
+                                    className="pill-badge pill-accent hover:opacity-85 cursor-pointer"
                                   >
                                     {v.status === 'ready' ? '重绘' : '生成'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteAsset(v)}
+                                    className="studio-icon-btn p-1 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
+                                    title={`删除子形态「${v.name}」`}
+                                  >
+                                    <Trash2 className="h-3 w-3" />
                                   </button>
                                 </div>
                               </div>
@@ -1773,11 +2180,13 @@ export function AssetsPage() {
           }
           parentId={createParentId}
           defaultName={createDefaultName}
+          defaultPrompt={createDefaultPrompt}
           defaultRoleType={createDefaultRoleType}
           episodes={episodes}
           defaultEpisodeTags={createDefaultEpTags}
           defaultResolution={project?.image_resolution || '2K'}
           assets={assets}
+          onAssetsChanged={loadData}
           onSuccess={async () => {
             if (createParentId) {
               setExpandedParents((prev) => ({ ...prev, [createParentId]: true }))
@@ -1866,6 +2275,7 @@ export function AssetsPage() {
                 onChange={(e) => {
                   const nextKey = e.target.value
                   setBatchModelId(nextKey)
+                  setLastImageModelKey(nextKey)
                   const m = imageCatalog.find((x) => x.key === nextKey)
                   if (m && m.resolutions.length > 0 && !m.resolutions.includes(batchRes)) {
                     setBatchRes(m.resolutions[0])
@@ -2157,6 +2567,7 @@ export function AssetsPage() {
                     onChange={(e) => {
                       const nextKey = e.target.value
                       setWashModelId(nextKey)
+                      setLastImageModelKey(nextKey)
                       const found = imageCatalog.find((x) => x.key === nextKey)
                       if (found && found.resolutions.length > 0 && !found.resolutions.includes(washRes)) {
                         setWashRes(found.resolutions[0])
@@ -2348,7 +2759,7 @@ export function AssetsPage() {
         )}
       </Modal>
 
-      {/* Asset Image Editor & One-Click Small Head Masking */}
+      {/* Asset Image Editor & One-Click Small Head Masking & AI Redraw */}
       {selectedAsset?.image_url && (
         <AssetImageEditorModal
           open={editorOpen}
@@ -2361,6 +2772,18 @@ export function AssetsPage() {
           isCharacter={selectedAsset.category === 'character'}
           autoMaskOnOpen={editorAutoMask}
           onNotify={notify}
+          projectId={projectId}
+          asset={selectedAsset}
+          assets={assets}
+          imageCatalog={imageCatalog}
+          defaultModelKey={detailModelId}
+          defaultRes={detailRes}
+          defaultRatio={detailRatio}
+          defaultQuality={detailQuality}
+          onRegenerateSubmitted={async () => {
+            await refreshTasks()
+            await loadData()
+          }}
           onSave={async (file, versionLabel) => {
             if (!projectId) return
             await api.uploadAssetImage(projectId, selectedAsset.id, file, versionLabel)
@@ -2525,6 +2948,96 @@ export function AssetsPage() {
           />
         </div>
       </Modal>
+
+      {hoverRefPreview &&
+        createPortal(
+          <div
+            style={{
+              top: hoverRefPreview.top,
+              left: hoverRefPreview.left,
+              backgroundColor: 'var(--bg-elevated)',
+              boxShadow: 'var(--shadow-modal)',
+            }}
+            className="pointer-events-none fixed z-[140] w-[304px] overflow-hidden rounded-2xl border border-[var(--hairline)] p-2.5"
+          >
+            <img
+              src={hoverRefPreview.src}
+              alt={hoverRefPreview.name}
+              className="h-52 w-full rounded-xl bg-black/15 object-contain"
+            />
+            <div className="mt-2 truncate px-1 text-xs font-medium text-[var(--text-primary)]">
+              {hoverRefPreview.name}
+            </div>
+          </div>,
+          document.body,
+        )}
+    </>
+  )
+
+  if (isModalMode) {
+    return createPortal(
+      <div
+        className="fixed inset-0 z-40 flex items-center justify-center p-4"
+        style={{ backgroundColor: 'rgba(15, 23, 42, 0.56)' }}
+        onMouseDown={(e) => {
+          if (
+            e.button === 0 &&
+            e.target === e.currentTarget &&
+            !editorOpen &&
+            !showWashModal &&
+            !showCreateModal &&
+            !voiceAsset &&
+            !inspectingVersion &&
+            !lightbox &&
+            !renamingAsset &&
+            !editingEpAsset
+          ) {
+            handleCloseModal()
+          }
+        }}
+      >
+        <div
+          className="flex h-[94vh] w-[96vw] max-w-[1520px] flex-col overflow-hidden rounded-3xl border border-[var(--hairline)]"
+          style={{
+            backgroundColor: 'var(--bg-canvas)',
+            boxShadow: 'var(--shadow-modal)',
+          }}
+        >
+          {innerContent}
+        </div>
+      </div>,
+      document.body,
+    )
+  }
+
+  return (
+    <AppLayout
+      project={project}
+      backTo={selectedAsset ? undefined : `/projects/${projectId}/script`}
+      backLabel={selectedAsset ? undefined : '剧本'}
+      onRatioChange={async (ratio) => {
+        if (!projectId) return
+        const p = await api.updateProject(projectId, { video_ratio: ratio })
+        setProject(p)
+      }}
+      topRight={
+        !selectedAsset && (
+          <div className="flex items-center gap-2">
+            <button onClick={handleDownloadZip} className="studio-btn text-xs">
+              <Download className="h-3.5 w-3.5" /> 打包下载
+            </button>
+            <button
+              onClick={openBatchModal}
+              disabled={batchEligibleAssets.length === 0}
+              className="studio-btn-primary text-xs"
+            >
+              <Sparkles className="h-3.5 w-3.5" /> 批量生图 ({pendingCount})
+            </button>
+          </div>
+        )
+      }
+    >
+      {innerContent}
     </AppLayout>
   )
 }

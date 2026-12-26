@@ -21,6 +21,9 @@ class CustomExportRequest(BaseModel):
     include_script_table: bool = True
     include_audio: bool = True
     target_dir: str | None = None
+    skip_zip: bool = False
+    zip_only: bool = False
+    target_zip_path: str | None = None
 
 
 def _resolve_export_items(conn, project_id: str, episode_id: str, selected: list[CustomExportItem]):
@@ -90,6 +93,7 @@ def _resolve_export_items(conn, project_id: str, episode_id: str, selected: list
 @router.post("/package")
 def export_episode_package(project_id: str, episode_id: str, body: CustomExportRequest):
     with db_session() as conn:
+        proj = conn.execute("SELECT name FROM projects WHERE id = ?", (project_id,)).fetchone()
         ep = conn.execute(
             "SELECT * FROM episodes WHERE id = ? AND project_id = ?",
             (episode_id, project_id),
@@ -107,6 +111,10 @@ def export_episode_package(project_id: str, episode_id: str, body: CustomExportR
         include_script_table=body.include_script_table,
         include_audio=body.include_audio,
         target_dir=body.target_dir,
+        skip_zip=body.skip_zip,
+        project_name=proj["name"] if proj else "",
+        zip_only=body.zip_only,
+        target_zip_path=body.target_zip_path,
     )
 
 

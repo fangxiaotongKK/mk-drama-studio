@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import base64
 import io
 import json
 import os
@@ -20,6 +21,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter
+from pydantic import BaseModel
 
 from ..config import subprocess_no_window_kwargs
 
@@ -499,3 +501,179 @@ async def restart_server():
         close_fds=True,
     )
     return {"ok": True, "message": "正在静默重启本地服务..."}
+
+
+class PickFolderBody(BaseModel):
+    title: str = "选择导出文件夹"
+    initial_dir: str = ""
+
+
+class PickSaveFileBody(BaseModel):
+    title: str = "另存为 ZIP 压缩包"
+    default_name: str = "export.zip"
+    initial_dir: str = ""
+    filter_spec: str = "ZIP 压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*"
+
+
+class OpenFolderBody(BaseModel):
+    path: str
+
+
+def _pick_folder_dialog_sync(title: str, initial_dir: str) -> str:
+    if os.name != "nt":
+        return ""
+    cs_source = """
+using System;
+using System.Runtime.InteropServices;
+
+public static class ModernFolderPicker {
+    [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    private class FileOpenDialog {}
+
+    [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileOpenDialog {
+        [PreserveSig] int Show(IntPtr parent);
+        void SetFileTypes(); void SetFileTypeIndex(); void GetFileTypeIndex();
+        void Advise(); void Unadvise();
+        void SetOptions(uint fos);
+        void GetOptions(out uint pfos);
+        void SetDefaultFolder(IShellItem psi);
+        void SetFolder(IShellItem psi);
+        void GetFolder(out IShellItem ppsi);
+        void GetCurrentSelection(out IShellItem ppsi);
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+        void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+        void GetResult(out IShellItem ppsi);
+    }
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem {
+        void BindToHandler(); void GetParent();
+        void GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
+        void GetAttributes(); void Compare();
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHCreateItemFromParsingName(string path, IntPtr pbc, ref Guid riid, out IShellItem ppv);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    public static string Pick(string title, string initialDir) {
+        var dlg = (IFileOpenDialog)new FileOpenDialog();
+        uint opts;
+        dlg.GetOptions(out opts);
+        dlg.SetOptions(opts | 0x20 | 0x40);
+        if (!string.IsNullOrEmpty(title)) dlg.SetTitle(title);
+        if (!string.IsNullOrEmpty(initialDir) && System.IO.Directory.Exists(initialDir)) {
+            Guid iid = typeof(IShellItem).GUID;
+            IShellItem folder;
+            if (SHCreateItemFromParsingName(initialDir, IntPtr.Zero, ref iid, out folder) == 0 && folder != null) {
+                dlg.SetFolder(folder);
+            }
+        }
+        int hr = dlg.Show(GetForegroundWindow());
+        if (hr != 0) return "";
+        IShellItem item;
+        dlg.GetResult(out item);
+        string path;
+        item.GetDisplayName(0x80058000, out path);
+        return path ?? "";
+    }
+}
+"""
+    safe_title = (title or "选择导出文件夹").replace("'", "''")
+    safe_init = (initial_dir or "").replace("'", "''")
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+        f"Add-Type -TypeDefinition @'\n{cs_source}\n'@\n"
+        f"$p = [ModernFolderPicker]::Pick('{safe_title}', '{safe_init}')\n"
+        "if ($p) { Write-Output $p }\n"
+    )
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    res = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-STA", "-EncodedCommand", encoded],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        timeout=300,
+        **subprocess_no_window_kwargs(),
+    )
+    return (res.stdout or "").strip()
+
+
+@router.post("/pick-folder")
+async def pick_folder(body: PickFolderBody):
+    picked = await asyncio.to_thread(_pick_folder_dialog_sync, body.title, body.initial_dir)
+    return {"path": picked, "cancelled": not bool(picked)}
+
+
+def _pick_save_file_dialog_sync(
+    title: str, default_name: str, initial_dir: str, filter_spec: str
+) -> str:
+    if os.name != "nt":
+        return ""
+    safe_title = (title or "另存为").replace("'", "''")
+    safe_name = (default_name or "export.zip").replace("'", "''")
+    safe_init = (initial_dir or "").replace("'", "''")
+    safe_filter = (filter_spec or "ZIP 压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*").replace("'", "''")
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+        "Add-Type -AssemblyName System.Windows.Forms\n"
+        "$dlg = New-Object System.Windows.Forms.SaveFileDialog\n"
+        f"$dlg.Title = '{safe_title}'\n"
+        f"$dlg.FileName = '{safe_name}'\n"
+        f"$dlg.Filter = '{safe_filter}'\n"
+        "$dlg.OverwritePrompt = $true\n"
+        "$dlg.AddExtension = $true\n"
+        f"if ('{safe_init}' -and (Test-Path -LiteralPath '{safe_init}')) {{ $dlg.InitialDirectory = '{safe_init}' }}\n"
+        "$owner = New-Object System.Windows.Forms.Form\n"
+        "$owner.TopMost = $true\n"
+        "$owner.StartPosition = 'Manual'\n"
+        "$owner.Location = New-Object System.Drawing.Point(-32000, -32000)\n"
+        "$owner.ShowInTaskbar = $false\n"
+        "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }\n"
+        "$owner.Dispose()\n"
+    )
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    res = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-STA", "-EncodedCommand", encoded],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        timeout=300,
+        **subprocess_no_window_kwargs(),
+    )
+    return (res.stdout or "").strip()
+
+
+@router.post("/pick-save-file")
+async def pick_save_file(body: PickSaveFileBody):
+    picked = await asyncio.to_thread(
+        _pick_save_file_dialog_sync,
+        body.title,
+        body.default_name,
+        body.initial_dir,
+        body.filter_spec,
+    )
+    return {"path": picked, "cancelled": not bool(picked)}
+
+
+@router.post("/open-folder")
+async def open_folder(body: OpenFolderBody):
+    p = Path(body.path.strip())
+    if not p.exists():
+        return {"ok": False, "message": "文件夹不存在"}
+    if os.name == "nt":
+        subprocess.Popen(
+            ["explorer.exe", str(p)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    return {"ok": True}

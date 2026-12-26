@@ -1,4 +1,16 @@
-import { ImageIcon, RotateCcw, Search, Trash2, Volume2, X } from 'lucide-react'
+import {
+  ArrowRight,
+  ChevronLeft,
+  ImageIcon,
+  Redo2,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Trash2,
+  Undo2,
+  Volume2,
+  X,
+} from 'lucide-react'
 import React, {
   forwardRef,
   useCallback,
@@ -10,6 +22,7 @@ import React, {
 } from 'react'
 import { createPortal } from 'react-dom'
 import type { Asset } from '../types'
+import { getCharacterBaseName } from '../utils/assetDisplay'
 
 export interface RichPromptEditorHandle {
   insertAsset: (asset: Asset) => void
@@ -22,6 +35,7 @@ interface RichPromptEditorProps {
   onChange: (nextValue: string, referencedAssetIds: string[]) => void
   assets: Asset[]
   mentionAssets?: Asset[]
+  episodeAssets?: Asset[]
   showSyncedVoices?: boolean
   excludedVoiceAssetIds?: string[]
   onExcludedVoiceAssetIdsChange?: (ids: string[]) => void
@@ -41,6 +55,15 @@ const CAT_LABEL: Record<string, string> = {
   audio: '音频',
   undefined: '未定义',
 }
+
+const REPLACE_PARTITIONS: Array<{ key: string; label: string }> = [
+  { key: 'character', label: '人物' },
+  { key: 'scene', label: '场景' },
+  { key: 'prop', label: '道具' },
+  { key: 'material', label: '截帧' },
+  { key: 'audio', label: '音频' },
+  { key: 'undefined', label: '未定义' },
+]
 
 export function extractAssetIdsFromPrompt(text: string): string[] {
   const ids: string[] = []
@@ -75,9 +98,10 @@ function populateChipInner(
   span.innerHTML = ''
 
   const isAudioAsset = asset?.category === 'audio'
+  span.title = `点击更改${CAT_LABEL[asset?.category || ''] || '资产'}：${displayName}`
   span.className = isAudioAsset
-    ? 'asset-chip inline-flex items-center gap-1.5 align-middle mx-0.5 my-0.5 rounded-lg bg-emerald-500/15 pl-1.5 pr-1 py-0.5 text-[12px] font-medium text-emerald-700 dark:text-emerald-300 select-none cursor-pointer transition'
-    : 'asset-chip inline-flex items-center gap-1.5 align-middle mx-0.5 my-0.5 rounded-lg bg-[var(--accent-soft)] pl-1 pr-1 py-0.5 text-[12px] font-medium text-[var(--accent-text)] select-none cursor-pointer transition'
+    ? 'asset-chip inline-flex items-center gap-1 align-middle mx-0.5 my-0.5 rounded-lg bg-emerald-500/15 pl-1 pr-1 py-0.5 text-[12px] font-medium text-emerald-700 dark:text-emerald-300 hover:ring-1 hover:ring-emerald-500/40 select-none cursor-pointer transition'
+    : 'asset-chip inline-flex items-center gap-1 align-middle mx-0.5 my-0.5 rounded-lg bg-[var(--accent-soft)] pl-1 pr-1 py-0.5 text-[12px] font-medium text-[var(--accent-text)] hover:ring-1 hover:ring-[var(--accent)]/40 select-none cursor-pointer transition'
 
   if (isAudioAsset && asset?.voice_config?.sample_audio_url) {
     const audioBtn = document.createElement('button')
@@ -88,19 +112,38 @@ function populateChipInner(
     audioBtn.textContent = '🔊'
     audioBtn.title = `独立音频参考（点击试听）：${displayName}`
     span.appendChild(audioBtn)
-  } else if (asset?.image_url) {
+  }
+
+  // Clickable [Thumbnail + Name] zone: hovering reveals a compact white-pill "更改" tag at the right edge (zero layout shift)
+  const mainZone = document.createElement('span')
+  mainZone.className = 'group/chipname inline-flex items-center gap-1.5 min-w-0'
+
+  if (!isAudioAsset && asset?.image_url) {
     const img = document.createElement('img')
     img.src = asset.image_url
     img.alt = displayName
     img.draggable = false
     img.className = 'h-5 w-5 rounded object-cover shrink-0 pointer-events-none'
-    span.appendChild(img)
+    mainZone.appendChild(img)
   }
 
+  const labelWrap = document.createElement('span')
+  labelWrap.className = 'relative inline-flex items-center max-w-[140px] min-w-[36px]'
+
   const label = document.createElement('span')
-  label.className = 'max-w-[140px] truncate pointer-events-none'
+  label.className = 'truncate pointer-events-none'
   label.textContent = `@${displayName}`
-  span.appendChild(label)
+  labelWrap.appendChild(label)
+
+  const changeOverlay = document.createElement('span')
+  changeOverlay.className = isAudioAsset
+    ? 'pointer-events-none absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center rounded-md bg-[var(--bg-surface)] px-1.5 py-[1px] text-[10.5px] font-semibold leading-tight text-emerald-700 dark:text-emerald-300 shadow-sm ring-1 ring-emerald-500/40 opacity-0 transition-opacity duration-100 group-hover/chipname:opacity-100'
+    : 'pointer-events-none absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center rounded-md bg-[var(--bg-surface)] px-1.5 py-[1px] text-[10.5px] font-semibold leading-tight text-[var(--accent-text)] shadow-sm ring-1 ring-[var(--accent)]/40 opacity-0 transition-opacity duration-100 group-hover/chipname:opacity-100'
+  changeOverlay.textContent = '更改'
+  labelWrap.appendChild(changeOverlay)
+
+  mainZone.appendChild(labelWrap)
+  span.appendChild(mainZone)
 
   if (showVoiceFeature && asset?.category === 'character' && asset.voice_config?.sample_audio_url) {
     const voiceBtn = document.createElement('button')
@@ -214,6 +257,7 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
       onChange,
       assets,
       mentionAssets,
+      episodeAssets,
       showSyncedVoices = true,
       excludedVoiceAssetIds,
       onExcludedVoiceAssetIdsChange,
@@ -228,6 +272,58 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
     const voicePopoverRef = useRef<HTMLDivElement | null>(null)
     const lastValueRef = useRef<string>('')
     const savedRangeRef = useRef<Range | null>(null)
+
+    // Full Undo / Redo stack (works reliably across typing, paste, chip insert/delete, and single/batch chip replacement)
+    const historyRef = useRef<string[]>([value])
+    const historyIndexRef = useRef<number>(0)
+    const lastHistoryPushRef = useRef<{ time: number; source: 'typing' | 'action' }>({
+      time: 0,
+      source: 'action',
+    })
+    const [historyMeta, setHistoryMeta] = useState<{ canUndo: boolean; canRedo: boolean }>({
+      canUndo: false,
+      canRedo: false,
+    })
+
+    const syncHistoryMeta = useCallback(() => {
+      setHistoryMeta({
+        canUndo: historyIndexRef.current > 0,
+        canRedo: historyIndexRef.current < historyRef.current.length - 1,
+      })
+    }, [])
+
+    const recordHistory = useCallback(
+      (nextVal: string, source: 'typing' | 'action') => {
+        const stack = historyRef.current
+        const idx = historyIndexRef.current
+        const currentVal = stack[idx]
+        if (nextVal === currentVal) return
+
+        const now = Date.now()
+        const isCoalesceableTyping =
+          source === 'typing' &&
+          lastHistoryPushRef.current.source === 'typing' &&
+          idx === stack.length - 1 &&
+          idx > 0 &&
+          now - lastHistoryPushRef.current.time < 650 &&
+          Math.abs(nextVal.length - (currentVal?.length || 0)) <= 20
+
+        if (isCoalesceableTyping) {
+          stack[idx] = nextVal
+        } else {
+          const truncated = stack.slice(0, idx + 1)
+          truncated.push(nextVal)
+          if (truncated.length > 100) {
+            truncated.shift()
+          }
+          historyRef.current = truncated
+          historyIndexRef.current = truncated.length - 1
+        }
+        lastHistoryPushRef.current = { time: now, source }
+        syncHistoryMeta()
+      },
+      [syncHistoryMeta],
+    )
 
     const [internalExcludedVoices, setInternalExcludedVoices] = useState<string[]>([])
     const effectiveExcludedVoices = excludedVoiceAssetIds ?? internalExcludedVoices
@@ -269,6 +365,23 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
       left: number
     } | null>(null)
 
+    // Inline chip replacement popover (click any @chip -> pick same-category asset -> choose single vs all)
+    const [replacePopover, setReplacePopover] = useState<{
+      chipEl: HTMLSpanElement
+      assetId: string
+      assetName: string
+      category: string
+      occurrenceCount: number
+      top: number
+      left: number
+    } | null>(null)
+    const [replaceScope, setReplaceScope] = useState<'episode' | 'all'>('episode')
+    const [replaceCategory, setReplaceCategory] = useState<string>('character')
+    const [replaceSearch, setReplaceSearch] = useState('')
+    const [pendingReplaceTarget, setPendingReplaceTarget] = useState<Asset | null>(null)
+    const replacePopoverRef = useRef<HTMLDivElement | null>(null)
+    const replaceSearchInputRef = useRef<HTMLInputElement | null>(null)
+
     const assetMap = useMemo(() => {
       const m = new Map<string, Asset>()
       for (const a of assets) m.set(a.id, a)
@@ -281,9 +394,16 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
       if (!el) return
       if (value !== lastValueRef.current || el.childNodes.length === 0) {
         renderValueIntoEditor(el, value, assetMap, showSyncedVoices, excludedVoiceSet)
+        if (value !== lastValueRef.current) {
+          // External prop switch (e.g. switched shot/asset): reset undo history to the new baseline
+          historyRef.current = [value]
+          historyIndexRef.current = 0
+          lastHistoryPushRef.current = { time: Date.now(), source: 'action' }
+          syncHistoryMeta()
+        }
         lastValueRef.current = value
       }
-    }, [value, assetMap, showSyncedVoices, excludedVoiceSet])
+    }, [value, assetMap, showSyncedVoices, excludedVoiceSet, syncHistoryMeta])
 
     // Live-sync existing chip thumbnails, names & voice badges whenever assets/exclusions update
     useEffect(() => {
@@ -337,13 +457,81 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
       return () => window.removeEventListener('mousedown', onDown)
     }, [mentionOpen])
 
-    const emitChange = useCallback(() => {
-      const el = editorRef.current
-      if (!el) return
-      const next = serializeNodes(el)
-      lastValueRef.current = next
-      onChange(next, extractAssetIdsFromPrompt(next))
-    }, [onChange])
+    // Close chip replacement popover on outside click or Esc
+    useEffect(() => {
+      if (!replacePopover) return
+      const onDown = (e: MouseEvent) => {
+        const target = e.target as Node | null
+        if (replacePopoverRef.current?.contains(target)) return
+        setReplacePopover(null)
+        setPendingReplaceTarget(null)
+        setReplaceSearch('')
+      }
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          if (pendingReplaceTarget) {
+            setPendingReplaceTarget(null)
+          } else {
+            setReplacePopover(null)
+            setReplaceSearch('')
+          }
+        }
+      }
+      window.addEventListener('mousedown', onDown)
+      window.addEventListener('keydown', onKey)
+      return () => {
+        window.removeEventListener('mousedown', onDown)
+        window.removeEventListener('keydown', onKey)
+      }
+    }, [replacePopover, pendingReplaceTarget])
+
+    const emitChange = useCallback(
+      (source: 'typing' | 'action' = 'action') => {
+        const el = editorRef.current
+        if (!el) return
+        const next = serializeNodes(el)
+        recordHistory(next, source)
+        lastValueRef.current = next
+        onChange(next, extractAssetIdsFromPrompt(next))
+      },
+      [onChange, recordHistory],
+    )
+
+    const applyHistoryAt = useCallback(
+      (targetIdx: number) => {
+        const el = editorRef.current
+        const stack = historyRef.current
+        if (!el || targetIdx < 0 || targetIdx >= stack.length) return
+        const prevScrollTop = el.scrollTop
+        const targetVal = stack[targetIdx]
+        historyIndexRef.current = targetIdx
+        lastHistoryPushRef.current = { time: Date.now(), source: 'action' }
+        renderValueIntoEditor(el, targetVal, assetMap, showSyncedVoices, excludedVoiceSet)
+        el.scrollTop = prevScrollTop
+        el.focus({ preventScroll: true })
+        lastValueRef.current = targetVal
+        setReplacePopover(null)
+        setPendingReplaceTarget(null)
+        setMentionOpen(false)
+        setVoicePopover(null)
+        syncHistoryMeta()
+        onChange(targetVal, extractAssetIdsFromPrompt(targetVal))
+      },
+      [assetMap, showSyncedVoices, excludedVoiceSet, onChange, syncHistoryMeta],
+    )
+
+    const handleUndo = useCallback(() => {
+      if (historyIndexRef.current > 0) {
+        applyHistoryAt(historyIndexRef.current - 1)
+      }
+    }, [applyHistoryAt])
+
+    const handleRedo = useCallback(() => {
+      if (historyIndexRef.current < historyRef.current.length - 1) {
+        applyHistoryAt(historyIndexRef.current + 1)
+      }
+    }, [applyHistoryAt])
 
     const saveSelection = () => {
       const sel = window.getSelection()
@@ -593,6 +781,19 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
     }
 
     const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const keyLow = e.key.toLowerCase()
+        if (keyLow === 'z' && !e.shiftKey) {
+          e.preventDefault()
+          handleUndo()
+          return
+        }
+        if ((keyLow === 'z' && e.shiftKey) || keyLow === 'y') {
+          e.preventDefault()
+          handleRedo()
+          return
+        }
+      }
       if (mentionOpen && filteredAssets.length > 0) {
         if (e.key === 'ArrowDown') {
           e.preventDefault()
@@ -632,7 +833,8 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
           chip.remove()
           setHoverPreview(null)
           setVoicePopover(null)
-          emitChange()
+          emitChange('action')
+          editorRef.current?.focus({ preventScroll: true })
         }
         return
       }
@@ -640,6 +842,8 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
         e.preventDefault()
         e.stopPropagation()
         setHoverPreview(null)
+        setReplacePopover(null)
+        setPendingReplaceTarget(null)
         const aid = target.dataset.voiceChip
         if (voicePopover?.assetId === aid) {
           setVoicePopover(null)
@@ -658,11 +862,66 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
         setVoicePopover({ assetId: aid, top, left })
         return
       }
+      const clickedChip = target.closest('[data-asset-id]') as HTMLSpanElement | null
+      if (clickedChip && editorRef.current?.contains(clickedChip)) {
+        e.preventDefault()
+        e.stopPropagation()
+        setHoverPreview(null)
+        setVoicePopover(null)
+        setMentionOpen(false)
+        const aid = clickedChip.dataset.assetId || ''
+        const aname = clickedChip.dataset.assetName || ''
+        const matched = assetMap.get(aid)
+        let cat = matched?.category || ''
+        if (!cat) {
+          if (/^(?:人物|角色|群像)[_\-\s·]/.test(aname)) cat = 'character'
+          else if (/^场景[_\-\s·]/.test(aname)) cat = 'scene'
+          else if (/^道具[_\-\s·]/.test(aname)) cat = 'prop'
+          else if (/^音频[_\-\s·]/.test(aname)) cat = 'audio'
+          else cat = 'character'
+        }
+        const allMatchingChips = editorRef.current.querySelectorAll<HTMLSpanElement>(
+          '[data-asset-id]',
+        )
+        let count = 0
+        allMatchingChips.forEach((c) => {
+          if (c.dataset.assetId === aid) count += 1
+        })
+        const rect = clickedChip.getBoundingClientRect()
+        const popW = 352
+        const popH = 415
+        const vw = window.innerWidth
+        const vh = window.innerHeight
+        const left = Math.max(12, Math.min(vw - popW - 12, rect.left))
+        const spaceBelow = vh - rect.bottom - 12
+        const top =
+          spaceBelow >= popH
+            ? rect.bottom + 6
+            : Math.max(12, Math.min(vh - popH - 12, rect.top - popH - 6))
+        setReplaceScope(episodeAssets ? 'episode' : 'all')
+        setReplaceCategory(cat)
+        setReplaceSearch('')
+        setPendingReplaceTarget(null)
+        setReplacePopover({
+          chipEl: clickedChip,
+          assetId: aid,
+          assetName: matched?.name || aname,
+          category: cat,
+          occurrenceCount: Math.max(1, count),
+          top,
+          left,
+        })
+        return
+      }
       saveSelection()
       checkMentionTrigger()
     }
 
     const handleMouseOver = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (replacePopover) {
+        setHoverPreview(null)
+        return
+      }
       const target = e.target as HTMLElement
       if (target?.dataset?.removeChip === '1' || target?.dataset?.voiceChip) {
         setHoverPreview(null)
@@ -692,6 +951,100 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
     const activePopoverAsset = voicePopover ? assetMap.get(voicePopover.assetId) || null : null
     const isPopoverVoiceExcluded = voicePopover ? excludedVoiceSet.has(voicePopover.assetId) : false
 
+    const replacePool = useMemo(() => {
+      if (!replacePopover) return []
+      return episodeAssets && replaceScope === 'episode' ? episodeAssets : assets
+    }, [replacePopover, episodeAssets, replaceScope, assets])
+
+    const replaceCategoryCounts = useMemo(() => {
+      const counts: Record<string, number> = {
+        character: 0,
+        scene: 0,
+        prop: 0,
+        material: 0,
+        audio: 0,
+        undefined: 0,
+      }
+      for (const a of replacePool) {
+        if (a.category in counts) counts[a.category] += 1
+      }
+      return counts
+    }, [replacePool])
+
+    const replaceCandidates = useMemo(() => {
+      if (!replacePopover) return []
+      const sameCat = replacePool.filter((a) => a.category === replaceCategory)
+      const q = replaceSearch.trim().toLowerCase()
+      const filtered = q ? sameCat.filter((a) => a.name.toLowerCase().includes(q)) : sameCat
+      const curAsset = assetMap.get(replacePopover.assetId)
+      const curBaseKey =
+        replaceCategory === 'character'
+          ? getCharacterBaseName(curAsset?.name || replacePopover.assetName)
+          : ''
+      const curRootId = curAsset ? curAsset.parent_id || curAsset.id : ''
+      return [...filtered].sort((a, b) => {
+        // Prioritize same-character outfits / parent-child variants first for characters
+        if (replaceCategory === 'character' && curBaseKey) {
+          const sameCharA =
+            (curRootId && (a.parent_id || a.id) === curRootId) ||
+            getCharacterBaseName(a.name) === curBaseKey
+              ? 0
+              : 1
+          const sameCharB =
+            (curRootId && (b.parent_id || b.id) === curRootId) ||
+            getCharacterBaseName(b.name) === curBaseKey
+              ? 0
+              : 1
+          if (sameCharA !== sameCharB) return sameCharA - sameCharB
+        }
+        const hasA = a.image_url || a.category === 'audio' ? 0 : 1
+        const hasB = b.image_url || b.category === 'audio' ? 0 : 1
+        if (hasA !== hasB) return hasA - hasB
+        // Always sort newest at the top (created_at / updated_at descending)
+        const timeA = a.created_at || a.updated_at || ''
+        const timeB = b.created_at || b.updated_at || ''
+        if (timeA !== timeB) return timeB.localeCompare(timeA)
+        return a.name.localeCompare(b.name, 'zh-CN')
+      })
+    }, [replacePopover, replacePool, replaceCategory, replaceSearch, assetMap])
+
+    const applyChipReplacement = useCallback(
+      (targetAsset: Asset, replaceAll: boolean) => {
+        const el = editorRef.current
+        if (!el || !replacePopover) return
+        if (replaceAll) {
+          const chips = el.querySelectorAll<HTMLSpanElement>('[data-asset-id]')
+          chips.forEach((chip) => {
+            if (chip.dataset.assetId === replacePopover.assetId) {
+              populateChipInner(
+                chip,
+                targetAsset.id,
+                targetAsset.name,
+                targetAsset,
+                showSyncedVoices,
+                excludedVoiceSet.has(targetAsset.id),
+              )
+            }
+          })
+        } else if (el.contains(replacePopover.chipEl)) {
+          populateChipInner(
+            replacePopover.chipEl,
+            targetAsset.id,
+            targetAsset.name,
+            targetAsset,
+            showSyncedVoices,
+            excludedVoiceSet.has(targetAsset.id),
+          )
+        }
+        setReplacePopover(null)
+        setPendingReplaceTarget(null)
+        setReplaceSearch('')
+        emitChange('action')
+        el.focus({ preventScroll: true })
+      },
+      [replacePopover, showSyncedVoices, excludedVoiceSet, emitChange],
+    )
+
     const handleToggleVoiceExcluded = (assetId: string, exclude: boolean) => {
       if (exclude) {
         if (!excludedVoiceSet.has(assetId)) {
@@ -716,7 +1069,7 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
           suppressContentEditableWarning
           onInput={() => {
             saveSelection()
-            emitChange()
+            emitChange('typing')
             checkMentionTrigger()
           }}
           onKeyUp={() => {
@@ -742,8 +1095,28 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
           className={`studio-input flex-1 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[13px] leading-8 empty:before:content-[attr(data-placeholder)] empty:before:text-[var(--text-muted)] ${editorClassName || 'min-h-[260px]'}`}
         />
 
-        {/* Minimal Word Count Only (No Bottom Reminder Clutter) */}
-        <div className="mt-1.5 flex justify-end text-[11px] text-[var(--text-muted)]">
+        {/* Subtle Footer: Undo/Redo Buttons + Word Count */}
+        <div className="mt-1.5 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={!historyMeta.canUndo}
+              title="撤销 (Ctrl+Z)"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none transition cursor-pointer"
+            >
+              <Undo2 className="h-3 w-3" /> 撤销
+            </button>
+            <button
+              type="button"
+              onClick={handleRedo}
+              disabled={!historyMeta.canRedo}
+              title="重做 (Ctrl+Y / Ctrl+Shift+Z)"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none transition cursor-pointer"
+            >
+              <Redo2 className="h-3 w-3" /> 重做
+            </button>
+          </div>
           <span>{value.replace(TOKEN_RE, '').length} 字</span>
         </div>
 
@@ -830,7 +1203,7 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
           )}
 
         {/* Floating Lossless Hover Preview Card (Auto-positioned above/below chip, never obstructing ×) */}
-        {hoverPreview && hoverPreview.asset.image_url && (
+        {hoverPreview && hoverPreview.asset.image_url && !replacePopover && (
           <div
             style={{
               top: hoverPreview.top,
@@ -845,16 +1218,293 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
               alt={hoverPreview.asset.name}
               className="h-32 w-full rounded-xl bg-black/20 object-contain"
             />
-            <div className="mt-1.5 flex items-center justify-between px-1 text-[11px]">
+            <div className="mt-1.5 flex items-center justify-between gap-1 px-1 text-[11px]">
               <span className="truncate font-medium text-[var(--text-primary)]">
                 {hoverPreview.asset.name}
               </span>
-              <span className="pill-badge text-[10px]">
+              <span className="pill-badge shrink-0 text-[10px]">
                 {CAT_LABEL[hoverPreview.asset.category] || '资产'}
               </span>
             </div>
           </div>
         )}
+
+        {/* Inline @Chip Replacement Picker Popover (Portal to body, never clipped) */}
+        {replacePopover &&
+          createPortal(
+            <div
+              ref={replacePopoverRef}
+              style={{
+                top: replacePopover.top,
+                left: replacePopover.left,
+                backgroundColor: 'var(--bg-elevated)',
+                boxShadow: 'var(--shadow-modal)',
+              }}
+              className="fixed z-[125] w-[352px] overflow-hidden rounded-2xl border border-[var(--hairline)] backdrop-blur-xl"
+            >
+              {pendingReplaceTarget ? (
+                <div className="p-4 space-y-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPendingReplaceTarget(null)}
+                      className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" /> 重选
+                    </button>
+                    <span className="text-xs font-semibold text-[var(--text-primary)]">
+                      选择替换范围
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReplacePopover(null)
+                        setPendingReplaceTarget(null)
+                        setReplaceSearch('')
+                      }}
+                      className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Old -> New Visual Comparison */}
+                  <div className="card-subtle flex items-center gap-2 p-2.5">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      {assetMap.get(replacePopover.assetId)?.image_url ? (
+                        <img
+                          src={assetMap.get(replacePopover.assetId)!.image_url!}
+                          alt={replacePopover.assetName}
+                          className="h-9 w-9 shrink-0 rounded-lg object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-media)]">
+                          <ImageIcon className="h-4 w-4 text-[var(--text-muted)]" />
+                        </div>
+                      )}
+                      <span className="truncate text-[11px] text-[var(--text-secondary)]">
+                        {replacePopover.assetName}
+                      </span>
+                    </div>
+                    <ArrowRight className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      {pendingReplaceTarget.image_url ? (
+                        <img
+                          src={pendingReplaceTarget.image_url}
+                          alt={pendingReplaceTarget.name}
+                          className="h-9 w-9 shrink-0 rounded-lg object-cover ring-1 ring-[var(--accent)]/40"
+                        />
+                      ) : (
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-media)]">
+                          <ImageIcon className="h-4 w-4 text-[var(--text-muted)]" />
+                        </div>
+                      )}
+                      <span className="truncate text-[11px] font-semibold text-[var(--text-primary)]">
+                        {pendingReplaceTarget.name}
+                      </span>
+                    </div>
+                  </div>
+
+                  <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                    当前提示词中共有{' '}
+                    <strong className="font-mono text-[var(--accent-text)]">
+                      {replacePopover.occurrenceCount}
+                    </strong>{' '}
+                    处引用了原{CAT_LABEL[replacePopover.category] || '资产'}，请选择替换方式：
+                  </p>
+
+                  <div className="grid grid-cols-2 gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => applyChipReplacement(pendingReplaceTarget, false)}
+                      className="studio-btn justify-center py-2 text-xs font-medium cursor-pointer"
+                    >
+                      只替换这一个
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyChipReplacement(pendingReplaceTarget, true)}
+                      className="studio-btn-primary justify-center py-2 text-xs font-semibold cursor-pointer"
+                    >
+                      全部替换 ({replacePopover.occurrenceCount} 处)
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="border-b border-[var(--hairline)] px-3 py-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                        <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                          更换{CAT_LABEL[replacePopover.category] || '资产'}
+                        </span>
+                        <span className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] shrink-0">
+                          共 {replacePopover.occurrenceCount} 处
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {episodeAssets && (
+                          <div className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[10px]">
+                            <button
+                              type="button"
+                              onClick={() => setReplaceScope('episode')}
+                              className={`rounded-md px-1.5 py-0.5 font-medium transition cursor-pointer ${
+                                replaceScope === 'episode'
+                                  ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
+                                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              本集
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setReplaceScope('all')}
+                              className={`rounded-md px-1.5 py-0.5 font-medium transition cursor-pointer ${
+                                replaceScope === 'all'
+                                  ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
+                                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              全部
+                            </button>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReplacePopover(null)
+                            setReplaceSearch('')
+                          }}
+                          className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 6 Category Partition Tabs (defaults to clicked asset's original category) */}
+                    <div className="grid grid-cols-3 gap-1 rounded-xl bg-[var(--bg-subtle)] p-1 text-[10.5px]">
+                      {REPLACE_PARTITIONS.map((p) => {
+                        const active = replaceCategory === p.key
+                        return (
+                          <button
+                            key={p.key}
+                            type="button"
+                            onClick={() => setReplaceCategory(p.key)}
+                            className={`rounded-lg py-1 font-medium transition text-center whitespace-nowrap cursor-pointer ${
+                              active
+                                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {p.label}
+                            <span className="ml-0.5 text-[9.5px] opacity-65">
+                              {replaceCategoryCounts[p.key] ?? 0}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                      <input
+                        ref={replaceSearchInputRef}
+                        type="text"
+                        value={replaceSearch}
+                        onChange={(e) => setReplaceSearch(e.target.value)}
+                        placeholder={`搜索${episodeAssets && replaceScope === 'episode' ? '本集' : '全剧'}${CAT_LABEL[replaceCategory] || '资产'}...`}
+                        className="studio-input py-1.5 pl-8 pr-7 text-xs"
+                      />
+                      {replaceSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setReplaceSearch('')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="max-h-60 overflow-y-auto p-1.5 space-y-0.5">
+                    {replaceCandidates.length === 0 ? (
+                      <div className="py-6 text-center text-xs text-[var(--text-muted)]">
+                        {episodeAssets && replaceScope === 'episode'
+                          ? `本集暂无「${CAT_LABEL[replaceCategory] || '资产'}」分区内容，可切换分区或点右上角「全部」`
+                          : `暂无「${CAT_LABEL[replaceCategory] || '资产'}」分区内容`}
+                      </div>
+                    ) : (
+                      replaceCandidates.map((a) => {
+                        const isCurrent = a.id === replacePopover.assetId
+                        return (
+                          <button
+                            key={a.id}
+                            type="button"
+                            disabled={isCurrent}
+                            title={isCurrent ? `${a.name}（当前已引用）` : `替换为：${a.name}`}
+                            onClick={() => {
+                              if (isCurrent) return
+                              setPendingReplaceTarget(a)
+                            }}
+                            className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition ${
+                              isCurrent
+                                ? 'opacity-55 cursor-default bg-[var(--bg-subtle)]/60'
+                                : 'text-[var(--text-primary)] hover:bg-[var(--accent-soft)]/70 cursor-pointer'
+                            }`}
+                          >
+                            <div
+                              className="h-9 w-9 shrink-0 overflow-hidden rounded-lg flex items-center justify-center"
+                              style={{
+                                backgroundColor:
+                                  a.category === 'audio' ? 'var(--success-soft)' : 'var(--bg-media)',
+                              }}
+                            >
+                              {a.category === 'audio' ? (
+                                <Volume2 className="h-4 w-4 text-[var(--success)]" />
+                              ) : a.image_url ? (
+                                <img
+                                  src={a.image_url}
+                                  alt={a.name}
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                <ImageIcon className="h-4 w-4 text-[var(--text-muted)] opacity-50" />
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate text-xs font-medium">{a.name}</span>
+                                {isCurrent && (
+                                  <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-muted)]">
+                                    当前
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-[var(--text-muted)]">
+                                {a.category === 'audio'
+                                  ? '音频 · 🔊 视频声音参考'
+                                  : `${CAT_LABEL[a.category] || '资产'} · ${a.image_url ? '无损原图' : '待出图'}${
+                                      showSyncedVoices &&
+                                      a.category === 'character' &&
+                                      a.voice_config?.sample_audio_url
+                                        ? ' · 🔊 同步音色'
+                                        : ''
+                                    }`}
+                              </div>
+                            </div>
+                          </button>
+                        )
+                      })
+                    )}
+                  </div>
+                </>
+              )}
+            </div>,
+            document.body,
+          )}
 
         {/* Vertical @ Mention Asset Picker Dropdown (Portal to body: never clipped by modals + Filename Search) */}
         {mentionOpen &&

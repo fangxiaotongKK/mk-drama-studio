@@ -3,6 +3,11 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { api } from '../api/client'
 import { useStudio } from '../context/StudioContext'
 import type { CatalogModelItem, ScheduledVideoJob, Shot } from '../types'
+import {
+  getLastVideoModelKey,
+  resolvePreferredCatalogKey,
+  setLastVideoModelKey,
+} from '../utils/modelPreferences'
 
 function pad2(n: number) {
   return String(Math.max(0, Math.floor(n))).padStart(2, '0')
@@ -108,11 +113,12 @@ export function SingleShotScheduleModal({
 
   useEffect(() => {
     if (!open || !shot) return
-    const pref =
-      videoCatalog.find((m) => m.key === shot.video_model_id)?.key ||
-      defaultModelKey ||
-      videoCatalog[0]?.key ||
-      ''
+    const pref = resolvePreferredCatalogKey(
+      videoCatalog,
+      shot.video_model_id,
+      defaultModelKey,
+      getLastVideoModelKey(),
+    )
     setModelKey(pref)
     setResolution(shot.resolution || defaultRes || '720P')
   }, [open, shot?.id, defaultModelKey, defaultRes, videoCatalog])
@@ -236,6 +242,7 @@ export function SingleShotScheduleModal({
                 onChange={(e) => {
                   const k = e.target.value
                   setModelKey(k)
+                  setLastVideoModelKey(k)
                   const m = videoCatalog.find((x) => x.key === k)
                   if (m && m.resolutions.length > 0 && !m.resolutions.includes(resolution)) {
                     setResolution(m.resolutions[0])
@@ -357,7 +364,9 @@ export function BatchScheduleModal({
     if (!open) return
     // Default check ungenerated shots
     setSelectedIds(shots.filter((s) => s.status !== 'ready').map((s) => s.id))
-    setModelKey(defaultModelKey || videoCatalog[0]?.key || '')
+    setModelKey(
+      resolvePreferredCatalogKey(videoCatalog, getLastVideoModelKey(), defaultModelKey),
+    )
     setResolution(defaultRes || '720P')
     setIntervalSec(15)
   }, [open, shots, defaultModelKey, defaultRes, videoCatalog])
@@ -555,6 +564,7 @@ export function BatchScheduleModal({
                 onChange={(e) => {
                   const k = e.target.value
                   setModelKey(k)
+                  setLastVideoModelKey(k)
                   const m = videoCatalog.find((x) => x.key === k)
                   if (m && m.resolutions.length > 0 && !m.resolutions.includes(resolution)) {
                     setResolution(m.resolutions[0])

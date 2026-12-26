@@ -5,17 +5,56 @@ import {
   Loader2,
   RefreshCw,
   Sparkles,
+  Trash2,
   Upload,
   Volume2,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { api } from '../api/client'
 import { useStudio } from '../context/StudioContext'
 import type { Asset, AssetVersion, CatalogModelItem, Episode } from '../types'
 import { ImageLightboxModal } from './ImageLightboxModal'
 import { Modal } from './OverlayPrimitives'
-import { extractAssetIdsFromPrompt, RichPromptEditor } from './RichPromptEditor'
+import {
+  extractAssetIdsFromPrompt,
+  RichPromptEditor,
+  type RichPromptEditorHandle,
+} from './RichPromptEditor'
+import { syncNameWithEpisodes } from '../utils/assetDisplay'
+import { extractClipboardImageFiles } from '../utils/clipboardImage'
+import {
+  getLastImageModelKey,
+  resolvePreferredCatalogKey,
+  setLastImageModelKey,
+} from '../utils/modelPreferences'
+
+function getAssetEntityKey(asset: Pick<Asset, 'category' | 'name'>): string {
+  const raw = (asset.name || '').trim()
+  if (!raw) return ''
+  if (asset.category === 'character') {
+    const stripped = raw.replace(/^(?:人物|角色|群像)[_\-\s·]+/, '')
+    const base = stripped.split(/[_\-·（(\s]/)[0]?.trim() || stripped
+    return base.toLowerCase()
+  }
+  if (asset.category === 'scene') {
+    let stripped = raw.replace(
+      /^(?:(?:反打|正打|左侧?|右侧?|前|后|内|外|远景|近景|特写|俯拍|仰拍|全景|中景)[\s_\-·]*)?场景[_\-\s·]+/,
+      '',
+    )
+    stripped = stripped.replace(/^第[\d+\-,、~～]+集[_\-\s·]+/, '')
+    const base = stripped.split(/[_\-·（(\s]/)[0]?.trim() || stripped
+    return base.toLowerCase()
+  }
+  if (asset.category === 'prop') {
+    let stripped = raw.replace(/^道具[_\-\s·]+/, '')
+    stripped = stripped.replace(/^第[\d+\-,、~～]+集[_\-\s·]+/, '')
+    const base = stripped.split(/[_\-·（(\s]/)[0]?.trim() || stripped
+    return base.toLowerCase()
+  }
+  return raw.toLowerCase()
+}
 
 export type WorkbenchAssetCategory =
   | 'character'
@@ -48,12 +87,14 @@ interface QuickAddAssetModalProps {
   title?: string
   parentId?: string | null
   defaultName?: string
+  defaultPrompt?: string
   defaultRoleType?: string
   episodes?: Episode[]
   defaultEpisodeTags?: number[]
   defaultResolution?: string
   replaceAsset?: Asset | null
   assets: Asset[]
+  onAssetsChanged?: () => Promise<void> | void
   onSuccess: (targetCategory: WorkbenchAssetCategory, created: Asset) => Promise<void> | void
 }
 
@@ -69,12 +110,14 @@ export function QuickAddAssetModal({
   title,
   parentId = null,
   defaultName = '',
+  defaultPrompt = '',
   defaultRoleType = '主角',
   episodes,
   defaultEpisodeTags,
   defaultResolution = '2K',
   replaceAsset = null,
   assets,
+  onAssetsChanged,
   onSuccess,
 }: QuickAddAssetModalProps) {
   const { notify, confirmDelete, providers, tasks, taskVersion, refreshTasks } = useStudio()
@@ -110,6 +153,141 @@ export function QuickAddAssetModal({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
 
+  // Reference image picker state (同人物服装 / 本地上传) for generate mode
+  const promptEditorRef = useRef<RichPromptEditorHandle | null>(null)
+  const [refTab, setRefTab] = useState<'peers' | 'upload'>('peers')
+  const [localUploadedRefs, setLocalUploadedRefs] = useState<Asset[]>([])
+  const [removedRefIds, setRemovedRefIds] = useState<string[]>([])
+  const [refDragging, setRefDragging] = useState(false)
+  const [refUploading, setRefUploading] = useState(false)
+  const [uploadDragging, setUploadDragging] = useState(false)
+  const [hoverRefPreview, setHoverRefPreview] = useState<{
+    src: string
+    name: string
+    top: number
+    left: number
+  } | null>(null)
+
+  const openRefHoverPreview = (e: React.MouseEvent<HTMLElement>, src: string, name: string) => {
+    const rect = e.currentTarget.getBoundingClientRect()
+    const cardW = 304
+    const cardH = 264
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const spaceRight = vw - rect.right - 16
+    const left =
+      spaceRight >= cardW
+        ? rect.right + 12
+        : rect.left >= cardW + 20
+          ? rect.left - cardW - 12
+          : Math.max(12, Math.min(vw - cardW - 12, rect.left))
+    const top = Math.max(12, Math.min(vh - cardH - 12, rect.top - 40))
+    setHoverRefPreview({ src, name, top, left })
+  }
+
+  const handleUploadRefFiles = useCallback(
+    async (fileList: FileList | File[] | null) => {
+      if (!fileList || !projectId) return
+      const files = Array.from(fileList).filter((f) => f.type.startsWith('image/'))
+      if (files.length === 0) {
+        notify('请拖入或选择图片文件（PNG / JPG / WEBP 等）', 'error')
+        return
+      }
+      setRefUploading(true)
+      try {
+        const uploaded: Asset[] = []
+        for (const f of files) {
+          const created = await api.uploadMaterial(projectId, f, f.name, 'material')
+          uploaded.push(created)
+          setLocalUploadedRefs((prev) => [created, ...prev])
+          promptEditorRef.current?.insertAsset(created)
+        }
+        await onAssetsChanged?.()
+        notify(
+          uploaded.length === 1
+            ? `已上传并引用：${uploaded[0].name}`
+            : `已批量上传并引用 ${uploaded.length} 张参考图`,
+          'success',
+        )
+      } catch (err: any) {
+        notify(err.message || '上传参考图失败', 'error')
+      } finally {
+        setRefUploading(false)
+      }
+    },
+    [projectId, onAssetsChanged, notify],
+  )
+
+  const effectiveAssets = useMemo(() => {
+    const removedSet = new Set(removedRefIds)
+    const base = assets.filter((a) => !removedSet.has(a.id))
+    const seen = new Set(base.map((a) => a.id))
+    const merged = [...base]
+    for (const extra of localUploadedRefs) {
+      if (!seen.has(extra.id) && !removedSet.has(extra.id)) {
+        merged.push(extra)
+        seen.add(extra.id)
+      }
+    }
+    return merged
+  }, [assets, localUploadedRefs, removedRefIds])
+
+  const parentAsset = useMemo(
+    () => (parentId ? effectiveAssets.find((a) => a.id === parentId) || null : null),
+    [parentId, effectiveAssets],
+  )
+
+  const peerCandidates = useMemo(() => {
+    if (category !== 'character' && category !== 'scene' && category !== 'prop') return []
+    const anchorAsset = parentAsset || replaceAsset
+    const anchorRootId = anchorAsset ? anchorAsset.parent_id || anchorAsset.id : null
+    const anchorRootAsset = anchorRootId
+      ? effectiveAssets.find((a) => a.id === anchorRootId) || anchorAsset
+      : anchorAsset
+    const anchorKeys = new Set<string>(
+      [
+        anchorAsset ? getAssetEntityKey(anchorAsset) : '',
+        anchorRootAsset ? getAssetEntityKey(anchorRootAsset) : '',
+        name.trim() ? getAssetEntityKey({ category, name }) : '',
+      ].filter(Boolean),
+    )
+    if (!anchorRootId && anchorKeys.size === 0) return []
+    // Pull in entire parent/sub-variant family for every matched peer entity
+    const matchedRootIds = new Set<string>(anchorRootId ? [anchorRootId] : [])
+    for (const a of effectiveAssets) {
+      if (a.category !== category) continue
+      const aKey = getAssetEntityKey(a)
+      if (aKey && anchorKeys.has(aKey)) {
+        matchedRootIds.add(a.parent_id || a.id)
+      }
+    }
+    return effectiveAssets
+      .filter((a) => {
+        if (a.category !== category) return false
+        if (replaceAsset && a.id === replaceAsset.id) return false
+        const aRootId = a.parent_id || a.id
+        const aKey = getAssetEntityKey(a)
+        return matchedRootIds.has(aRootId) || (Boolean(aKey) && anchorKeys.has(aKey))
+      })
+      .sort((a, b) => {
+        if (parentAsset) {
+          if (a.id === parentAsset.id) return -1
+          if (b.id === parentAsset.id) return 1
+        }
+        const rank = (item: Asset) => (item.image_url ? 0 : item.status === 'generating' ? 1 : 2)
+        const diff = rank(a) - rank(b)
+        if (diff !== 0) return diff
+        const subDiff = (a.parent_id ? 1 : 0) - (b.parent_id ? 1 : 0)
+        if (subDiff !== 0) return subDiff
+        return a.name.localeCompare(b.name, 'zh-CN')
+      })
+  }, [effectiveAssets, category, parentAsset, replaceAsset, name])
+
+  const uploadCandidates = useMemo(
+    () => effectiveAssets.filter((a) => a.category === 'material' && Boolean(a.image_url)),
+    [effectiveAssets],
+  )
+
   useEffect(() => {
     if (!open) return
     const initCat = ((replaceAsset?.category as WorkbenchAssetCategory) || defaultCategory) as WorkbenchAssetCategory
@@ -119,8 +297,12 @@ export function QuickAddAssetModal({
     setSelectedEpTags(defaultEpisodeTags ? [...defaultEpisodeTags] : [])
     setRoleType(replaceAsset?.role_type || defaultRoleType || '主角')
     setName(replaceAsset ? replaceAsset.name : defaultName || '')
-    setPrompt(replaceAsset ? replaceAsset.prompt || '' : '')
+    setPrompt(replaceAsset ? replaceAsset.prompt || '' : defaultPrompt || '')
     setRatio('auto')
+    setRefTab('peers')
+    setLocalUploadedRefs([])
+    setRemovedRefIds([])
+    setHoverRefPreview(null)
     setDraftAssetId(null)
     setDraftAsset(null)
     setSelectedVersionId(null)
@@ -133,7 +315,16 @@ export function QuickAddAssetModal({
       if (prev) URL.revokeObjectURL(prev)
       return null
     })
-  }, [open, replaceAsset, defaultCategory, episodeNumber, defaultName, defaultRoleType, defaultEpisodeTags])
+  }, [
+    open,
+    replaceAsset,
+    defaultCategory,
+    episodeNumber,
+    defaultName,
+    defaultPrompt,
+    defaultRoleType,
+    defaultEpisodeTags,
+  ])
 
   useEffect(() => {
     if (!open) return
@@ -141,7 +332,9 @@ export function QuickAddAssetModal({
       .listModelCatalog('image')
       .then((list) => {
         setImageCatalog(list)
-        setModelKey((prev) => (list.some((m) => m.key === prev) ? prev : list[0]?.key || ''))
+        setModelKey((prev) =>
+          resolvePreferredCatalogKey(list, getLastImageModelKey(), prev),
+        )
       })
       .catch(() => {})
   }, [open, providers])
@@ -151,6 +344,30 @@ export function QuickAddAssetModal({
       if (previewUrl) URL.revokeObjectURL(previewUrl)
     }
   }, [previewUrl])
+
+  // Support Ctrl+V pasting clipboard images directly in both Upload mode and Reference Upload tab
+  useEffect(() => {
+    if (!open) return
+    const onPaste = (e: ClipboardEvent) => {
+      const files = extractClipboardImageFiles(e)
+      if (files.length === 0) return
+      if (mode === 'upload') {
+        if (category === 'audio') {
+          notify('当前选择的是音频分区，请选择或拖入音频文件', 'info')
+          return
+        }
+        e.preventDefault()
+        handleFileSelect(files[0])
+        notify('已从剪贴板粘贴图片，点击「上传」即可保存', 'success')
+      } else if (mode === 'generate') {
+        e.preventDefault()
+        setRefTab('upload')
+        handleUploadRefFiles(files)
+      }
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  }, [open, mode, category, handleUploadRefFiles, notify])
 
   // Sync draft asset & versions whenever tasks progress or finish
   const loadDraftAsset = useCallback(async () => {
@@ -226,6 +443,12 @@ export function QuickAddAssetModal({
     const mid = (activeModel?.model_id || '').toLowerCase()
     return mid.includes('tt-image-2.5') || mid.includes('tt-image-2.6')
   }, [activeModel])
+
+  const updateSelectedEpTags = useCallback((nextRaw: number[]) => {
+    const sorted = Array.from(new Set(nextRaw)).sort((a, b) => a - b)
+    setSelectedEpTags(sorted)
+    setName((prev) => syncNameWithEpisodes(prev, sorted, true))
+  }, [])
 
   const categoryLabel = PARTITIONS.find((p) => p.key === category)?.label || '未定义'
   const useEpisodeMultiSelect = Boolean(episodes && episodes.length > 0)
@@ -764,7 +987,7 @@ export function QuickAddAssetModal({
                   <div className="flex items-center gap-2 text-[11px]">
                     <button
                       type="button"
-                      onClick={() => setSelectedEpTags(episodes.map((ep) => ep.episode_number))}
+                      onClick={() => updateSelectedEpTags(episodes.map((ep) => ep.episode_number))}
                       className="text-[var(--accent-text)] hover:underline cursor-pointer"
                     >
                       全选
@@ -772,7 +995,7 @@ export function QuickAddAssetModal({
                     {selectedEpTags.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => setSelectedEpTags([])}
+                        onClick={() => updateSelectedEpTags([])}
                         className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                       >
                         清空
@@ -788,10 +1011,10 @@ export function QuickAddAssetModal({
                         key={ep.id}
                         type="button"
                         onClick={() =>
-                          setSelectedEpTags((prev) =>
+                          updateSelectedEpTags(
                             checked
-                              ? prev.filter((x) => x !== ep.episode_number)
-                              : [...prev, ep.episode_number],
+                              ? selectedEpTags.filter((x) => x !== ep.episode_number)
+                              : [...selectedEpTags, ep.episode_number],
                           )
                         }
                         className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] transition cursor-pointer ${
@@ -820,7 +1043,10 @@ export function QuickAddAssetModal({
                     <select
                       className="studio-input text-xs"
                       value={modelKey}
-                      onChange={(e) => setModelKey(e.target.value)}
+                      onChange={(e) => {
+                        setModelKey(e.target.value)
+                        setLastImageModelKey(e.target.value)
+                      }}
                     >
                       {imageCatalog.length === 0 ? (
                         <option value="">暂无可用生图模型（请先在模型与API配置）</option>
@@ -882,16 +1108,233 @@ export function QuickAddAssetModal({
                   )}
                 </div>
 
+                {/* 2-Tab Reference Image Picker (同人物服装 / 本地上传), matching Detail Inspector */}
+                {(Boolean(parentId) ||
+                  peerCandidates.length > 0 ||
+                  category === 'character' ||
+                  category === 'scene' ||
+                  category === 'prop') && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="inline-flex rounded-xl bg-[var(--bg-subtle)] p-1 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setRefTab('peers')}
+                          className={`rounded-lg px-2.5 py-1 font-medium transition cursor-pointer ${
+                            refTab === 'peers'
+                              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {category === 'character'
+                            ? '同人物服装'
+                            : category === 'scene'
+                              ? '同场景形态'
+                              : '同道具形态'}
+                          {peerCandidates.length > 0 ? ` · ${peerCandidates.length}` : ''}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRefTab('upload')}
+                          className={`rounded-lg px-2.5 py-1 font-medium transition cursor-pointer ${
+                            refTab === 'upload'
+                              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          本地上传
+                          {uploadCandidates.length > 0 ? ` · ${uploadCandidates.length}` : ''}
+                        </button>
+                      </div>
+
+                      {refTab === 'upload' && (
+                        <label className="studio-btn cursor-pointer px-2.5 py-1 text-[11px]">
+                          {refUploading ? (
+                            <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />
+                          ) : (
+                            <Upload className="h-3 w-3 text-[var(--accent)]" />
+                          )}{' '}
+                          {refUploading ? '上传中...' : '上传参考图'}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            multiple
+                            className="hidden"
+                            disabled={refUploading}
+                            onChange={(e) => {
+                              const fl = e.target.files
+                              if (fl && fl.length > 0) handleUploadRefFiles(fl)
+                              e.target.value = ''
+                            }}
+                          />
+                        </label>
+                      )}
+                    </div>
+
+                    <div
+                      onDragEnter={(e) => {
+                        if (refTab !== 'upload') return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setRefDragging(true)
+                      }}
+                      onDragOver={(e) => {
+                        if (refTab !== 'upload') return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        e.dataTransfer.dropEffect = 'copy'
+                        if (!refDragging) setRefDragging(true)
+                      }}
+                      onDragLeave={(e) => {
+                        if (refTab !== 'upload') return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setRefDragging(false)
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (refTab !== 'upload') return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setRefDragging(false)
+                        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                          handleUploadRefFiles(e.dataTransfer.files)
+                        }
+                      }}
+                      onScroll={() => setHoverRefPreview(null)}
+                      onMouseLeave={() => setHoverRefPreview(null)}
+                      className={`card-subtle relative max-h-36 overflow-y-auto p-2 transition ${
+                        refTab === 'upload' && refDragging
+                          ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]/35'
+                          : ''
+                      }`}
+                    >
+                      {refTab === 'upload' && refDragging && (
+                        <div className="pointer-events-none sticky inset-0 z-10 flex items-center justify-center rounded-xl border border-dashed border-[var(--accent)] bg-[var(--bg-elevated)]/90 py-6 text-xs font-medium text-[var(--accent-text)]">
+                          <Upload className="mr-1.5 h-4 w-4" /> 松手上传参考图并自动引用
+                        </div>
+                      )}
+                      {(() => {
+                        const list = refTab === 'peers' ? peerCandidates : uploadCandidates
+                        if (list.length === 0) {
+                          return (
+                            <div className="py-4 text-center text-[11px] text-[var(--text-muted)]">
+                              {refTab === 'peers'
+                                ? category === 'character'
+                                  ? '暂无同人物其他服装参考图（可在名称输入人物名自动匹配，或切换「本地上传」）'
+                                  : '暂无同形态参考图，可切换「本地上传」'
+                                : '暂无本地上传参考图，可拖拽、Ctrl+V 粘贴或点击右上角上传'}
+                            </div>
+                          )
+                        }
+                        return (
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {list.map((a) => {
+                              const hasImg = Boolean(a.image_url)
+                              const isMainParent = Boolean(parentAsset && a.id === parentAsset.id)
+                              if (refTab === 'peers' && !hasImg) {
+                                return (
+                                  <div
+                                    key={a.id}
+                                    title={`${a.name}（尚未上传或生成图片）`}
+                                    className="flex items-center gap-1.5 rounded-xl border border-dashed border-[var(--hairline)] bg-[var(--bg-subtle)]/45 p-1.5 text-[11px] text-[var(--text-secondary)]"
+                                  >
+                                    <div
+                                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+                                      style={{ backgroundColor: 'var(--bg-media)' }}
+                                    >
+                                      <ImagePlus className="h-3.5 w-3.5 text-[var(--text-muted)] opacity-75" />
+                                    </div>
+                                    <div className="min-w-0 flex-1">
+                                      <div className="truncate text-[11px] text-[var(--text-secondary)]">
+                                        {a.name}
+                                      </div>
+                                      <div className="text-[9.5px] text-[var(--text-muted)]">
+                                        {a.status === 'generating' ? '生成中...' : '未上传'}
+                                      </div>
+                                    </div>
+                                  </div>
+                                )
+                              }
+                              return (
+                                <div
+                                  key={a.id}
+                                  className="group row-item flex items-center gap-1.5 p-1.5 text-[11px] text-[var(--text-primary)]"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      promptEditorRef.current?.insertAsset(a)
+                                      notify(`已引用参考图：${a.name}`, 'success')
+                                    }}
+                                    className="flex flex-1 min-w-0 items-center gap-2 text-left cursor-pointer"
+                                    title={`${a.name}（点击直接引用到生图提示词作为参考图）`}
+                                  >
+                                    <img
+                                      src={a.image_url!}
+                                      alt={a.name}
+                                      onMouseEnter={(e) =>
+                                        openRefHoverPreview(e, a.image_url!, a.name)
+                                      }
+                                      onMouseLeave={() => setHoverRefPreview(null)}
+                                      className="h-7 w-7 shrink-0 rounded-lg object-cover ring-1 ring-transparent hover:ring-[var(--accent)] transition"
+                                    />
+                                    <span className="truncate flex-1">{a.name}</span>
+                                    {isMainParent && (
+                                      <span className="shrink-0 rounded-md bg-[var(--accent-soft)] px-1 py-0.5 text-[9.5px] font-semibold text-[var(--accent-text)]">
+                                        主形象
+                                      </span>
+                                    )}
+                                  </button>
+                                  {refTab === 'upload' && (
+                                    <button
+                                      type="button"
+                                      onClick={async (e) => {
+                                        e.stopPropagation()
+                                        if (!projectId) return
+                                        const ok = await confirmDelete({
+                                          title: `删除上传参考图「${a.name}」？`,
+                                          message: '删除后该上传素材将无法再被生图或分镜引用。',
+                                          confirmLabel: '确认删除',
+                                        })
+                                        if (!ok) return
+                                        try {
+                                          await api.deleteAsset(projectId, a.id)
+                                          setRemovedRefIds((prev) => [...prev, a.id])
+                                          await onAssetsChanged?.()
+                                          notify(`已删除参考图：${a.name}`, 'info')
+                                        } catch (err: any) {
+                                          notify(err.message || '删除失败', 'error')
+                                        }
+                                      }}
+                                      className="shrink-0 rounded-md p-1 text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] group-hover:opacity-100 cursor-pointer"
+                                      title="删除该上传参考图"
+                                    >
+                                      <Trash2 className="h-3 w-3" />
+                                    </button>
+                                  )}
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )
+                      })()}
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <label className="mb-1 block text-xs text-[var(--text-secondary)]">
                     生图提示词
                   </label>
                   <RichPromptEditor
+                    ref={promptEditorRef}
                     value={prompt}
                     onChange={(val) => setPrompt(val)}
-                    assets={assets.filter((a) => a.category !== 'audio')}
+                    assets={effectiveAssets.filter((a) => a.category !== 'audio')}
                     showSyncedVoices={false}
-                    placeholder="输入提示词，按 @ 搜索并引用已有资产..."
+                    placeholder="输入提示词，点击上方参考图或按 @ 搜索并引用已有资产..."
                     editorClassName="min-h-[210px] max-h-[300px]"
                   />
                 </div>
@@ -904,7 +1347,46 @@ export function QuickAddAssetModal({
                 <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">
                   {category === 'audio' ? '选择音频文件' : '选择图片文件'}
                 </label>
-                <div className="card-subtle p-3">
+                <div
+                  onDragEnter={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setUploadDragging(true)
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    e.dataTransfer.dropEffect = 'copy'
+                    if (!uploadDragging) setUploadDragging(true)
+                  }}
+                  onDragLeave={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setUploadDragging(false)
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setUploadDragging(false)
+                    const dropped = e.dataTransfer.files?.[0]
+                    if (!dropped) return
+                    const expectAudio = category === 'audio'
+                    if (expectAudio && !dropped.type.startsWith('audio/')) {
+                      notify('请拖入音频文件（MP3 / WAV / M4A 等）', 'error')
+                      return
+                    }
+                    if (!expectAudio && !dropped.type.startsWith('image/')) {
+                      notify('请拖入图片文件（PNG / JPG / WEBP 等）', 'error')
+                      return
+                    }
+                    handleFileSelect(dropped)
+                  }}
+                  className={`card-subtle p-3 transition ${
+                    uploadDragging ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]/30' : ''
+                  }`}
+                >
                   {file && previewUrl ? (
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -960,17 +1442,24 @@ export function QuickAddAssetModal({
                       </div>
                     </div>
                   ) : (
-                    <label className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--hairline)] py-8 text-center cursor-pointer hover:border-[var(--accent)]/60 hover:bg-[var(--bg-hover)]/40 transition">
+                    <label
+                      className={`flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed py-8 text-center cursor-pointer transition ${
+                        uploadDragging
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)]/35'
+                          : 'border-[var(--hairline)] hover:border-[var(--accent)]/60 hover:bg-[var(--bg-hover)]/40'
+                      }`}
+                    >
                       {category === 'audio' ? (
                         <Volume2 className="h-6 w-6 text-[var(--success)] opacity-80" />
                       ) : (
                         <ImagePlus className="h-6 w-6 text-[var(--accent)] opacity-80" />
                       )}
                       <div className="text-xs font-medium text-[var(--text-primary)]">
-                        点击选择
-                        {category === 'audio'
-                          ? '音频文件（MP3 / WAV / M4A 等）'
-                          : '本地图片（PNG / JPG / WEBP 等）'}
+                        {uploadDragging
+                          ? '松手即可导入文件'
+                          : category === 'audio'
+                            ? '点击选择或拖拽上传音频文件（MP3 / WAV / M4A 等）'
+                            : '点击选择、拖拽或 Ctrl+V 粘贴本地图片（PNG / JPG / WEBP 等）'}
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)]">
                         {isReplaceMode
@@ -1131,6 +1620,29 @@ export function QuickAddAssetModal({
         }
         onClose={() => setLightboxOpen(false)}
       />
+
+      {hoverRefPreview &&
+        createPortal(
+          <div
+            style={{
+              top: hoverRefPreview.top,
+              left: hoverRefPreview.left,
+              backgroundColor: 'var(--bg-elevated)',
+              boxShadow: 'var(--shadow-modal)',
+            }}
+            className="pointer-events-none fixed z-[140] w-[304px] overflow-hidden rounded-2xl border border-[var(--hairline)] p-2.5"
+          >
+            <img
+              src={hoverRefPreview.src}
+              alt={hoverRefPreview.name}
+              className="h-52 w-full rounded-xl bg-black/15 object-contain"
+            />
+            <div className="mt-2 truncate px-1 text-xs font-medium text-[var(--text-primary)]">
+              {hoverRefPreview.name}
+            </div>
+          </div>,
+          document.body,
+        )}
     </>
   )
 }

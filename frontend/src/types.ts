@@ -204,6 +204,42 @@ export interface StudioTask {
   updated_at: string
 }
 
+export interface DialogueDiffOp {
+  op: 'equal' | 'delete' | 'insert'
+  text: string
+}
+
+export interface DialogueCheckLine {
+  index: number
+  kind: 'scene' | 'action' | 'dialogue'
+  raw: string
+  speaker: string
+  speech: string
+  lang: string
+  in_shot: boolean
+  status: 'match' | 'mismatch' | 'missing' | null
+  start: number | null
+  end: number | null
+  spoken_text: string
+  similarity: number | null
+  diff: DialogueDiffOp[]
+}
+
+export interface DialogueCheckResult {
+  fingerprint: string
+  language: string
+  duration: number
+  summary: {
+    total: number
+    matched: number
+    mismatched: number
+    missing: number
+  }
+  lines: DialogueCheckLine[]
+  spoken_segments: Array<{ start: number; end: number; text: string }>
+  extra_segments: Array<{ start: number; end: number; text: string }>
+}
+
 export interface ScheduledVideoJob {
   id: string
   project_id: string

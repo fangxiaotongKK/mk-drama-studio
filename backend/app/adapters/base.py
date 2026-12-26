@@ -51,6 +51,7 @@ class VideoGenRequest:
     reference_paths: list[str] = field(default_factory=list)
     audio_reference_paths: list[dict[str, str]] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
+    on_remote_task_created: Any = None
 
 
 @dataclass
@@ -87,6 +88,9 @@ class BaseVideoAdapter(ABC):
     @abstractmethod
     async def generate_video(self, req: VideoGenRequest) -> Path:
         raise NotImplementedError
+
+    async def recover_video(self, remote_task_id: str, output_path: Path) -> Path:
+        raise NotImplementedError(f"当前视频通道 [{self.provider.name}] 暂不支持按远程任务 ID 追回下载。")
 
 
 class BaseTTSAdapter(ABC):

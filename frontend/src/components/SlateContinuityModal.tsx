@@ -129,17 +129,32 @@ export function SlateContinuityModal({
     if (!t) return null
     const mCode = t.match(/Ep\s*\d+\s*[-－—]\s*Sc\s*\d+(?:\s*[-－—]\s*Slate\s*\d+)?/i)
     const mDur =
-      t.match(/【场记】[^\n]*?[｜|]\s*(\d+(?:\.\d+)?)\s*秒/) ||
-      t.match(/总时长[：:]?\s*(\d+(?:\.\d+)?)\s*秒/)
+      t.match(/【场记】[^\n]*?[｜|]\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)/i) ||
+      t.match(/总时长[：:]?\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)/i)
+    let rawDur: number | null = mDur ? Number(mDur[1]) : null
+    if (rawDur === null) {
+      const shotMatches = Array.from(t.matchAll(/Shot\s*\d+\s*[\[\(【]\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)/gi))
+      if (shotMatches.length > 0) {
+        rawDur = shotMatches.reduce((acc, m) => acc + Number(m[1] || 0), 0)
+      }
+    }
     const hasLedger = /(?:【连戏锚点】|【账本终态】)/.test(t)
-    const atCount = (t.match(/@[\u4e00-\u9fff\w\-[「【]/g) || []).length
+    const bodyForAt = trimLedger
+      ? t.split(/(?:【连戏锚点】|【账本终态】)/)[0] || t
+      : t
+    const atTokens = bodyForAt.match(/@[\u4e00-\u9fffA-Za-z0-9_+\-·~]+/g) || []
+    const uniqueAtCount = new Set(atTokens.map((x) => x.toLowerCase())).size
     return {
       slateCode: mCode ? mCode[0].replace(/\s+/g, '') : '',
-      duration: mDur ? Math.min(30, Math.max(4, Math.round(Number(mDur[1])))) : null,
+      duration:
+        rawDur !== null && Number.isFinite(rawDur)
+          ? Math.min(30, Math.max(4, Math.ceil(Number(rawDur.toFixed(6)))))
+          : null,
       hasLedger,
-      atCount,
+      atCount: atTokens.length,
+      uniqueAtCount,
     }
-  }, [rawSlate])
+  }, [rawSlate, trimLedger])
 
   const handleCopyPrep = async () => {
     if (!prepPrompt) return
@@ -514,9 +529,9 @@ export function SlateContinuityModal({
                       {livePreview.duration}s
                     </span>
                   )}
-                  {livePreview.atCount > 0 && (
-                    <span className="pill-badge bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
-                      检测到 {livePreview.atCount} 处 @引用
+                  {livePreview.uniqueAtCount > 0 && (
+                    <span className="pill-badge bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono">
+                      约 {livePreview.uniqueAtCount} 张资产图 · {livePreview.atCount} 处 @引用
                     </span>
                   )}
                   {livePreview.hasLedger && (

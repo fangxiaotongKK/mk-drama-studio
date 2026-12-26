@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import uuid
 from pathlib import Path
@@ -7,12 +8,14 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from ..adapters import get_llm_adapter
-from ..config import get_project_dir, to_media_url
+from ..config import DATA_DIR, get_project_dir, to_media_url
 from ..database import db_session, dumps, loads, now_iso
+from ..services.dialogue_check_service import analyze_shot_dialogue, get_cached_dialogue_check
 from ..services.media_service import (
     build_shot_video_label,
     capture_video_frame,
     extract_audio_segment,
+    extract_video_frame_bytes,
     sanitize_filename,
     save_uploaded_file,
     sync_character_voice_config,
@@ -471,8 +474,24 @@ def select_shot_version(project_id: str, shot_id: str, version_id: str):
             )
             conn.execute("UPDATE shot_versions SET is_selected = 1 WHERE id = ?", (version_id,))
             conn.execute(
-                "UPDATE shots SET video_url = ?, video_path = ?, status = 'ready', updated_at = ? WHERE id = ?",
-                (ver["media_url"], ver["media_path"], ts, shot_id),
+                """
+                UPDATE shots
+                SET video_url = ?, video_path = ?,
+                    video_model_id = COALESCE(NULLIF(?, ''), video_model_id),
+                    resolution = COALESCE(NULLIF(?, ''), resolution),
+                    duration = COALESCE(?, duration),
+                    status = 'ready', updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    ver["media_url"],
+                    ver["media_path"],
+                    ver["model_id"],
+                    ver["resolution"],
+                    ver["duration"],
+                    ts,
+                    shot_id,
+                ),
             )
         elif kind == "first_frame":
             conn.execute("UPDATE shot_versions SET is_selected = 0 WHERE shot_id = ? AND kind = 'first_frame'", (shot_id,))
@@ -506,16 +525,19 @@ def save_shot_staging(project_id: str, shot_id: str, body: StagingSaveBody):
         if not shot:
             raise HTTPException(status_code=404, detail="分镜不存在")
 
+        ep_row = conn.execute("SELECT episode_number FROM episodes WHERE id = ?", (shot["episode_id"],)).fetchone()
+        ep_tags_json = dumps([int(ep_row["episode_number"])]) if ep_row else "[]"
+
         # Also save as a material asset so it appears in the left asset bar
         aid = f"ast_{uuid.uuid4().hex[:10]}"
         mat_name = body.name or f"站位图 · 片段{shot['order_index']}"
         conn.execute(
             """
             INSERT INTO assets (id, project_id, category, parent_id, name, description, prompt,
-                                image_url, image_path, status, created_at, updated_at)
-            VALUES (?, ?, 'material', NULL, ?, '本地 Canvas 站位构图参考图', '', ?, ?, 'ready', ?, ?)
+                                episode_tags_json, image_url, image_path, status, created_at, updated_at)
+            VALUES (?, ?, 'material', NULL, ?, '本地 Canvas 站位构图参考图', '', ?, ?, ?, 'ready', ?, ?)
             """,
-            (aid, project_id, mat_name, media_url, str(out_path), ts, ts),
+            (aid, project_id, mat_name, ep_tags_json, media_url, str(out_path), ts, ts),
         )
 
         bound = loads(shot["bound_assets_json"], [])
@@ -556,6 +578,36 @@ def save_shot_staging(project_id: str, shot_id: str, body: StagingSaveBody):
         return {"shot": _serialize_shot(conn, row), "material_asset_id": aid, "staging_image_url": media_url}
 
 
+class ExtractFramePreviewBody(BaseModel):
+    timestamp_sec: float = 0.0
+    enhance: bool = True
+
+
+@router.post("/shots/{shot_id}/extract-frame-preview")
+def extract_shot_frame_preview(project_id: str, shot_id: str, body: ExtractFramePreviewBody):
+    with db_session() as conn:
+        shot = conn.execute("SELECT * FROM shots WHERE id = ? AND project_id = ?", (shot_id, project_id)).fetchone()
+        if not shot or not shot["video_path"] or not Path(shot["video_path"]).exists():
+            raise HTTPException(status_code=400, detail="该片段尚未生成视频，无法截取视频帧。")
+        video_path = Path(shot["video_path"])
+
+    png_bytes, actual_ts, fps, dur = extract_video_frame_bytes(
+        video_path, body.timestamp_sec, enhance=body.enhance
+    )
+    # Parse PNG IHDR width/height directly (bytes 16..24) without opening PIL
+    width = int.from_bytes(png_bytes[16:20], "big") if len(png_bytes) >= 24 else 0
+    height = int.from_bytes(png_bytes[20:24], "big") if len(png_bytes) >= 24 else 0
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+    return {
+        "image_data_url": f"data:image/png;base64,{b64}",
+        "timestamp_sec": round(actual_ts, 4),
+        "fps": round(fps, 3),
+        "duration_sec": round(dur, 3),
+        "width": width,
+        "height": height,
+    }
+
+
 @router.post("/shots/{shot_id}/capture-frame")
 def capture_shot_frame(project_id: str, shot_id: str, body: FrameCaptureBody):
     ts = now_iso()
@@ -567,15 +619,18 @@ def capture_shot_frame(project_id: str, shot_id: str, body: FrameCaptureBody):
         capture_video_frame(Path(shot["video_path"]), body.timestamp_sec, out_path)
         media_url = to_media_url(out_path)
 
+        ep_row = conn.execute("SELECT episode_number FROM episodes WHERE id = ?", (shot["episode_id"],)).fetchone()
+        ep_tags_json = dumps([int(ep_row["episode_number"])]) if ep_row else "[]"
+
         aid = f"ast_{uuid.uuid4().hex[:10]}"
         mat_name = body.name.strip() or f"截帧 · 片段{shot['order_index']} ({body.timestamp_sec:.1f}s)"
         conn.execute(
             """
             INSERT INTO assets (id, project_id, category, parent_id, name, description, prompt,
-                                image_url, image_path, status, created_at, updated_at)
-            VALUES (?, ?, 'material', NULL, ?, '从分镜视频截取的关键帧素材', '', ?, ?, 'ready', ?, ?)
+                                episode_tags_json, image_url, image_path, status, created_at, updated_at)
+            VALUES (?, ?, 'material', NULL, ?, '从分镜视频截取的关键帧素材', '', ?, ?, ?, 'ready', ?, ?)
             """,
-            (aid, project_id, mat_name, media_url, str(out_path), ts, ts),
+            (aid, project_id, mat_name, ep_tags_json, media_url, str(out_path), ts, ts),
         )
 
         next_shot_id = None
@@ -616,15 +671,18 @@ def save_labeled_frame(project_id: str, shot_id: str, body: SaveLabeledFrameBody
         shot = conn.execute("SELECT * FROM shots WHERE id = ? AND project_id = ?", (shot_id, project_id)).fetchone()
         if not shot:
             raise HTTPException(status_code=404, detail="分镜不存在")
+        ep_row = conn.execute("SELECT episode_number FROM episodes WHERE id = ?", (shot["episode_id"],)).fetchone()
+        ep_tags_json = dumps([int(ep_row["episode_number"])]) if ep_row else "[]"
+
         aid = f"ast_{uuid.uuid4().hex[:10]}"
         mat_name = body.name.strip() or f"标人站位 · 片段{shot['order_index']}"
         conn.execute(
             """
             INSERT INTO assets (id, project_id, category, parent_id, name, description, prompt,
-                                image_url, image_path, status, created_at, updated_at)
-            VALUES (?, ?, 'material', NULL, ?, '截帧自动标人站位参考图', '', ?, ?, 'ready', ?, ?)
+                                episode_tags_json, image_url, image_path, status, created_at, updated_at)
+            VALUES (?, ?, 'material', NULL, ?, '截帧自动标人站位参考图', '', ?, ?, ?, 'ready', ?, ?)
             """,
-            (aid, project_id, mat_name, media_url, str(out_path), ts, ts),
+            (aid, project_id, mat_name, ep_tags_json, media_url, str(out_path), ts, ts),
         )
 
         next_shot_id = None
@@ -831,3 +889,84 @@ async def rewrite_shot_prompt(project_id: str, shot_id: str, prompt: str = Form(
     adapter, _ = get_llm_adapter(provider_id)
     rewritten = await adapter.generate_text("请作为AI漫剧导演，优化扩写以下分镜视频生成提示词，保留原有的 @图片N 引用标签。", prompt)
     return {"prompt": rewritten}
+
+
+class DialogueCheckBody(BaseModel):
+    force: bool = False
+
+
+def _resolve_shot_video_file(shot_row: Any) -> Path | None:
+    vp = shot_row["video_path"]
+    if vp:
+        p = Path(vp)
+        if p.is_file():
+            return p
+    vu = shot_row["video_url"]
+    if vu and isinstance(vu, str) and vu.startswith("/media/"):
+        cand = DATA_DIR / Path(vu[len("/media/"):].lstrip("/"))
+        if cand.is_file():
+            return cand
+    return None
+
+
+@router.get("/shots/{shot_id}/dialogue-check")
+def get_shot_dialogue_check(project_id: str, shot_id: str):
+    with db_session() as conn:
+        shot = conn.execute(
+            "SELECT * FROM shots WHERE id = ? AND project_id = ?",
+            (shot_id, project_id),
+        ).fetchone()
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        ep = conn.execute(
+            "SELECT script_content FROM episodes WHERE id = ?",
+            (shot["episode_id"],),
+        ).fetchone()
+    vpath = _resolve_shot_video_file(shot)
+    if not vpath:
+        return {"cached": False, "has_video": False, "video_url": None, "result": None}
+    script_content = (ep["script_content"] if ep else "") or ""
+    cached = get_cached_dialogue_check(vpath, script_content, shot["prompt"] or "")
+    return {
+        "cached": bool(cached),
+        "has_video": True,
+        "video_url": shot["video_url"],
+        "result": cached,
+    }
+
+
+@router.post("/shots/{shot_id}/dialogue-check")
+async def run_shot_dialogue_check(project_id: str, shot_id: str, body: DialogueCheckBody):
+    with db_session() as conn:
+        shot = conn.execute(
+            "SELECT * FROM shots WHERE id = ? AND project_id = ?",
+            (shot_id, project_id),
+        ).fetchone()
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        ep = conn.execute(
+            "SELECT script_content FROM episodes WHERE id = ?",
+            (shot["episode_id"],),
+        ).fetchone()
+    vpath = _resolve_shot_video_file(shot)
+    if not vpath:
+        raise HTTPException(status_code=400, detail="当前片段尚未生成视频，无法进行语音对词。")
+    script_content = (ep["script_content"] if ep else "") or ""
+    try:
+        result = await asyncio.to_thread(
+            analyze_shot_dialogue,
+            vpath,
+            script_content,
+            shot["prompt"] or "",
+            body.force,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"语音对词失败：{exc}") from exc
+    return {
+        "cached": False,
+        "has_video": True,
+        "video_url": shot["video_url"],
+        "result": result,
+    }

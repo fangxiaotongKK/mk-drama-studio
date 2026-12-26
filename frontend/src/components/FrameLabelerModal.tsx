@@ -1,17 +1,24 @@
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   Download,
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Sparkles,
   Trash2,
+  Upload,
 } from 'lucide-react'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useStudio } from '../context/StudioContext'
 import type { Asset } from '../types'
 import { ensureVisionEngine } from '../utils/visionEngine'
+import { extractClipboardImageFiles } from '../utils/clipboardImage'
 import { Modal } from './OverlayPrimitives'
 
 const LABEL_COLORS = [
@@ -45,6 +52,12 @@ interface FrameLabelerModalProps {
   onClose: () => void
   frameDataUrl: string | null
   timestampSec: number
+  fps?: number
+  videoDuration?: number
+  seekingFrame?: boolean
+  enhanceFrame?: boolean
+  onToggleEnhanceFrame?: (next: boolean) => Promise<void> | void
+  onSeekFrame?: (nextTs: number) => Promise<void> | void
   shotOrderIndex: number
   shotPrompt: string
   episodeNumber?: number
@@ -221,6 +234,12 @@ export function FrameLabelerModal({
   onClose,
   frameDataUrl,
   timestampSec,
+  fps = 24,
+  videoDuration = 0,
+  seekingFrame = false,
+  enhanceFrame = true,
+  onToggleEnhanceFrame,
+  onSeekFrame,
   shotOrderIndex,
   shotPrompt,
   episodeNumber,
@@ -240,6 +259,11 @@ export function FrameLabelerModal({
   const [bindToNext, setBindToNext] = useState(true)
   const [setAsNextFirst, setSetAsNextFirst] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [customImageUrl, setCustomImageUrl] = useState<string | null>(null)
+  const [customImageName, setCustomImageName] = useState('')
+  const [dragOver, setDragOver] = useState(false)
+  const customFileInputRef = useRef<HTMLInputElement | null>(null)
+  const effectiveFrameUrl = customImageUrl || frameDataUrl
 
   // Drag / Resize state
   const dragRef = useRef<{
@@ -418,14 +442,105 @@ export function FrameLabelerModal({
     }
   }
 
+  const autoDetectedSessionRef = useRef(false)
+  const frameStepSec = 1 / Math.max(1, fps || 24)
+
+  const handleStepFrame = (deltaSec: number) => {
+    if (!onSeekFrame || seekingFrame) return
+    const upper = videoDuration > 0 ? Math.max(0, videoDuration - frameStepSec) : timestampSec + Math.abs(deltaSec)
+    const nextTs = Math.max(0, Math.min(upper, timestampSec + deltaSec))
+    onSeekFrame(nextTs)
+  }
+
+  const handleCustomImageFile = (file: File | null | undefined) => {
+    if (!file) return
+    if (!file.type.startsWith('image/')) {
+      notify('请选择图片文件（PNG / JPG / WebP 等）', 'error')
+      return
+    }
+    const stem = file.name.replace(/\.[^.]+$/, '').trim() || '自定义站位图'
+    const reader = new FileReader()
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '')
+      if (!dataUrl) {
+        notify('读取自定义图片失败', 'error')
+        return
+      }
+      setCustomImageUrl(dataUrl)
+      setCustomImageName(stem)
+      setTags([])
+      setSelectedId(null)
+      setEditingId(null)
+      runAutoDetect(dataUrl)
+    }
+    reader.onerror = () => notify('读取自定义图片失败', 'error')
+    reader.readAsDataURL(file)
+  }
+
+  const handleRestoreVideoFrame = () => {
+    setCustomImageUrl(null)
+    setCustomImageName('')
+    if (frameDataUrl) {
+      setTags([])
+      setSelectedId(null)
+      setEditingId(null)
+      runAutoDetect(frameDataUrl)
+    }
+  }
+
   useEffect(() => {
-    if (open && frameDataUrl) {
+    if (!open) {
+      autoDetectedSessionRef.current = false
+      setCustomImageUrl(null)
+      setCustomImageName('')
+      setDragOver(false)
+      return
+    }
+    if (frameDataUrl && !autoDetectedSessionRef.current && !customImageUrl) {
+      autoDetectedSessionRef.current = true
       setTags([])
       setSelectedId(null)
       setEditingId(null)
       runAutoDetect(frameDataUrl)
     }
   }, [open, frameDataUrl])
+
+  useEffect(() => {
+    if (!open) return
+    const onPaste = (e: ClipboardEvent) => {
+      const files = extractClipboardImageFiles(e)
+      if (files.length === 0) return
+      e.preventDefault()
+      handleCustomImageFile(files[0])
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  }, [open])
+
+  useEffect(() => {
+    if (!open || !onSeekFrame || customImageUrl) return
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        handleStepFrame(e.shiftKey ? -0.5 : -frameStepSec)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        handleStepFrame(e.shiftKey ? 0.5 : frameStepSec)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, onSeekFrame, seekingFrame, timestampSec, frameStepSec, videoDuration])
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -508,13 +623,13 @@ export function FrameLabelerModal({
     setSelectedId(item.id)
   }
 
-  const compositeFullResPng = async (): Promise<string> => {
-    if (!frameDataUrl) throw new Error('无帧画面数据')
+  const compositeFullResCanvas = async (): Promise<HTMLCanvasElement> => {
+    if (!effectiveFrameUrl) throw new Error('无帧画面数据')
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const i = new Image()
       i.onload = () => resolve(i)
       i.onerror = () => reject(new Error('无法解码帧图片'))
-      i.src = frameDataUrl
+      i.src = effectiveFrameUrl
     })
     const w = img.naturalWidth || imgDims.w
     const h = img.naturalHeight || imgDims.h
@@ -556,20 +671,55 @@ export function FrameLabelerModal({
       ctx.fillText(text, x1 + bw / 2, y1 + bh / 2 + Math.max(0.5, fontSize * 0.03))
       ctx.restore()
     }
+    return canvas
+  }
+
+  const compositeFullResPng = async (): Promise<string> => {
+    const canvas = await compositeFullResCanvas()
     return canvas.toDataURL('image/png')
   }
 
   const handleSaveToLibrary = async () => {
     setSaving(true)
     try {
-      const pngDataUrl = await compositeFullResPng()
-      const nameTag = `标人站位 · 片段${shotOrderIndex} (${timestampSec.toFixed(1)}s)`
-      await onSave({
-        image_data_url: pngDataUrl,
-        name: nameTag,
-        bind_to_next_shot: bindToNext,
-        set_as_next_first_frame: setAsNextFirst,
-      })
+      const canvasPromise = compositeFullResCanvas()
+
+      // Trigger clipboard write synchronously within click gesture using Promise<Blob>
+      let copyPromise: Promise<boolean> = Promise.resolve(false)
+      if (navigator.clipboard && typeof ClipboardItem !== 'undefined') {
+        const blobPromise = canvasPromise.then(
+          (canvas) =>
+            new Promise<Blob>((resolve, reject) => {
+              canvas.toBlob(
+                (b) => (b ? resolve(b) : reject(new Error('PNG 编码失败'))),
+                'image/png',
+              )
+            }),
+        )
+        copyPromise = navigator.clipboard
+          .write([new ClipboardItem({ 'image/png': blobPromise })])
+          .then(() => true)
+          .catch(() => false)
+      }
+
+      const canvas = await canvasPromise
+      const pngDataUrl = canvas.toDataURL('image/png')
+      const nameTag = customImageUrl
+        ? `标人站位 · ${customImageName || `片段${shotOrderIndex}`}`
+        : `标人站位 · 片段${shotOrderIndex} (${timestampSec.toFixed(1)}s)`
+
+      const [copied] = await Promise.all([
+        copyPromise,
+        onSave({
+          image_data_url: pngDataUrl,
+          name: nameTag,
+          bind_to_next_shot: bindToNext,
+          set_as_next_first_frame: setAsNextFirst,
+        }),
+      ])
+      if (copied) {
+        notify('合成图已复制到剪贴板，可直接 Ctrl+V 粘贴到聊天窗口', 'success')
+      }
       onClose()
     } catch (e: any) {
       notify(e.message || '保存失败', 'error')
@@ -583,7 +733,9 @@ export function FrameLabelerModal({
       const pngDataUrl = await compositeFullResPng()
       const a = document.createElement('a')
       a.href = pngDataUrl
-      a.download = `标人站位_片段${shotOrderIndex}_${timestampSec.toFixed(1)}s.png`
+      a.download = customImageUrl
+        ? `标人站位_${customImageName || `片段${shotOrderIndex}`}.png`
+        : `标人站位_片段${shotOrderIndex}_${timestampSec.toFixed(1)}s.png`
       a.click()
       notify('已下载高清标人 PNG', 'success')
     } catch (e: any) {
@@ -597,8 +749,12 @@ export function FrameLabelerModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={`截帧自动标人 · 片段 #${shotOrderIndex} (${timestampSec.toFixed(1)}s)`}
-      subtitle="纯本地离线 YOLOv8n + 人脸比对自动打名，供下镜多人站位参考"
+      title={
+        customImageUrl
+          ? `截帧自动标人 · 自定义站位图（${customImageName}）`
+          : `截帧自动标人 · 片段 #${shotOrderIndex} (${timestampSec.toFixed(1)}s)`
+      }
+      subtitle="纯本地离线 YOLOv8n + 人脸比对自动打名，支持上传/拖拽/粘贴自定义站位图，供下镜多人站位参考"
       maxWidthClass="max-w-6xl"
       footer={
         <>
@@ -614,16 +770,20 @@ export function FrameLabelerModal({
             </label>
           </div>
           <div className="flex items-center gap-2">
-            <button onClick={handleDownloadLocal} className="studio-btn text-xs">
+            <button
+              onClick={handleDownloadLocal}
+              disabled={!effectiveFrameUrl}
+              className="studio-btn text-xs disabled:opacity-50"
+            >
               <Download className="h-3.5 w-3.5" /> 下载 PNG
             </button>
             <button
               onClick={handleSaveToLibrary}
-              disabled={saving || detecting || !frameDataUrl}
+              disabled={saving || detecting || !effectiveFrameUrl}
               className="studio-btn-primary text-xs px-4"
             >
               <Save className="h-3.5 w-3.5" />
-              {saving ? '合成保存中...' : '高清合成并存入「截帧」'}
+              {saving ? '合成保存中...' : '上传「截帧」并复制'}
             </button>
           </div>
         </>
@@ -632,25 +792,158 @@ export function FrameLabelerModal({
       <div className="flex flex-col gap-5 lg:flex-row min-h-[540px]">
         {/* Left Interactive Annotated Frame Canvas */}
         <div className="flex flex-1 flex-col gap-2.5 min-w-0">
-          <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
-            <span className="inline-flex items-center gap-2">
-              {detecting && <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />}
-              <span>{statusMsg || '就绪'}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+            <span className="inline-flex items-center gap-2 min-w-0">
+              {(detecting || seekingFrame) && (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+              )}
+              <span className="truncate">{seekingFrame ? '正在从原视频无损解码目标帧...' : statusMsg || '就绪'}</span>
             </span>
-            <button
-              onClick={() => frameDataUrl && runAutoDetect(frameDataUrl)}
-              disabled={detecting || !frameDataUrl}
-              className="studio-btn text-[11px] py-1 px-2.5"
-            >
-              <RefreshCw className="h-3 w-3" /> 重新识别
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {customImageUrl ? (
+                <div className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-text)]">
+                  <span className="max-w-[160px] truncate">自定义图 · {customImageName}</span>
+                  {imgDims.w > 0 && imgDims.h > 0 && (
+                    <span className="font-mono opacity-80">
+                      {imgDims.w}×{imgDims.h}
+                    </span>
+                  )}
+                  {frameDataUrl && (
+                    <button
+                      type="button"
+                      onClick={handleRestoreVideoFrame}
+                      className="ml-1 inline-flex items-center gap-0.5 rounded-lg bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                      title="切回原视频截帧"
+                    >
+                      <RotateCcw className="h-2.5 w-2.5" /> 恢复视频帧
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {onSeekFrame && (
+                    <div className="inline-flex items-center gap-0.5 rounded-xl bg-[var(--bg-subtle)] p-0.5 border border-[var(--hairline)]">
+                      <button
+                        type="button"
+                        disabled={seekingFrame || timestampSec <= 0.005}
+                        onClick={() => handleStepFrame(-0.5)}
+                        className="rounded-lg px-1.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-35 transition cursor-pointer inline-flex items-center gap-0.5"
+                        title="后退 0.5 秒 (Shift + ←)"
+                      >
+                        <ChevronsLeft className="h-3 w-3" /> 0.5s
+                      </button>
+                      <button
+                        type="button"
+                        disabled={seekingFrame || timestampSec <= 0.005}
+                        onClick={() => handleStepFrame(-frameStepSec)}
+                        className="rounded-lg px-1.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-35 transition cursor-pointer inline-flex items-center gap-0.5"
+                        title="上一帧 (← 键，避开运动模糊)"
+                      >
+                        <ChevronLeft className="h-3 w-3" /> 上一帧
+                      </button>
+                      <span
+                        className="px-2 font-mono text-[11px] font-semibold text-[var(--text-primary)]"
+                        title="原视频 FFmpeg 无损 PNG 解码尺寸"
+                      >
+                        {timestampSec.toFixed(2)}s
+                        {imgDims.w > 0 && imgDims.h > 0 ? ` · ${imgDims.w}×${imgDims.h}` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={seekingFrame || (videoDuration > 0 && timestampSec >= videoDuration - frameStepSec - 0.005)}
+                        onClick={() => handleStepFrame(frameStepSec)}
+                        className="rounded-lg px-1.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-35 transition cursor-pointer inline-flex items-center gap-0.5"
+                        title="下一帧 (→ 键，避开运动模糊)"
+                      >
+                        下一帧 <ChevronRight className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={seekingFrame || (videoDuration > 0 && timestampSec >= videoDuration - frameStepSec - 0.005)}
+                        onClick={() => handleStepFrame(0.5)}
+                        className="rounded-lg px-1.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-35 transition cursor-pointer inline-flex items-center gap-0.5"
+                        title="前进 0.5 秒 (Shift + →)"
+                      >
+                        0.5s <ChevronsRight className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )}
+                  {onToggleEnhanceFrame && (
+                    <button
+                      type="button"
+                      disabled={seekingFrame}
+                      onClick={() => onToggleEnhanceFrame(!enhanceFrame)}
+                      className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1 text-[11px] font-medium transition cursor-pointer disabled:opacity-50 ${
+                        enhanceFrame
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent)]/35'
+                          : 'studio-btn text-[var(--text-secondary)]'
+                      }`}
+                      title="开启 2× 超分锐化增强（弥补浏览器视频超分与静态帧的清晰度落差）；点击可切换原片 1× 帧"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      {enhanceFrame ? '高清增强 2×' : '原片 1×'}
+                    </button>
+                  )}
+                </>
+              )}
+              <button
+                type="button"
+                disabled={detecting || seekingFrame}
+                onClick={() => customFileInputRef.current?.click()}
+                className="studio-btn text-[11px] py-1 px-2.5 text-[var(--accent-text)] cursor-pointer disabled:opacity-50"
+                title="上传自己做好的站位图（也支持直接拖拽图片到画面或 Ctrl+V 粘贴），自动识别打姓名标签"
+              >
+                <Upload className="h-3 w-3" /> 上传自定义图
+              </button>
+              <input
+                ref={customFileInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  handleCustomImageFile(e.target.files?.[0])
+                  e.target.value = ''
+                }}
+              />
+              <button
+                onClick={() => effectiveFrameUrl && runAutoDetect(effectiveFrameUrl)}
+                disabled={detecting || seekingFrame || !effectiveFrameUrl}
+                className="studio-btn text-[11px] py-1 px-2.5"
+              >
+                <RefreshCw className="h-3 w-3" /> 重新识别
+              </button>
+            </div>
           </div>
 
           <div
-            className="flex flex-1 items-center justify-center rounded-2xl p-3 overflow-hidden"
+            onDragOver={(e) => {
+              e.preventDefault()
+              if (!dragOver) setDragOver(true)
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDragOver(false)
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault()
+              setDragOver(false)
+              const f = e.dataTransfer.files?.[0]
+              if (f) handleCustomImageFile(f)
+            }}
+            className={`relative flex flex-1 items-center justify-center rounded-2xl p-3 overflow-hidden transition ${
+              dragOver ? 'ring-2 ring-[var(--accent)]' : ''
+            }`}
             style={{ backgroundColor: 'var(--bg-media)' }}
           >
-            {frameDataUrl && (
+            {dragOver && (
+              <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-[var(--accent)]/15 backdrop-blur-[2px]">
+                <div className="rounded-2xl bg-[var(--bg-elevated)] px-5 py-3 text-xs font-semibold text-[var(--accent-text)] shadow-lg inline-flex items-center gap-2">
+                  <Upload className="h-4 w-4" /> 松手载入自定义站位图并自动打名
+                </div>
+              </div>
+            )}
+            {effectiveFrameUrl && (
               <div
                 ref={stageRef}
                 onDoubleClick={(e) => {
@@ -666,16 +959,21 @@ export function FrameLabelerModal({
                 className="relative inline-block max-h-[58vh] select-none overflow-hidden rounded-xl shadow-lg"
               >
                 <img
-                  src={frameDataUrl}
+                  src={effectiveFrameUrl}
                   alt="Captured frame"
                   draggable={false}
-                  onLoad={() => {
-                    const rect = stageRef.current?.getBoundingClientRect()
-                    if (rect && rect.width > 10 && rect.height > 10) {
-                      setStageSize({ w: rect.width, h: rect.height })
-                    }
+                  onLoad={(e) => {
+                    const nw = e.currentTarget.naturalWidth
+                    const nh = e.currentTarget.naturalHeight
+                    if (nw > 0 && nh > 0) setImgDims({ w: nw, h: nh })
+                    requestAnimationFrame(() => {
+                      const rect = stageRef.current?.getBoundingClientRect()
+                      if (rect && rect.width > 10 && rect.height > 10) {
+                        setStageSize({ w: rect.width, h: rect.height })
+                      }
+                    })
                   }}
-                  className="block max-h-[58vh] w-auto object-contain"
+                  className="block max-h-[58vh] max-w-full w-auto object-contain"
                 />
 
                 {tags.map((tag) => {

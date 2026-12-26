@@ -1,7 +1,15 @@
-import { AlertTriangle } from 'lucide-react'
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { AlertTriangle, Bell, CheckCircle2, X, XCircle } from 'lucide-react'
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { ModelProvider, StudioTask } from '../types'
+import {
+  isSoundAlertEnabled,
+  playTaskAlertSound,
+  requestDesktopNotificationPermission,
+  sendDesktopNotification,
+  setSoundAlertEnabled,
+  unlockAudioContext,
+} from '../utils/taskAlert'
 
 export type StudioTheme = 'light' | 'dark'
 
@@ -9,6 +17,15 @@ interface ToastItem {
   id: number
   type: 'info' | 'success' | 'error'
   text: string
+}
+
+interface CompletionPopupItem {
+  id: string
+  taskId: string
+  kind: 'success' | 'error'
+  title: string
+  detail: string
+  durationLabel: string
 }
 
 export interface ConfirmDeleteOptions {
@@ -20,6 +37,8 @@ export interface ConfirmDeleteOptions {
 interface StudioContextValue {
   theme: StudioTheme
   toggleTheme: () => void
+  soundAlertEnabled: boolean
+  toggleSoundAlert: () => void
   providers: ModelProvider[]
   tasks: StudioTask[]
   activeTaskCount: number
@@ -32,6 +51,18 @@ interface StudioContextValue {
   taskVersion: number
 }
 
+function formatPopupElapsed(startIso?: string | null, endIso?: string | null): string {
+  if (!startIso || !endIso) return ''
+  const s = new Date(startIso).getTime()
+  const e = new Date(endIso).getTime()
+  if (Number.isNaN(s) || Number.isNaN(e) || e <= s) return ''
+  const sec = Math.round((e - s) / 1000)
+  if (sec < 60) return `耗时 ${sec} 秒`
+  const m = Math.floor(sec / 60)
+  const rem = sec % 60
+  return rem > 0 ? `耗时 ${m} 分 ${rem} 秒` : `耗时 ${m} 分钟`
+}
+
 const StudioContext = createContext<StudioContextValue | null>(null)
 
 export function StudioProvider({ children }: { children: React.ReactNode }) {
@@ -39,13 +70,66 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     const saved = localStorage.getItem('mk_studio_theme')
     return saved === 'light' || saved === 'dark' ? saved : 'dark'
   })
+  const [soundAlertEnabled, setSoundAlertState] = useState<boolean>(() => isSoundAlertEnabled())
+  const soundAlertRef = useRef<boolean>(soundAlertEnabled)
+  soundAlertRef.current = soundAlertEnabled
   const [providers, setProviders] = useState<ModelProvider[]>([])
   const [tasks, setTasks] = useState<StudioTask[]>([])
   const [taskDrawerOpen, setTaskDrawerOpen] = useState(false)
   const [toasts, setToasts] = useState<ToastItem[]>([])
+  const [completionPopups, setCompletionPopups] = useState<CompletionPopupItem[]>([])
   const [taskVersion, setTaskVersion] = useState(0)
   const [confirmState, setConfirmState] = useState<ConfirmDeleteOptions | null>(null)
   const confirmResolverRef = useRef<((ok: boolean) => void) | null>(null)
+  const prevTaskStatusRef = useRef<Map<string, string>>(new Map())
+  const hasSeededTasksRef = useRef<boolean>(false)
+  const popupTimersRef = useRef<Map<string, number>>(new Map())
+
+  const dismissCompletionPopup = useCallback((popupId: string) => {
+    const timer = popupTimersRef.current.get(popupId)
+    if (timer) {
+      window.clearTimeout(timer)
+      popupTimersRef.current.delete(popupId)
+    }
+    setCompletionPopups((prev) => prev.filter((p) => p.id !== popupId))
+  }, [])
+
+  const pushCompletionPopup = useCallback(
+    (item: Omit<CompletionPopupItem, 'id'>) => {
+      const id = `${item.taskId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+      setCompletionPopups((prev) => [{ ...item, id }, ...prev].slice(0, 4))
+      const timer = window.setTimeout(() => {
+        popupTimersRef.current.delete(id)
+        setCompletionPopups((prev) => prev.filter((p) => p.id !== id))
+      }, 12000)
+      popupTimersRef.current.set(id, timer)
+    },
+    [],
+  )
+
+  useEffect(() => {
+    const onFirstInteract = () => {
+      unlockAudioContext()
+    }
+    window.addEventListener('pointerdown', onFirstInteract, { once: true })
+    window.addEventListener('keydown', onFirstInteract, { once: true })
+    return () => {
+      window.removeEventListener('pointerdown', onFirstInteract)
+      window.removeEventListener('keydown', onFirstInteract)
+    }
+  }, [])
+
+  const toggleSoundAlert = useCallback(() => {
+    setSoundAlertState((prev) => {
+      const next = !prev
+      setSoundAlertEnabled(next)
+      if (next) {
+        unlockAudioContext()
+        playTaskAlertSound('success')
+      }
+      return next
+    })
+  }, [])
 
   const confirmDelete = useCallback((options: ConfirmDeleteOptions): Promise<boolean> => {
     return new Promise((resolve) => {
@@ -105,40 +189,97 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
   const refreshTasks = useCallback(async () => {
     try {
       const list = await api.listTasks()
-      setTasks((prev) => {
-        const prevMap = new Map(prev.map((t) => [t.id, t.status]))
-        let changed = false
+      const newlyFinished: StudioTask[] = []
+
+      if (!hasSeededTasksRef.current) {
+        hasSeededTasksRef.current = true
+        prevTaskStatusRef.current = new Map(list.map((t) => [t.id, t.status]))
+      } else {
+        const prevMap = prevTaskStatusRef.current
+        const nowMs = Date.now()
         for (const t of list) {
           const oldSt = prevMap.get(t.id)
-          if (
-            (oldSt === 'queued' || oldSt === 'running') &&
-            (t.status === 'succeeded' || t.status === 'failed')
-          ) {
-            changed = true
-            if (t.status === 'failed') {
-              notify(`${t.title} 失败：${t.error_message || '请查看任务队列详情'}`, 'error')
-            } else if (t.status === 'succeeded') {
-              const autoHeads = Number((t.result as any)?.auto_masked_heads || 0)
-              notify(
-                autoHeads > 0
-                  ? `${t.title} 已完成（已自动去小头 ${autoHeads} 处）`
-                  : `${t.title} 已完成`,
-                'success',
-              )
-            }
+          const wasActive = oldSt === 'queued' || oldSt === 'running'
+          const isFastNewDone =
+            !oldSt &&
+            (t.status === 'succeeded' || t.status === 'failed') &&
+            t.created_at &&
+            nowMs - new Date(t.created_at).getTime() < 45_000
+          if ((wasActive || isFastNewDone) && (t.status === 'succeeded' || t.status === 'failed')) {
+            newlyFinished.push(t)
           }
         }
+        prevTaskStatusRef.current = new Map(list.map((t) => [t.id, t.status]))
+      }
+
+      if (list.some((t) => t.status === 'queued' || t.status === 'running')) {
+        requestDesktopNotificationPermission()
+      }
+
+      if (newlyFinished.length > 0) {
+        const hasSuccess = newlyFinished.some((t) => t.status === 'succeeded')
+        if (soundAlertRef.current) {
+          playTaskAlertSound(hasSuccess ? 'success' : 'error')
+        }
+        for (const t of newlyFinished) {
+          const elapsed = formatPopupElapsed(t.created_at, t.updated_at)
+          if (t.status === 'failed') {
+            const detail = t.error_message || '请查看任务队列详情'
+            pushCompletionPopup({
+              taskId: t.id,
+              kind: 'error',
+              title: `${t.title} 失败`,
+              detail,
+              durationLabel: elapsed,
+            })
+            sendDesktopNotification(`MK 短剧工坊 · ${t.title} 失败`, detail)
+          } else {
+            const autoHeads = Number((t.result as any)?.auto_masked_heads || 0)
+            const detail =
+              autoHeads > 0
+                ? `生成已完成，并自动去小头 ${autoHeads} 处，可立即预览`
+                : '生成已完成并自动放回对应位置，可立即预览'
+            pushCompletionPopup({
+              taskId: t.id,
+              kind: 'success',
+              title: `${t.title} 已完成`,
+              detail,
+              durationLabel: elapsed,
+            })
+            sendDesktopNotification(`MK 短剧工坊 · ${t.title} 已完成`, detail)
+          }
+        }
+        setTaskVersion((v) => v + 1)
+      }
+
+      setTasks((prev) => {
         const prevFinished = prev.filter((t) => t.status === 'succeeded' || t.status === 'failed').length
         const nextFinished = list.filter((t) => t.status === 'succeeded' || t.status === 'failed').length
-        if (changed || nextFinished > prevFinished) {
+        if (newlyFinished.length === 0 && nextFinished > prevFinished) {
           setTaskVersion((v) => v + 1)
+        }
+        // Avoid triggering full-app React re-renders every few seconds when task list hasn't changed
+        if (
+          prev.length === list.length &&
+          prev.every((pt, i) => {
+            const nt = list[i]
+            return (
+              pt.id === nt.id &&
+              pt.status === nt.status &&
+              pt.progress === nt.progress &&
+              pt.updated_at === nt.updated_at &&
+              pt.error_message === nt.error_message
+            )
+          })
+        ) {
+          return prev
         }
         return list
       })
     } catch {
       // ignore
     }
-  }, [notify])
+  }, [pushCompletionPopup])
 
   useEffect(() => {
     refreshProviders()
@@ -157,23 +298,42 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(interval)
   }, [activeTaskCount, refreshTasks])
 
+  const contextValue = useMemo<StudioContextValue>(
+    () => ({
+      theme,
+      toggleTheme,
+      soundAlertEnabled,
+      toggleSoundAlert,
+      providers,
+      tasks,
+      activeTaskCount,
+      taskDrawerOpen,
+      setTaskDrawerOpen,
+      refreshProviders,
+      refreshTasks,
+      notify,
+      confirmDelete,
+      taskVersion,
+    }),
+    [
+      theme,
+      toggleTheme,
+      soundAlertEnabled,
+      toggleSoundAlert,
+      providers,
+      tasks,
+      activeTaskCount,
+      taskDrawerOpen,
+      refreshProviders,
+      refreshTasks,
+      notify,
+      confirmDelete,
+      taskVersion,
+    ],
+  )
+
   return (
-    <StudioContext.Provider
-      value={{
-        theme,
-        toggleTheme,
-        providers,
-        tasks,
-        activeTaskCount,
-        taskDrawerOpen,
-        setTaskDrawerOpen,
-        refreshProviders,
-        refreshTasks,
-        notify,
-        confirmDelete,
-        taskVersion,
-      }}
-    >
+    <StudioContext.Provider value={contextValue}>
       {children}
 
       {/* Global Delete Confirmation Modal (Safe-Default: Cancel focused, Esc cancels) */}
@@ -229,6 +389,80 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       )}
+      {/* Generation Completion Mini-Popup Notifications (Top-Right) */}
+      {completionPopups.length > 0 && (
+        <div className="fixed top-16 right-5 z-[110] flex w-[348px] max-w-[calc(100vw-2.5rem)] flex-col gap-2.5 pointer-events-none">
+          {completionPopups.map((p) => {
+            const isSuccess = p.kind === 'success'
+            return (
+              <div
+                key={p.id}
+                role="status"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  boxShadow: 'var(--shadow-modal)',
+                }}
+                className={`pointer-events-auto overflow-hidden rounded-2xl border p-3.5 transition ${
+                  isSuccess
+                    ? 'border-emerald-500/35'
+                    : 'border-rose-500/40'
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <div
+                    className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${
+                      isSuccess
+                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                        : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {isSuccess ? (
+                      <CheckCircle2 className="h-4.5 w-4.5" />
+                    ) : (
+                      <XCircle className="h-4.5 w-4.5" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                        {p.title}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => dismissCompletionPopup(p.id)}
+                        className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition cursor-pointer shrink-0"
+                        aria-label="关闭提醒"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                      {p.detail}
+                    </p>
+                    <div className="mt-2 flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--text-muted)]">
+                        <Bell className="h-3 w-3 opacity-70" />
+                        {p.durationLabel || '刚刚完成'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          dismissCompletionPopup(p.id)
+                          setTaskDrawerOpen(true)
+                        }}
+                        className="rounded-lg bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-text)] hover:opacity-90 transition cursor-pointer"
+                      >
+                        查看队列
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
       {/* Frosted Floating Toasts */}
       <div className="fixed bottom-6 right-6 z-[100] flex flex-col gap-2 pointer-events-none">
         {toasts.map((t) => (

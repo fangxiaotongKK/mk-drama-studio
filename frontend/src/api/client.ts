@@ -2,6 +2,7 @@ import type {
   Asset,
   CapabilityType,
   CatalogModelItem,
+  DialogueCheckResult,
   Episode,
   ModelProvider,
   Project,
@@ -417,6 +418,23 @@ export const api = {
       image_url: string
       applied_to_next_shot_id?: string | null
     }>(`/api/projects/${projectId}/shots/${shotId}/capture-frame`, 'POST', data),
+  extractShotFramePreview: (
+    projectId: string,
+    shotId: string,
+    timestamp_sec: number,
+    enhance = true,
+  ) =>
+    jsonReq<{
+      image_data_url: string
+      timestamp_sec: number
+      fps: number
+      duration_sec: number
+      width: number
+      height: number
+    }>(`/api/projects/${projectId}/shots/${shotId}/extract-frame-preview`, 'POST', {
+      timestamp_sec,
+      enhance,
+    }),
   saveLabeledFrame: (
     projectId: string,
     shotId: string,
@@ -453,6 +471,20 @@ export const api = {
       bound_asset_id?: string | null
       bound_asset_name?: string | null
     }>(`/api/projects/${projectId}/shots/${shotId}/extract-voice`, 'POST', data),
+  getShotDialogueCheck: (projectId: string, shotId: string) =>
+    req<{
+      cached: boolean
+      has_video: boolean
+      video_url?: string | null
+      result: DialogueCheckResult | null
+    }>(`/api/projects/${projectId}/shots/${shotId}/dialogue-check`),
+  runShotDialogueCheck: (projectId: string, shotId: string, force = false) =>
+    jsonReq<{
+      cached: boolean
+      has_video: boolean
+      video_url?: string | null
+      result: DialogueCheckResult
+    }>(`/api/projects/${projectId}/shots/${shotId}/dialogue-check`, 'POST', { force }),
   listShotSchedules: (projectId: string, episodeId: string) =>
     req<ScheduledVideoJob[]>(`/api/projects/${projectId}/episodes/${episodeId}/schedules`),
   createShotSchedule: (
@@ -495,11 +527,16 @@ export const api = {
       include_script_table: boolean
       include_audio: boolean
       target_dir?: string | null
+      skip_zip?: boolean
+      zip_only?: boolean
+      target_zip_path?: string | null
     },
   ) =>
     jsonReq<{
       zip_path: string
       zip_url: string
+      zip_name?: string
+      local_file?: string | null
       local_folder?: string | null
       clip_count: number
       files: string[]
@@ -535,6 +572,14 @@ export const api = {
   listTasks: (projectId?: string) =>
     req<StudioTask[]>(`/api/tasks${projectId ? `?project_id=${projectId}` : ''}`),
   retryTask: (taskId: string) => jsonReq<StudioTask>(`/api/tasks/${taskId}/retry`, 'POST'),
+  recoverTask: (taskId: string, remoteTaskId?: string) =>
+    jsonReq<{
+      shot_id: string
+      version_id: string
+      video_url: string
+      label: string
+      remote_task_id?: string
+    }>(`/api/tasks/${taskId}/recover`, 'POST', remoteTaskId ? { remote_task_id: remoteTaskId } : {}),
   clearCompletedTasks: () => jsonReq<{ ok: boolean }>('/api/tasks/completed', 'DELETE'),
 
   // System Update (manual only)
@@ -564,4 +609,17 @@ export const api = {
     }>('/api/system/apply-update', 'POST'),
   restartServer: () =>
     jsonReq<{ ok: boolean; message: string }>('/api/system/restart', 'POST'),
+  pickFolder: (title = '选择导出文件夹', initialDir = '') =>
+    jsonReq<{ path: string; cancelled: boolean }>('/api/system/pick-folder', 'POST', {
+      title,
+      initial_dir: initialDir,
+    }),
+  pickSaveFile: (title = '另存为 ZIP 压缩包', defaultName = 'export.zip', initialDir = '') =>
+    jsonReq<{ path: string; cancelled: boolean }>('/api/system/pick-save-file', 'POST', {
+      title,
+      default_name: defaultName,
+      initial_dir: initialDir,
+    }),
+  openFolder: (path: string) =>
+    jsonReq<{ ok: boolean; message?: string }>('/api/system/open-folder', 'POST', { path }),
 }

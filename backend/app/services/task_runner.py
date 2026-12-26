@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import time
 import uuid
 from pathlib import Path
@@ -215,6 +216,8 @@ class TaskQueueManager:
         if error_message is not None:
             fields.append("error_message = ?")
             params.append(error_message)
+        elif status == "succeeded":
+            fields.append("error_message = NULL")
         params.append(task_id)
         with db_session() as conn:
             conn.execute(f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?", params)
@@ -225,7 +228,8 @@ class TaskQueueManager:
             try:
                 await self._execute_task(task_id)
             except Exception as exc:
-                self._update_task(task_id, status="failed", progress=100, error_message=str(exc))
+                err_msg = str(exc).strip() or f"{type(exc).__name__}（网络连接超时或中断）"
+                self._update_task(task_id, status="failed", progress=100, error_message=err_msg)
             finally:
                 self._queue.task_done()
 
@@ -250,7 +254,7 @@ class TaskQueueManager:
         elif task_type == "generate_keyframe":
             result = await self._run_generate_keyframe(project_id, target_id, provider_id, payload)
         elif task_type == "generate_video":
-            result = await self._run_generate_video(project_id, target_id, provider_id, payload)
+            result = await self._run_generate_video(project_id, target_id, provider_id, payload, task_id=task_id)
         elif task_type == "extract_assets":
             result = await self._run_extract_assets(project_id, provider_id)
         elif task_type == "split_shots":
@@ -317,7 +321,9 @@ class TaskQueueManager:
 
         # Resolve inline [[asset:<id>|<name>]] lossless tokens + explicit reference_paths
 
-        is_wash = str(payload.get("mode") or "") == "wash"
+        mode = str(payload.get("mode") or "")
+        is_wash = mode == "wash"
+        is_edit_ref = mode == "edit_ref"
         ref_paths: list[str] = list(payload.get("reference_paths") or [])
         if is_wash and asset["image_path"] and Path(asset["image_path"]).exists():
             if asset["image_path"] not in ref_paths:
@@ -355,7 +361,7 @@ class TaskQueueManager:
             ratio=ratio,
             resolution=resolution,
             quality=quality,
-            style_prompt="" if is_wash else proj["style_prompt"],
+            style_prompt="" if (is_wash or is_edit_ref) else proj["style_prompt"],
             reference_paths=ref_paths,
             extra={"mode": payload.get("mode", "auto")},
         )
@@ -384,6 +390,7 @@ class TaskQueueManager:
                 next_v = int(ver_row["max_v"]) + 1
                 conn.execute("UPDATE asset_versions SET is_selected = 0 WHERE asset_id = ?", (asset_id,))
 
+                ver_prefix = "编辑重绘·" if is_edit_ref else ("洗图·" if is_wash else "")
                 if auto_masked_count > 0:
                     # Preserve original generated image in history (unselected)
                     raw_ver_id = f"av_{uuid.uuid4().hex[:10]}"
@@ -397,7 +404,7 @@ class TaskQueueManager:
                             raw_ver_id,
                             asset_id,
                             next_v,
-                            f"V{next_v:03d}-{'洗图·' if is_wash else ''}{cfg.name}(原图)",
+                            f"V{next_v:03d}-{ver_prefix}{cfg.name}(原图)",
                             raw_media_url,
                             str(out_path),
                             prompt,
@@ -419,7 +426,7 @@ class TaskQueueManager:
                             ver_id,
                             asset_id,
                             next_v + 1,
-                            f"V{next_v + 1:03d}-{'洗图·' if is_wash else ''}自动去小头",
+                            f"V{next_v + 1:03d}-{ver_prefix}自动去小头",
                             final_media_url,
                             str(final_path),
                             prompt,
@@ -441,7 +448,7 @@ class TaskQueueManager:
                             ver_id,
                             asset_id,
                             next_v,
-                            f"V{next_v:03d}-{'洗图·' if is_wash else ''}{cfg.name}",
+                            f"V{next_v:03d}-{ver_prefix}{cfg.name}",
                             final_media_url,
                             str(final_path),
                             prompt,
@@ -452,8 +459,8 @@ class TaskQueueManager:
                         ),
                     )
 
-                # For wash mode, preserve the asset's original creation prompt intact
-                saved_asset_prompt = asset["prompt"] if is_wash else (raw_prompt or prompt)
+                # For wash / edit_ref modes, preserve the asset's original creation prompt intact
+                saved_asset_prompt = asset["prompt"] if (is_wash or is_edit_ref) else (raw_prompt or prompt)
                 conn.execute(
                     "UPDATE assets SET image_url = ?, image_path = ?, prompt = ?, status = 'ready', updated_at = ? WHERE id = ?",
                     (final_media_url, str(final_path), saved_asset_prompt, ts, asset_id),
@@ -685,7 +692,12 @@ class TaskQueueManager:
         return {"shot_id": shot_id, "slot": slot, "media_url": media_url, "version_id": ver_id}
 
     async def _run_generate_video(
-        self, project_id: str, shot_id: str, provider_id: str | None, payload: dict[str, Any]
+        self,
+        project_id: str,
+        shot_id: str,
+        provider_id: str | None,
+        payload: dict[str, Any],
+        task_id: str | None = None,
     ) -> dict[str, Any]:
         with db_session() as conn:
             shot = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
@@ -786,6 +798,26 @@ class TaskQueueManager:
                 if aid:
                     _register_asset(aid)
 
+        saved_remote_id: dict[str, str] = {}
+
+        def _persist_remote_id(rtid: str) -> None:
+            if not rtid or not task_id:
+                return
+            saved_remote_id["id"] = rtid
+            try:
+                with db_session() as conn:
+                    cur_row = conn.execute("SELECT result_json FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                    cur_res = loads(cur_row["result_json"], {}) if cur_row else {}
+                    if not isinstance(cur_res, dict):
+                        cur_res = {}
+                    cur_res["remote_task_id"] = rtid
+                    conn.execute(
+                        "UPDATE tasks SET result_json = ?, updated_at = ? WHERE id = ?",
+                        (dumps(cur_res), now_iso(), task_id),
+                    )
+            except Exception:
+                pass
+
         out_path = get_project_dir(project_id) / "shots" / f"{shot_id}_{uuid.uuid4().hex[:8]}.mp4"
         req = VideoGenRequest(
             prompt=prompt,
@@ -799,6 +831,7 @@ class TaskQueueManager:
             last_frame_path=shot["last_frame_path"],
             reference_paths=ref_paths,
             audio_reference_paths=audio_refs,
+            on_remote_task_created=_persist_remote_id,
         )
         try:
             await adapter.generate_video(req)
@@ -826,13 +859,14 @@ class TaskQueueManager:
                 (shot_id,),
             )
             ver_id = f"sv_{uuid.uuid4().hex[:10]}"
+            stored_model_key = f"{cfg.id}::{cfg.model_name}" if cfg.model_name else cfg.id
             conn.execute(
                 """
                 INSERT INTO shot_versions (id, shot_id, version_number, kind, label, media_url, media_path,
                                            prompt, model_id, resolution, duration, is_selected, created_at)
                 VALUES (?, ?, ?, 'video', ?, ?, ?, ?, ?, ?, ?, 1, ?)
                 """,
-                (ver_id, shot_id, next_v, label, media_url, str(out_path), raw_prompt or prompt, cfg.id, resolution, duration, ts),
+                (ver_id, shot_id, next_v, label, media_url, str(out_path), raw_prompt or prompt, stored_model_key, resolution, duration, ts),
             )
             conn.execute(
                 """
@@ -841,9 +875,110 @@ class TaskQueueManager:
                     duration = ?, generation_mode = ?, status = 'ready', updated_at = ?
                 WHERE id = ?
                 """,
-                (media_url, str(out_path), raw_prompt or shot["prompt"], cfg.id, resolution, duration, gen_mode, ts, shot_id),
+                (media_url, str(out_path), raw_prompt or shot["prompt"], stored_model_key, resolution, duration, gen_mode, ts, shot_id),
             )
-        return {"shot_id": shot_id, "version_id": ver_id, "video_url": media_url, "label": label}
+        res_out: dict[str, Any] = {
+            "shot_id": shot_id,
+            "version_id": ver_id,
+            "video_url": media_url,
+            "label": label,
+        }
+        if saved_remote_id.get("id"):
+            res_out["remote_task_id"] = saved_remote_id["id"]
+        return res_out
+
+    async def recover_video_task(
+        self, task_id: str, remote_task_id_override: str | None = None
+    ) -> dict[str, Any]:
+        """Download an already-submitted remote video directly into its exact shot without re-billing."""
+        with db_session() as conn:
+            trow = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not trow:
+                raise KeyError("任务不存在")
+            if trow["task_type"] != "generate_video":
+                raise ValueError("仅视频生成任务支持追回成片。")
+            project_id = trow["project_id"]
+            shot_id = trow["target_id"]
+            provider_id = trow["provider_id"]
+            payload = loads(trow["payload_json"], {})
+            prev_res = loads(trow["result_json"], {})
+            shot = conn.execute(
+                "SELECT * FROM shots WHERE id = ? AND project_id = ?", (shot_id, project_id)
+            ).fetchone()
+            if not shot:
+                raise ValueError("对应分镜不存在")
+
+        rtid = (remote_task_id_override or "").strip() or str(
+            (prev_res.get("remote_task_id") if isinstance(prev_res, dict) else "") or ""
+        ).strip()
+        if not rtid:
+            raise ValueError("该任务未记录平台任务 ID，请在输入框粘贴平台（洋葱/manju/叮当）的任务 ID 后再点追回。")
+
+        raw_prov = provider_id or payload.get("provider_id") or ""
+        actual_prov_id = raw_prov.split("::", 1)[0] if "::" in raw_prov else (raw_prov or None)
+        adapter, cfg = get_video_adapter(actual_prov_id)
+        if payload.get("model_name"):
+            cfg.model_name = payload["model_name"]
+
+        self._update_task(
+            task_id,
+            status="running",
+            progress=60,
+            result={**(prev_res if isinstance(prev_res, dict) else {}), "remote_task_id": rtid},
+            error_message="",
+        )
+        out_path = get_project_dir(project_id) / "shots" / f"{shot_id}_{uuid.uuid4().hex[:8]}.mp4"
+        try:
+            await adapter.recover_video(rtid, out_path)
+        except Exception as exc:
+            err_msg = str(exc).strip() or f"{type(exc).__name__}（追回下载失败）"
+            self._update_task(task_id, status="failed", progress=100, error_message=err_msg)
+            raise RuntimeError(err_msg) from exc
+
+        ts = now_iso()
+        with db_session() as conn:
+            shot = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
+            label, next_v = build_shot_video_label(conn, shot)
+            named_path = out_path.parent / f"{sanitize_filename(label)}.mp4"
+            if named_path.exists() and named_path != out_path:
+                named_path = out_path.parent / f"{sanitize_filename(label)}_{uuid.uuid4().hex[:4]}.mp4"
+            try:
+                out_path.replace(named_path)
+                out_path = named_path
+            except Exception:
+                pass
+            media_url = to_media_url(out_path)
+            conn.execute(
+                "UPDATE shot_versions SET is_selected = 0 WHERE shot_id = ? AND kind IN ('video', 'upscale', 'de_subtitle')",
+                (shot_id,),
+            )
+            ver_id = f"sv_{uuid.uuid4().hex[:10]}"
+            stored_model_key = f"{cfg.id}::{cfg.model_name}" if cfg.model_name else cfg.id
+            resolution = payload.get("resolution") or shot["resolution"] or "720P"
+            duration = int(payload.get("duration") or shot["duration"] or 5)
+            ver_prompt = payload.get("prompt") or shot["prompt"] or ""
+            conn.execute(
+                """
+                INSERT INTO shot_versions (id, shot_id, version_number, kind, label, media_url, media_path,
+                                           prompt, model_id, resolution, duration, is_selected, created_at)
+                VALUES (?, ?, ?, 'video', ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (ver_id, shot_id, next_v, label, media_url, str(out_path), ver_prompt, stored_model_key, resolution, duration, ts),
+            )
+            conn.execute(
+                "UPDATE shots SET video_url = ?, video_path = ?, video_model_id = ?, resolution = ?, duration = ?, status = 'ready', updated_at = ? WHERE id = ?",
+                (media_url, str(out_path), stored_model_key, resolution, duration, ts, shot_id),
+            )
+
+        final_res = {
+            "shot_id": shot_id,
+            "version_id": ver_id,
+            "video_url": media_url,
+            "label": label,
+            "remote_task_id": rtid,
+        }
+        self._update_task(task_id, status="succeeded", progress=100, result=final_res)
+        return final_res
 
     async def _run_enhance_video(
         self, project_id: str, shot_id: str, provider_id: str | None, task_type: str, payload: dict[str, Any]
@@ -1147,7 +1282,7 @@ class TaskQueueManager:
                         s.get("prompt", ""),
                         dumps(bound),
                         proj["video_resolution"] or "720P",
-                        int(s.get("duration", 5)),
+                        max(4, min(30, int(math.ceil(round(float(s.get("duration") or 5), 6))))),
                         ts,
                         ts,
                     ),

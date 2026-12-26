@@ -1,9 +1,14 @@
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
 from ..database import db_session
 from ..services.task_runner import task_manager
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
+
+
+class RecoverTaskBody(BaseModel):
+    remote_task_id: str | None = None
 
 
 @router.get("")
@@ -28,6 +33,18 @@ def retry_task(task_id: str):
         return task_manager.retry(task_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="任务不存在")
+
+
+@router.post("/{task_id}/recover")
+async def recover_task(task_id: str, body: RecoverTaskBody | None = None):
+    try:
+        return await task_manager.recover_video_task(
+            task_id, remote_task_id_override=body.remote_task_id if body else None
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    except (ValueError, RuntimeError, NotImplementedError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.delete("/completed")

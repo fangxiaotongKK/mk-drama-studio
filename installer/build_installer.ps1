@@ -71,6 +71,15 @@ if ($LASTEXITCODE -ge 8) { throw "复制 site-packages 失败 (robocopy exit=$LA
 $pthContent = ".`r`nDLLs`r`nLib`r`nLib\site-packages`r`nimport site`r`n"
 [System.IO.File]::WriteAllText((Join-Path $RuntimePy 'python312._pth'), $pthContent, [System.Text.Encoding]::ASCII)
 
+# Bundle offline faster-whisper-small model if present so colleagues need zero download
+$WhisperSrc = Join-Path $Root 'runtime\models\whisper-small'
+if (Test-Path (Join-Path $WhisperSrc 'model.bin')) {
+    Write-Host '  -> 内置离线语音对词模型 (whisper-small)...' -ForegroundColor Cyan
+    $WhisperDst = Join-Path $Stage 'runtime\models\whisper-small'
+    $null = robocopy $WhisperSrc $WhisperDst /E /NFL /NDL /NJH /NJS /NC /NS /NP
+    if ($LASTEXITCODE -ge 8) { throw "复制 whisper-small 模型失败 (exit=$LASTEXITCODE)" }
+}
+
 Write-Host '[4/6] 校验独立便携运行时自包含完整性...' -ForegroundColor Cyan
 $checkCode = @"
 import sys, os

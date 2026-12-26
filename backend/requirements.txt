@@ -10,3 +10,4 @@ aiosqlite>=0.20.0
 numpy>=1.26.0
 onnxruntime>=1.19.0
 imageio-ffmpeg>=0.5.1
+faster-whisper>=1.1.0

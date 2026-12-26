@@ -126,11 +126,42 @@ def list_assets(project_id: str, category: str | None = None, episode: int | Non
             for it in items
             if (
                 episode in it["episode_tags"]
-                if it["category"] in ("character", "scene", "prop")
+                if it["category"] in ("character", "scene", "prop", "material")
                 else (not it["episode_tags"] or episode in it["episode_tags"])
             )
         ]
     return items
+
+
+def _find_inherited_character_voice(
+    conn,
+    project_id: str,
+    parent_id: str | None,
+    name: str,
+    exclude_id: str | None = None,
+) -> dict[str, Any] | None:
+    if parent_id:
+        prow = conn.execute(
+            "SELECT voice_config_json FROM assets WHERE id = ? AND project_id = ?",
+            (parent_id, project_id),
+        ).fetchone()
+        if prow:
+            pvc = loads(prow["voice_config_json"], {})
+            if isinstance(pvc, dict) and pvc.get("sample_audio_url"):
+                return pvc
+    base_key = extract_character_base_name(name)
+    if base_key:
+        for crow in conn.execute(
+            "SELECT id, name, voice_config_json FROM assets WHERE project_id = ? AND category = 'character'",
+            (project_id,),
+        ).fetchall():
+            if exclude_id and crow["id"] == exclude_id:
+                continue
+            if extract_character_base_name(crow["name"]) == base_key:
+                cvc = loads(crow["voice_config_json"], {})
+                if isinstance(cvc, dict) and cvc.get("sample_audio_url"):
+                    return cvc
+    return None
 
 
 @router.post("")
@@ -145,29 +176,7 @@ def create_asset(project_id: str, body: AssetCreate):
     )
     with db_session() as conn:
         if body.category == "character":
-            # Inherit existing voice sample from parent or same-character peer outfits automatically
-            inherited_vc = None
-            if body.parent_id:
-                prow = conn.execute(
-                    "SELECT voice_config_json FROM assets WHERE id = ? AND project_id = ?",
-                    (body.parent_id, project_id),
-                ).fetchone()
-                if prow:
-                    pvc = loads(prow["voice_config_json"], {})
-                    if isinstance(pvc, dict) and pvc.get("sample_audio_url"):
-                        inherited_vc = pvc
-            if not inherited_vc:
-                base_key = extract_character_base_name(body.name)
-                if base_key:
-                    for crow in conn.execute(
-                        "SELECT name, voice_config_json FROM assets WHERE project_id = ? AND category = 'character'",
-                        (project_id,),
-                    ).fetchall():
-                        if extract_character_base_name(crow["name"]) == base_key:
-                            cvc = loads(crow["voice_config_json"], {})
-                            if isinstance(cvc, dict) and cvc.get("sample_audio_url"):
-                                inherited_vc = cvc
-                                break
+            inherited_vc = _find_inherited_character_voice(conn, project_id, body.parent_id, body.name)
             if inherited_vc:
                 voice_cfg = inherited_vc
         conn.execute(
@@ -219,6 +228,20 @@ def update_asset(project_id: str, asset_id: str, body: AssetUpdate):
         row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="资产不存在")
+        # When promoted from __draft__ to character (or parent/name set) without an audio sample yet,
+        # automatically inherit the parent / same-character voice sample.
+        if row["category"] == "character" and body.voice_config is None:
+            cur_vc = loads(row["voice_config_json"], {})
+            if not (isinstance(cur_vc, dict) and cur_vc.get("sample_audio_url")):
+                inherited_vc = _find_inherited_character_voice(
+                    conn, project_id, row["parent_id"], row["name"], exclude_id=asset_id
+                )
+                if inherited_vc:
+                    conn.execute(
+                        "UPDATE assets SET voice_config_json = ?, updated_at = ? WHERE id = ?",
+                        (dumps(inherited_vc), ts, asset_id),
+                    )
+                    row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         if body.name:
             sync_asset_references(conn, project_id, asset_id, new_name=row["name"])
         return _serialize_asset(conn, row)
@@ -380,7 +403,7 @@ def generate_asset_image(project_id: str, asset_id: str, body: GenerateAssetBody
         target_type="asset",
         target_id=asset_id,
         task_type="generate_asset_image",
-        title=f"{'洗图' if body.mode == 'wash' else '生成资产图'} · {asset['name']}",
+        title=f"{'编辑重绘' if body.mode == 'edit_ref' else '洗图' if body.mode == 'wash' else '生成资产图'} · {asset['name']}",
         provider_id=body.provider_id,
         payload={
             "model_name": body.model_name,
@@ -800,7 +823,7 @@ def download_episode_assets_zip(project_id: str, body: DownloadEpisodeAssetsZipB
             if cat not in cat_folder:
                 continue
             ep_tags = [int(x) for x in loads(r["episode_tags_json"], []) if str(x).isdigit()]
-            if cat in ("material", "audio", "undefined"):
+            if cat in ("audio", "undefined"):
                 in_ep = (len(ep_tags) == 0) or (ep_num in ep_tags)
             else:
                 in_ep = ep_num in ep_tags

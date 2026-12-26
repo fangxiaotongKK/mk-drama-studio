@@ -211,6 +211,34 @@ def save_uploaded_file(project_id: str, subdir: str, filename: str, content: byt
     return out_path, to_media_url(out_path)
 
 
+def probe_video_frame_info(video_path: Path) -> tuple[float, float]:
+    """Return (fps, duration_sec) parsed quickly from ffmpeg -i stderr."""
+    res = subprocess.run(
+        [FFMPEG_BIN, "-i", str(video_path)],
+        capture_output=True,
+        text=True,
+        **subprocess_no_window_kwargs(),
+    )
+    stderr = res.stderr or ""
+    fps = 24.0
+    m_fps = re.search(r"(\d+(?:\.\d+)?)\s*fps", stderr)
+    if m_fps:
+        try:
+            cand = float(m_fps.group(1))
+            if 1.0 <= cand <= 120.0:
+                fps = cand
+        except ValueError:
+            pass
+    dur = 0.0
+    m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+    if m_dur:
+        try:
+            dur = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
+        except ValueError:
+            pass
+    return fps, dur
+
+
 def capture_video_frame(video_path: Path, timestamp_sec: float, output_path: Path) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ts = max(0.0, float(timestamp_sec))
@@ -223,8 +251,14 @@ def capture_video_frame(video_path: Path, timestamp_sec: float, output_path: Pat
         str(video_path),
         "-frames:v",
         "1",
-        "-q:v",
-        "2",
+        "-sws_flags",
+        "lanczos+full_chroma_int+accurate_rnd",
+        "-pix_fmt",
+        "rgb24",
+        "-c:v",
+        "png",
+        "-compression_level",
+        "3",
         str(output_path),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, **subprocess_no_window_kwargs())
@@ -235,6 +269,70 @@ def capture_video_frame(video_path: Path, timestamp_sec: float, output_path: Pat
         if res2.returncode != 0 or not output_path.exists():
             raise RuntimeError(f"截取视频帧失败: {res2.stderr[-300:]}")
     return output_path
+
+
+def extract_video_frame_bytes(
+    video_path: Path,
+    timestamp_sec: float,
+    enhance: bool = True,
+) -> tuple[bytes, float, float, float]:
+    """Decode an exact lossless RGB24 PNG frame directly from the source MP4 via FFmpeg.
+    When `enhance=True`, applies AMD FidelityFX CAS + 2x Lanczos upscaling for <=720p videos
+    so still captures match or exceed browser/RTX Video Super Resolution playback sharpness.
+    """
+    fps, dur = probe_video_frame_info(video_path)
+    max_ts = max(0.0, dur - (1.0 / max(fps, 1.0))) if dur > 0 else max(0.0, float(timestamp_sec))
+    ts = max(0.0, min(float(timestamp_sec), max_ts)) if dur > 0 else max(0.0, float(timestamp_sec))
+
+    vf_chain = (
+        "scale='if(lte(max(iw,ih),1440),iw*2,iw)':'if(lte(max(iw,ih),1440),ih*2,ih)':flags=lanczos,"
+        "cas=strength=0.75,unsharp=3:3:0.35:3:3:0.0"
+        if enhance
+        else None
+    )
+
+    def _run_at(seek_sec: float, use_vf: bool = True) -> bytes:
+        cmd = [
+            FFMPEG_BIN,
+            "-y",
+            "-ss",
+            f"{seek_sec:.4f}",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            "-sws_flags",
+            "lanczos+full_chroma_int+accurate_rnd",
+        ]
+        if use_vf and vf_chain:
+            cmd.extend(["-vf", vf_chain])
+        cmd.extend([
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-compression_level",
+            "3",
+            "pipe:1",
+        ])
+        proc = subprocess.run(cmd, capture_output=True, **subprocess_no_window_kwargs())
+        return proc.stdout if proc.returncode == 0 else b""
+
+    png_bytes = _run_at(ts, use_vf=True)
+    if not png_bytes and vf_chain:
+        # Fallback without CAS/scale if an older ffmpeg build lacks cas filter
+        png_bytes = _run_at(ts, use_vf=False)
+    if not png_bytes and ts > 0.08:
+        ts = max(0.0, ts - 0.12)
+        png_bytes = _run_at(ts, use_vf=True) or _run_at(ts, use_vf=False)
+    if not png_bytes:
+        ts = 0.0
+        png_bytes = _run_at(0.0, use_vf=True) or _run_at(0.0, use_vf=False)
+    if not png_bytes:
+        raise RuntimeError("FFmpeg 解码原视频帧失败")
+    return png_bytes, ts, fps, dur
 
 
 def extract_audio_segment(
@@ -360,55 +458,97 @@ def package_episode_export(
     include_script_table: bool = True,
     include_audio: bool = True,
     target_dir: str | None = None,
+    skip_zip: bool = False,
+    project_name: str = "",
+    zip_only: bool = False,
+    target_zip_path: str | None = None,
 ) -> dict:
     """
-    导出按集/场/镜规范命名的片段包（ZIP + 可选直接写入指定本机文件夹）。
-    items: [{order_index, scene_code, scene_title, version_number, label, media_path, audio_path, prompt, duration}]
+    导出按集/场/镜规范命名的片段包：
+    - 文件夹模式 (skip_zip=True, target_dir set): 直接将 MP4 与台本写入 target_dir/{剧名}_EPxx_{集名}/
+    - ZIP 模式 (zip_only=True): 将 ZIP 直接写入 target_zip_path 或 target_dir/{剧名}_EPxx_{集名}.zip
     """
     export_dir = get_project_dir(project_id) / "exports"
     export_dir.mkdir(parents=True, exist_ok=True)
     ep_prefix = f"EP{episode_number:02d}"
+    safe_proj = sanitize_filename(project_name)
+    safe_ep_title = sanitize_filename(episode_title) or f"第{episode_number}集"
+    bundle_stem = f"{safe_proj}_{ep_prefix}_{safe_ep_title}" if safe_proj else f"{ep_prefix}_{safe_ep_title}"
     stamp = uuid.uuid4().hex[:6]
-    zip_name = f"{ep_prefix}_{sanitize_filename(episode_title)}_{stamp}.zip"
-    zip_path = export_dir / zip_name
 
-    local_out_dir = Path(target_dir) / f"{ep_prefix}_{sanitize_filename(episode_title)}" if target_dir else None
+    local_zip_target: Path | None = None
+    if target_zip_path:
+        local_zip_target = Path(target_zip_path)
+        local_zip_target.parent.mkdir(parents=True, exist_ok=True)
+    elif zip_only and target_dir:
+        td = Path(target_dir)
+        td.mkdir(parents=True, exist_ok=True)
+        cand = td / f"{bundle_stem}.zip"
+        if cand.exists():
+            n = 1
+            while (td / f"{bundle_stem}（{n}）.zip").exists():
+                n += 1
+            cand = td / f"{bundle_stem}（{n}）.zip"
+        local_zip_target = cand
+
+    zip_path = local_zip_target if local_zip_target else (export_dir / f"{bundle_stem}_{stamp}.zip")
+    local_out_dir = Path(target_dir) / bundle_stem if (target_dir and not zip_only) else None
     if local_out_dir:
         local_out_dir.mkdir(parents=True, exist_ok=True)
 
     manifest_rows = []
     exported_files = []
+    used_clip_names: set[str] = set()
+    used_audio_names: set[str] = set()
 
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    def _unique_name(stem: str, ext: str, used: set[str]) -> str:
+        clean = sanitize_filename(stem) or "clip"
+        cand = f"{clean}{ext}"
+        if cand not in used:
+            used.add(cand)
+            return cand
+        n = 2
+        while f"{clean}_{n}{ext}" in used:
+            n += 1
+        final_name = f"{clean}_{n}{ext}"
+        used.add(final_name)
+        return final_name
+
+    zf = None if (skip_zip and local_out_dir) else zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED)
+    try:
         for idx, item in enumerate(items, start=1):
             mpath = Path(item["media_path"]) if item.get("media_path") else None
             if not mpath or not mpath.exists():
                 continue
             ext = mpath.suffix or ".mp4"
-            clip_label = sanitize_filename(item.get("label") or f"{episode_number}-{idx}")
-            arc_name = f"clips/{clip_label}{ext}"
-            zf.write(mpath, arcname=arc_name)
+            ver = int(item.get("version_number") or 1)
+            raw_label = item.get("label") or f"{episode_number}-{idx}"
+            clip_filename = _unique_name(raw_label, ext, used_clip_names)
+            arc_name = f"clips/{clip_filename}"
+            if zf is not None:
+                zf.write(mpath, arcname=arc_name)
             exported_files.append(arc_name)
 
             if local_out_dir:
-                dst = local_out_dir / f"{ep_prefix}_{idx:02d}_场{scene_tag}_v{ver}{ext}"
-                shutil.copy2(mpath, dst)
+                shutil.copy2(mpath, local_out_dir / clip_filename)
 
             audio_arc = ""
             if include_audio and item.get("audio_path"):
                 apath = Path(item["audio_path"])
                 if apath.exists():
-                    audio_arc = f"audio/{ep_prefix}_{idx:02d}_场{scene_tag}{apath.suffix or '.wav'}"
-                    zf.write(apath, arcname=audio_arc)
+                    audio_filename = _unique_name(f"{raw_label}_配音", apath.suffix or ".wav", used_audio_names)
+                    audio_arc = f"audio/{audio_filename}"
+                    if zf is not None:
+                        zf.write(apath, arcname=audio_arc)
                     if local_out_dir:
-                        shutil.copy2(apath, local_out_dir / Path(audio_arc).name)
+                        shutil.copy2(apath, local_out_dir / audio_filename)
 
             manifest_rows.append(
                 {
                     "序号": idx,
                     "集数": ep_prefix,
                     "场次": item.get("scene_title", ""),
-                    "视频文件": arc_name,
+                    "视频文件": clip_filename if local_out_dir else arc_name,
                     "配音文件": audio_arc,
                     "版本": item.get("label", f"V{ver:03d}"),
                     "时长(秒)": item.get("duration", 5),
@@ -423,17 +563,23 @@ def package_episode_export(
             writer.writeheader()
             writer.writerows(manifest_rows)
             csv_bytes = ("\ufeff" + csv_buf.getvalue()).encode("utf-8")
-            zf.writestr(f"{ep_prefix}_分镜台本表.csv", csv_bytes)
             json_bytes = json.dumps(manifest_rows, ensure_ascii=False, indent=2).encode("utf-8")
-            zf.writestr(f"{ep_prefix}_分镜台本表.json", json_bytes)
+            if zf is not None:
+                zf.writestr(f"{ep_prefix}_分镜台本表.csv", csv_bytes)
+                zf.writestr(f"{ep_prefix}_分镜台本表.json", json_bytes)
             if local_out_dir:
                 (local_out_dir / f"{ep_prefix}_分镜台本表.csv").write_bytes(csv_bytes)
                 (local_out_dir / f"{ep_prefix}_分镜台本表.json").write_bytes(json_bytes)
+    finally:
+        if zf is not None:
+            zf.close()
 
     return {
-        "zip_path": str(zip_path),
-        "zip_url": to_media_url(zip_path),
-        "local_folder": str(local_out_dir) if local_out_dir else None,
+        "zip_path": str(zip_path) if zf is not None else "",
+        "zip_url": to_media_url(zip_path) if (zf is not None and not local_zip_target) else "",
+        "zip_name": local_zip_target.name if local_zip_target else f"{bundle_stem}.zip",
+        "local_file": str(local_zip_target) if local_zip_target else None,
+        "local_folder": str(local_zip_target.parent) if local_zip_target else (str(local_out_dir) if local_out_dir else None),
         "clip_count": len(exported_files),
         "files": exported_files,
     }

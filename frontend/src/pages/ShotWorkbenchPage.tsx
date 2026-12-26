@@ -28,6 +28,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { AppLayout } from '../components/AppLayout'
+import { DialogueCheckModal } from '../components/DialogueCheckModal'
 import { ExportModal } from '../components/ExportModal'
 import { FrameLabelerModal } from '../components/FrameLabelerModal'
 import { ImageLightboxModal } from '../components/ImageLightboxModal'
@@ -46,6 +47,8 @@ import {
 import { useStudio } from '../context/StudioContext'
 import type { Asset, BoundAsset, CatalogModelItem, Episode, Project, ScheduledVideoJob, Shot, ShotVersion } from '../types'
 import { renderAssetDisplayName } from '../utils/assetDisplay'
+import { getLastVideoModelKey, setLastVideoModelKey } from '../utils/modelPreferences'
+import { AssetsPage } from './AssetsPage'
 
 const DURATION_PRESETS = [4, 5, 8, 10, 15, 20, 25, 30]
 
@@ -106,6 +109,7 @@ export function ShotWorkbenchPage() {
   const [showVoiceExtractModal, setShowVoiceExtractModal] = useState(false)
   const [showQuickAddAssetModal, setShowQuickAddAssetModal] = useState(false)
   const [replacingAsset, setReplacingAsset] = useState<Asset | null>(null)
+  const [editingAssetId, setEditingAssetId] = useState<string | null>(null)
   const [downloadingEpAssets, setDownloadingEpAssets] = useState(false)
   const [voicePreviewAssetId, setVoicePreviewAssetId] = useState<string | null>(null)
   const [voiceBindAsset, setVoiceBindAsset] = useState<Asset | null>(null)
@@ -120,6 +124,10 @@ export function ShotWorkbenchPage() {
   const [schedules, setSchedules] = useState<ScheduledVideoJob[]>([])
   const [labelerFrameUrl, setLabelerFrameUrl] = useState<string | null>(null)
   const [labelerTimestamp, setLabelerTimestamp] = useState(0)
+  const [labelerFps, setLabelerFps] = useState(24)
+  const [labelerVideoDur, setLabelerVideoDur] = useState(0)
+  const [labelerSeeking, setLabelerSeeking] = useState(false)
+  const [labelerEnhance, setLabelerEnhance] = useState(true)
   const [autoChainPlay, setAutoChainPlay] = useState(false)
   const [submittingShotIds, setSubmittingShotIds] = useState<string[]>([])
 
@@ -281,16 +289,68 @@ export function ShotWorkbenchPage() {
   const currentEp = episodes.find((e) => e.id === episodeId) || episodes[0]
   const currentShot = shots.find((s) => s.id === selectedShotId) || shots[0] || null
 
+  const resolveCatalogModelKey = (rawModelId?: string | null): string | null => {
+    const raw = (rawModelId || '').trim()
+    if (!raw || videoCatalog.length === 0) return null
+    const exact = videoCatalog.find((m) => m.key === raw)
+    if (exact) return exact.key
+    const stripped = raw.includes('::') ? raw.split('::')[1] : raw
+    const byModelId = videoCatalog.find((m) => m.model_id === stripped)
+    if (byModelId) return byModelId.key
+    return null
+  }
+
+  const getVersionModelShortName = (rawModelId?: string | null): string => {
+    const raw = (rawModelId || '').trim()
+    if (!raw) return ''
+    const matched =
+      videoCatalog.find((m) => m.key === raw) ||
+      videoCatalog.find((m) => m.model_id === (raw.includes('::') ? raw.split('::')[1] : raw))
+    if (matched) return matched.name
+    if (raw.includes('::')) return raw.split('::')[1]
+    return ''
+  }
+
+  const latestEpisodeVideoModel = useMemo(() => {
+    const sorted = [...shots].sort((a, b) =>
+      String(b.updated_at || '').localeCompare(String(a.updated_at || '')),
+    )
+    for (const s of sorted) {
+      const vers = (s.versions || []).filter(
+        (v) => v.kind === 'video' || v.kind === 'upscale' || v.kind === 'de_subtitle',
+      )
+      const sel = vers.find((v) => v.is_selected) || vers[0]
+      const cand = sel?.model_id || s.video_model_id || ''
+      if (cand) return cand
+    }
+    return ''
+  }, [shots])
+
   useEffect(() => {
     if (!currentShot) return
     const upgradedPrompt = upgradeLegacyPromptTokens(currentShot.prompt, currentShot.bound_assets)
-    const nextRes = currentShot.resolution || project?.video_resolution || '720P'
-    const nextDur = Math.min(30, Math.max(4, currentShot.duration || 5))
-    const preferredModel =
-      videoCatalog.find((m) => m.key === currentShot.video_model_id)?.key ||
-      currentShot.video_model_id ||
-      videoCatalog[0]?.key ||
-      ''
+    const shotVidVers = currentShot.versions.filter(
+      (v) => v.kind === 'video' || v.kind === 'upscale' || v.kind === 'de_subtitle',
+    )
+    const activeVer = shotVidVers.find((v) => v.is_selected) || shotVidVers[0] || null
+    const nextRes = activeVer?.resolution || currentShot.resolution || project?.video_resolution || '720P'
+    const nextDur = Math.min(30, Math.max(4, activeVer?.duration || currentShot.duration || 5))
+    const lastVideoPref = getLastVideoModelKey()
+    const pickFirstValid = (...cands: Array<string | null | undefined>) => {
+      for (const c of cands) {
+        const raw = (c || '').trim()
+        if (!raw) continue
+        const resolved = resolveCatalogModelKey(raw)
+        if (resolved) return resolved
+        if (videoCatalog.length === 0 && raw.includes('::')) return raw
+      }
+      return videoCatalog[0]?.key || ''
+    }
+    // Generated shot: display the exact model that produced its active video version.
+    // Pending / new shot: ALWAYS default to the user's last selected video model (fallback to episode's latest used model).
+    const preferredModel = activeVer?.model_id
+      ? pickFirstValid(activeVer.model_id, currentShot.video_model_id, lastVideoPref, latestEpisodeVideoModel)
+      : pickFirstValid(lastVideoPref, latestEpisodeVideoModel, currentShot.video_model_id)
     setDraftShotId(currentShot.id)
     setDraftSceneTitle(currentShot.scene_title)
     setDraftPrompt(upgradedPrompt)
@@ -310,18 +370,27 @@ export function ShotWorkbenchPage() {
     setAutoSaveState('idle')
   }, [currentShot?.id])
 
-  // Fill default video model once catalog loads without ever overwriting prompt/title
+  // Fill/resolve video model once catalog loads without ever overwriting user's prompt/title
   useEffect(() => {
     if (!currentShot || videoCatalog.length === 0) return
+    const shotVidVers = currentShot.versions.filter(
+      (v) => v.kind === 'video' || v.kind === 'upscale' || v.kind === 'de_subtitle',
+    )
+    const activeVer = shotVidVers.find((v) => v.is_selected) || shotVidVers[0] || null
+    const lastVideoPref = getLastVideoModelKey()
+    const resolved = activeVer?.model_id
+      ? resolveCatalogModelKey(activeVer.model_id) ||
+        resolveCatalogModelKey(currentShot.video_model_id) ||
+        resolveCatalogModelKey(lastVideoPref) ||
+        resolveCatalogModelKey(latestEpisodeVideoModel)
+      : resolveCatalogModelKey(lastVideoPref) ||
+        resolveCatalogModelKey(latestEpisodeVideoModel) ||
+        resolveCatalogModelKey(currentShot.video_model_id)
     setDraftVideoModel((prev) => {
       if (prev && videoCatalog.some((m) => m.key === prev)) return prev
-      return (
-        videoCatalog.find((m) => m.key === currentShot.video_model_id)?.key ||
-        videoCatalog[0]?.key ||
-        prev
-      )
+      return resolved || videoCatalog[0]?.key || prev
     })
-  }, [videoCatalog.length, currentShot?.id])
+  }, [videoCatalog.length, currentShot?.id, latestEpisodeVideoModel])
 
   const flushPendingSave = (useKeepalive = false) => {
     if (autoSaveTimerRef.current) {
@@ -446,6 +515,7 @@ export function ShotWorkbenchPage() {
 
   const handleModelChange = (nextKey: string) => {
     setDraftVideoModel(nextKey)
+    setLastVideoModelKey(nextKey)
     const found = videoCatalog.find((m) => m.key === nextKey)
     if (!found) return
     if (found.resolutions.length > 0 && !found.resolutions.includes(draftRes)) {
@@ -492,18 +562,23 @@ export function ShotWorkbenchPage() {
     [shots, sceneFilter],
   )
 
-  // Scope assets strictly to current episode by default (while keeping material/audio/undefined accessible)
-  const scopedAssets = useMemo(() => {
+  // Assets strictly scoped to current episode (for inline @chip replacement picker)
+  const episodeOnlyAssets = useMemo(() => {
     const epNum = currentEp?.episode_number
-    if (assetScope === 'all' || !epNum) return assets
+    if (!epNum) return assets
     return assets.filter((a) => {
-      if (a.category === 'material' || a.category === 'audio' || a.category === 'undefined') {
+      if (a.category === 'audio' || a.category === 'undefined') {
         return a.episode_tags.length === 0 || a.episode_tags.includes(epNum)
       }
-      // Characters, scenes, props: strictly match current episode tags so removing an episode hides it immediately
       return a.episode_tags.includes(epNum)
     })
-  }, [assets, assetScope, currentEp?.episode_number])
+  }, [assets, currentEp?.episode_number])
+
+  // Scope assets strictly to current episode by default (while keeping material/audio/undefined accessible)
+  const scopedAssets = useMemo(() => {
+    if (assetScope === 'all') return assets
+    return episodeOnlyAssets
+  }, [assets, assetScope, episodeOnlyAssets])
 
   const tabCounts = useMemo(() => {
     const c: Record<LeftAssetTab, number> = {
@@ -602,6 +677,7 @@ export function ShotWorkbenchPage() {
 
   const handleGenerateVideo = async () => {
     if (!projectId || !currentShot) return
+    if (draftVideoModel) setLastVideoModelKey(draftVideoModel)
     const sid = currentShot.id
     setSubmittingShotIds((prev) => (prev.includes(sid) ? prev : [...prev, sid]))
     try {
@@ -633,40 +709,62 @@ export function ShotWorkbenchPage() {
     if (!projectId || !currentShot || !currentShot.video_url) return
     const v = videoRef.current
     const ts = v?.currentTime || 0
+    v?.pause()
     setLabelerTimestamp(ts)
+    setLabelerSeeking(true)
+
+    try {
+      // Primary: decode exact lossless RGB24 PNG directly from source MP4 via backend FFmpeg
+      const res = await api.extractShotFramePreview(projectId, currentShot.id, ts, labelerEnhance)
+      setLabelerFrameUrl(res.image_data_url)
+      setLabelerTimestamp(res.timestamp_sec)
+      setLabelerFps(res.fps || 24)
+      setLabelerVideoDur(res.duration_sec || v?.duration || 0)
+      setShowLabelerModal(true)
+      return
+    } catch {
+      // Fallback to browser video canvas if backend preview endpoint is temporarily unavailable
+    } finally {
+      setLabelerSeeking(false)
+    }
 
     if (v && v.videoWidth > 0 && v.videoHeight > 0) {
       try {
-        v.pause()
         const canvas = document.createElement('canvas')
         canvas.width = v.videoWidth
         canvas.height = v.videoHeight
         const ctx = canvas.getContext('2d')!
         ctx.drawImage(v, 0, 0, canvas.width, canvas.height)
         setLabelerFrameUrl(canvas.toDataURL('image/png'))
+        setLabelerFps(24)
+        setLabelerVideoDur(v.duration || 0)
         setShowLabelerModal(true)
         return
       } catch {
-        // Fallback to backend ffmpeg frame extraction
+        // Fallback below
       }
     }
 
+    notify('截取当前帧失败，请确认视频已生成完毕', 'error')
+  }
+
+  const handleSeekLabelerFrame = async (nextTs: number, enhanceOverride?: boolean) => {
+    if (!projectId || !currentShot) return
+    const useEnhance = enhanceOverride !== undefined ? enhanceOverride : labelerEnhance
+    setLabelerSeeking(true)
     try {
-      const res = await api.captureShotFrame(projectId, currentShot.id, {
-        timestamp_sec: ts,
-        set_as_next_first_frame: false,
-      })
-      const resp = await fetch(res.image_url)
-      const blob = await resp.blob()
-      const dataUrl = await new Promise<string>((resolve) => {
-        const reader = new FileReader()
-        reader.onload = () => resolve(String(reader.result || ''))
-        reader.readAsDataURL(blob)
-      })
-      setLabelerFrameUrl(dataUrl)
-      setShowLabelerModal(true)
+      const res = await api.extractShotFramePreview(projectId, currentShot.id, nextTs, useEnhance)
+      setLabelerFrameUrl(res.image_data_url)
+      setLabelerTimestamp(res.timestamp_sec)
+      if (res.fps) setLabelerFps(res.fps)
+      if (res.duration_sec) setLabelerVideoDur(res.duration_sec)
+      if (videoRef.current && Number.isFinite(res.timestamp_sec)) {
+        videoRef.current.currentTime = res.timestamp_sec
+      }
     } catch (e: any) {
-      notify(e.message || '截取当前帧失败', 'error')
+      notify(e?.message || '切换帧失败', 'error')
+    } finally {
+      setLabelerSeeking(false)
     }
   }
 
@@ -862,17 +960,6 @@ export function ShotWorkbenchPage() {
       topRight={
         <div className="flex items-center gap-2">
           <button
-            onClick={() => {
-              flushPendingSave(true)
-              setShowSlateModal(true)
-            }}
-            className="studio-btn text-xs"
-            title="v4.4.20 逐镜接戏：复制本集备料给 Gemini / 粘贴单条母带自动绑图建镜"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" /> 逐镜拆镜
-          </button>
-
-          <button
             onClick={() => setShowExportModal(true)}
             disabled={shots.every((s) => !s.video_url)}
             className="studio-btn-primary text-xs"
@@ -1061,7 +1148,7 @@ export function ShotWorkbenchPage() {
                               </div>
                             )}
 
-                            <div className="absolute inset-0 flex flex-col items-center justify-end gap-1 bg-black/58 opacity-0 backdrop-blur-[2px] transition group-hover:opacity-100 p-1.5">
+                            <div className="absolute inset-0 flex flex-col items-center justify-end gap-1 bg-black/62 opacity-0 transition group-hover:opacity-100 p-1.5">
                               <button
                                 type="button"
                                 onClick={async (e) => {
@@ -1101,67 +1188,95 @@ export function ShotWorkbenchPage() {
                                     e.stopPropagation()
                                     setLightbox({ src: a.image_url!, title: a.name })
                                   }}
-                                  className="absolute left-8 top-1.5 rounded-lg bg-black/65 p-1 text-white/85 hover:bg-[var(--accent)] hover:text-white transition"
+                                  className="absolute left-8 top-1.5 rounded-lg bg-black/65 p-1 text-white/85 hover:bg-[var(--accent)] hover:text-white transition cursor-pointer"
                                   title="放大查看原图"
                                 >
                                   <ZoomIn className="h-3 w-3" />
                                 </button>
                               )}
-
-                              {currentShot &&
-                                !a.image_url &&
-                                a.category !== 'material' &&
-                                a.category !== 'undefined' &&
-                                !isAudio && (
-                                <button
-                                  onClick={() => {
-                                    const returnPath = `/projects/${projectId}/episodes/${episodeId}/video?shotId=${currentShot.id}`
-                                    const epParam = currentEp?.episode_number
-                                      ? `&episode=${currentEp.episode_number}`
-                                      : ''
-                                    navigate(
-                                      `/projects/${projectId}/assets?category=${a.category}&assetId=${a.id}${epParam}&returnTo=${encodeURIComponent(returnPath)}`,
-                                    )
-                                  }}
-                                  className="w-full rounded-lg bg-amber-500 py-1 text-[10.5px] font-medium text-white shadow hover:bg-amber-400 active:scale-95 transition inline-flex items-center justify-center gap-1"
-                                >
-                                  <Sparkles className="h-3 w-3" /> 去生图
-                                </button>
-                              )}
-                              <div className="flex w-full items-center gap-1">
+                              {a.category === 'character' && !hasVoice && !assetGen && (
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation()
-                                    setReplacingAsset(a)
+                                    setVoiceBindAsset(a)
                                   }}
-                                  className="shrink-0 rounded-lg bg-white/95 px-2 py-1 text-[10.5px] font-semibold text-slate-800 shadow-sm ring-1 ring-black/12 hover:bg-white active:scale-95 transition inline-flex items-center justify-center gap-0.5 cursor-pointer"
-                                  title="替换该资产（支持自定义上传或选模型生图，全项目同步更新）"
+                                  className="absolute right-1.5 top-1.5 inline-flex items-center gap-0.5 rounded-lg bg-emerald-600/95 px-1.5 py-0.5 text-[9.5px] font-semibold text-white shadow-sm hover:bg-emerald-500 active:scale-95 transition cursor-pointer"
+                                  title={`为「${a.name}」上传音色音频（自动同步同人物所有服装）`}
                                 >
-                                  <RefreshCw className="h-2.5 w-2.5 text-[var(--accent)]" /> 替换
+                                  <Mic className="h-2.5 w-2.5" /> 上传音色
                                 </button>
-                                {currentShot && (
+                              )}
+
+                              {!a.image_url && !isAudio ? (
+                                <div className="flex w-full items-center gap-1">
                                   <button
                                     type="button"
-                                    onClick={() => handleInsertAssetIntoPrompt(a)}
-                                    className={`flex-1 min-w-0 truncate rounded-lg py-1 px-1.5 text-[10.5px] font-medium text-white shadow hover:opacity-90 active:scale-95 transition inline-flex items-center justify-center gap-1 cursor-pointer ${
-                                      hasVoice ? 'bg-emerald-600' : 'bg-[var(--accent)]'
-                                    }`}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      videoRef.current?.pause()
+                                      setEditingAssetId(a.id)
+                                    }}
+                                    className="flex-1 min-w-0 truncate rounded-lg bg-amber-500 py-1 px-1.5 text-[10.5px] font-medium text-white shadow hover:bg-amber-400 active:scale-95 transition inline-flex items-center justify-center gap-1 cursor-pointer"
+                                    title="弹窗打开完整资产编辑页，上传或生成定妆图（关闭后返回当前页面）"
                                   >
-                                    {isAudio ? (
-                                      <>
-                                        <Volume2 className="h-3 w-3 shrink-0" /> 引用
-                                      </>
-                                    ) : hasVoice ? (
-                                      <>
-                                        <Volume2 className="h-3 w-3 shrink-0" /> 图+音色
-                                      </>
-                                    ) : (
-                                      '+ 引用'
-                                    )}
+                                    <Upload className="h-3 w-3 shrink-0" /> 去上传 / 生图
                                   </button>
-                                )}
-                              </div>
+                                  {currentShot && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleInsertAssetIntoPrompt(a)}
+                                      className="shrink-0 rounded-lg bg-[var(--accent)] py-1 px-1.5 text-[10.5px] font-medium text-white shadow hover:opacity-90 active:scale-95 transition inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                                    >
+                                      + 引用
+                                    </button>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="flex w-full items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      if (isAudio) {
+                                        setReplacingAsset(a)
+                                      } else {
+                                        videoRef.current?.pause()
+                                        setEditingAssetId(a.id)
+                                      }
+                                    }}
+                                    className="shrink-0 rounded-lg bg-white/95 px-2 py-1 text-[10.5px] font-semibold text-slate-800 shadow-sm ring-1 ring-black/12 hover:bg-white active:scale-95 transition inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                                    title={
+                                      isAudio
+                                        ? '替换该音频文件（全项目同步更新）'
+                                        : '弹窗打开完整资产编辑页（支持上传、选模型生图、洗图、标注重绘，关闭后返回当前页面）'
+                                    }
+                                  >
+                                    <RefreshCw className="h-2.5 w-2.5 text-[var(--accent)]" /> 替换
+                                  </button>
+                                  {currentShot && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleInsertAssetIntoPrompt(a)}
+                                      className={`flex-1 min-w-0 truncate rounded-lg py-1 px-1.5 text-[10.5px] font-medium text-white shadow hover:opacity-90 active:scale-95 transition inline-flex items-center justify-center gap-1 cursor-pointer ${
+                                        hasVoice ? 'bg-emerald-600' : 'bg-[var(--accent)]'
+                                      }`}
+                                    >
+                                      {isAudio ? (
+                                        <>
+                                          <Volume2 className="h-3 w-3 shrink-0" /> 引用
+                                        </>
+                                      ) : hasVoice ? (
+                                        <>
+                                          <Volume2 className="h-3 w-3 shrink-0" /> 图+音色
+                                        </>
+                                      ) : (
+                                        '+ 引用'
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
                             </div>
 
                             {hasVoice && !assetGen && (
@@ -1171,7 +1286,7 @@ export function ShotWorkbenchPage() {
                                   e.stopPropagation()
                                   setVoicePreviewAssetId(a.id)
                                 }}
-                                className="absolute right-1 top-1 z-20 inline-flex items-center gap-0.5 rounded-full bg-emerald-600/95 px-1.5 py-0.5 text-[9px] font-medium text-white shadow-sm backdrop-blur-sm hover:bg-emerald-500 active:scale-95 transition cursor-pointer"
+                                className="absolute right-1 top-1 z-20 inline-flex items-center gap-0.5 rounded-full bg-emerald-600/95 px-1.5 py-0.5 text-[9px] font-medium text-white shadow-sm hover:bg-emerald-500 active:scale-95 transition cursor-pointer"
                                 title={`点击试听：${a.voice_config?.name || a.name}`}
                               >
                                 <Volume2 className="h-2.5 w-2.5" /> {isAudio ? '试听' : '音色'}
@@ -1282,11 +1397,15 @@ export function ShotWorkbenchPage() {
                         {currentShot.versions.length})
                       </button>
                       <button
-                        onClick={() => setShowScriptDrawer(true)}
-                        className="studio-icon-btn"
-                        title="剧本对照"
+                        type="button"
+                        onClick={() => {
+                          videoRef.current?.pause()
+                          setShowScriptDrawer(true)
+                        }}
+                        className="studio-btn text-xs py-1.5 px-2.5 cursor-pointer"
+                        title="弹出原剧本并与视频语音实时对照核查台词"
                       >
-                        <FileText className="h-4 w-4" />
+                        <FileText className="h-3.5 w-3.5 text-[var(--accent)]" /> 对照台词
                       </button>
                     </div>
                   </div>
@@ -1303,17 +1422,51 @@ export function ShotWorkbenchPage() {
                             const charCount = draftPrompt
                               .replace(/\[\[asset:[^|\]]+\|([^\]]+)\]\]/g, '@$1')
                               .trim().length
+                            const refIds = extractAssetIdsFromPrompt(draftPrompt)
+                            let imgAssetCount = 0
+                            let pendingImgCount = 0
+                            for (const rid of refIds) {
+                              const found = assets.find((a) => a.id === rid)
+                              if (found?.category === 'audio') continue
+                              imgAssetCount += 1
+                              if (found && !found.image_url) pendingImgCount += 1
+                            }
+                            const modelMaxImg = activeCatalogModel?.max_images || 0
+                            const overLimit = modelMaxImg > 0 && imgAssetCount > modelMaxImg
                             return (
-                              <span
-                                className={`font-mono text-[11px] ${
-                                  charCount > 6000
-                                    ? 'text-amber-600 dark:text-amber-400 font-medium'
-                                    : 'text-[var(--text-muted)]'
-                                }`}
-                                title="当前分镜提示词总字数"
-                              >
-                                {charCount.toLocaleString()} 字
-                              </span>
+                              <>
+                                <span
+                                  className={`font-mono text-[11px] ${
+                                    charCount > 6000
+                                      ? 'text-amber-600 dark:text-amber-400 font-medium'
+                                      : 'text-[var(--text-muted)]'
+                                  }`}
+                                  title="当前分镜提示词总字数"
+                                >
+                                  {charCount.toLocaleString()} 字
+                                </span>
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] ${
+                                    overLimit
+                                      ? 'bg-amber-500/15 font-semibold text-amber-700 dark:text-amber-300'
+                                      : imgAssetCount > 0
+                                        ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]'
+                                        : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                                  }`}
+                                  title={
+                                    `当前分镜共引用 ${imgAssetCount} 张资产图（已按资产去重，不含纯音频）` +
+                                    (pendingImgCount > 0 ? `，其中 ${pendingImgCount} 张待出图` : '') +
+                                    (modelMaxImg > 0
+                                      ? `；当前模型标称参考图上限为 ${modelMaxImg} 张${overLimit ? '（已超出，提交时仍会全量上传，接口可能报错）' : ''}`
+                                      : '')
+                                  }
+                                >
+                                  {imgAssetCount} 张资产图
+                                  {pendingImgCount > 0 && (
+                                    <span className="text-[10px] opacity-80">({pendingImgCount}待图)</span>
+                                  )}
+                                </span>
+                              </>
                             )
                           })()}
                           {autoSaveState === 'saving' && (
@@ -1324,6 +1477,17 @@ export function ShotWorkbenchPage() {
                           )}
                         </div>
                         <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              flushPendingSave(true)
+                              setShowSlateModal(true)
+                            }}
+                            className="studio-btn text-xs py-1 px-2.5"
+                            title="v4.4.20 逐镜接戏：复制本集备料给 Gemini / 粘贴单条母带自动绑图建镜"
+                          >
+                            <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" /> 逐镜拆镜
+                          </button>
                           <button
                             onClick={async () => {
                               const ok = await richEditorRef.current?.copyAll()
@@ -1352,6 +1516,7 @@ export function ShotWorkbenchPage() {
                         onChange={(nextVal) => setDraftPrompt(nextVal)}
                         assets={assets}
                         mentionAssets={scopedAssets}
+                        episodeAssets={episodeOnlyAssets}
                         showSyncedVoices={true}
                         excludedVoiceAssetIds={excludedVoiceIds}
                         onExcludedVoiceAssetIdsChange={setExcludedVoiceIds}
@@ -1360,7 +1525,7 @@ export function ShotWorkbenchPage() {
                   </div>
 
                   {/* Bottom Video Model Bar */}
-                  <div className="glass-bar border-t border-[var(--hairline)] px-5 py-3">
+                  <div className="bg-[var(--bg-surface)] border-t border-[var(--hairline)] px-5 py-3">
                     <div className="flex flex-wrap items-center gap-2">
                       {/* Concrete Live Video Model Selector */}
                       <div className="flex items-center gap-1">
@@ -1587,6 +1752,9 @@ export function ShotWorkbenchPage() {
                       key={currentShot.video_url}
                       src={currentShot.video_url}
                       controls
+                      playsInline
+                      preload="auto"
+                      style={{ transform: 'translateZ(0)' }}
                       onEnded={() => {
                         if (!autoChainPlay || !currentShot) return
                         const idx = shots.findIndex((s) => s.id === currentShot.id)
@@ -1679,44 +1847,79 @@ export function ShotWorkbenchPage() {
                       </div>
                     </div>
                     <div className="max-h-24 overflow-y-auto space-y-1 pr-0.5">
-                      {currentVideoVersions.map((v) => (
-                        <div
-                          key={v.id}
-                          onClick={async () => {
-                            if (!projectId) return
-                            const updated = await api.selectShotVersion(
-                              projectId,
-                              currentShot.id,
-                              v.id,
-                            )
-                            setShots((p) => p.map((s) => (s.id === updated.id ? updated : s)))
-                            notify(`已切换：${v.label}`, 'success')
-                          }}
-                          className={`row-item flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left text-xs ${
-                            v.is_selected
-                              ? 'bg-[var(--success-soft)] text-[var(--success)] font-medium'
-                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                          }`}
-                        >
-                          <span className="truncate">{v.label}</span>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setInspectingVersion(v)
-                              }}
-                              className="rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--accent-text)] transition"
-                              title="查看该版本当时使用的提示词"
-                            >
-                              提示词
-                            </button>
-                            <span className="text-[10px]">
-                              {v.resolution} {v.is_selected ? '✓' : ''}
-                            </span>
+                      {currentVideoVersions.map((v) => {
+                        const verModelName = getVersionModelShortName(v.model_id)
+                        return (
+                          <div
+                            key={v.id}
+                            onClick={async () => {
+                              if (!projectId) return
+                              const updated = await api.selectShotVersion(
+                                projectId,
+                                currentShot.id,
+                                v.id,
+                              )
+                              setShots((p) => p.map((s) => (s.id === updated.id ? updated : s)))
+                              const matchedKey = resolveCatalogModelKey(v.model_id)
+                              const nextModel = matchedKey || draftVideoModel
+                              const nextRes = v.resolution || draftRes
+                              const nextDur = v.duration
+                                ? Math.min(30, Math.max(4, v.duration))
+                                : draftDuration
+                              if (matchedKey) setDraftVideoModel(matchedKey)
+                              if (v.resolution) setDraftRes(v.resolution)
+                              if (v.duration) setDraftDuration(nextDur)
+                              savedSnapshotRef.current = JSON.stringify({
+                                id: currentShot.id,
+                                scene_title: draftSceneTitle,
+                                prompt: draftPrompt,
+                                resolution: nextRes,
+                                duration: nextDur,
+                                video_model_id: nextModel,
+                              })
+                              notify(
+                                verModelName
+                                  ? `已切换：${v.label}（${verModelName}）`
+                                  : `已切换：${v.label}`,
+                                'success',
+                              )
+                            }}
+                            className={`row-item flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left text-xs ${
+                              v.is_selected
+                                ? 'bg-[var(--success-soft)] text-[var(--success)] font-medium'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="truncate shrink-0">{v.label}</span>
+                              {verModelName && (
+                                <span
+                                  className="truncate rounded bg-black/5 dark:bg-white/10 px-1.5 py-0.5 text-[9.5px] font-normal text-[var(--text-muted)]"
+                                  title={`生成模型：${verModelName}`}
+                                >
+                                  {verModelName}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setInspectingVersion(v)
+                                }}
+                                className="rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--accent-text)] transition"
+                                title="查看该版本当时使用的提示词"
+                              >
+                                提示词
+                              </button>
+                              <span className="text-[10px]">
+                                {v.resolution} {v.is_selected ? '✓' : ''}
+                              </span>
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        )
+                      })}
                     </div>
                   </div>
                 )}
@@ -1725,7 +1928,7 @@ export function ShotWorkbenchPage() {
           </div>
 
           {/* Bottom Shot Timeline Strip */}
-          <div className="glass-bar flex h-40 shrink-0 flex-col border-t border-[var(--hairline)]">
+          <div className="bg-[var(--bg-surface)] flex h-40 shrink-0 flex-col border-t border-[var(--hairline)]">
             <div className="flex items-center justify-between border-b border-[var(--hairline)] px-5 py-2">
               <div className="flex items-center gap-1.5 overflow-x-auto">
                 <button
@@ -1884,7 +2087,14 @@ export function ShotWorkbenchPage() {
                         style={{ backgroundColor: 'var(--bg-media)' }}
                       >
                         {s.video_url ? (
-                          <video src={s.video_url} muted className="h-full w-full object-cover" />
+                          <video
+                            src={s.video_url}
+                            muted
+                            preload="metadata"
+                            playsInline
+                            disablePictureInPicture
+                            className="h-full w-full object-cover pointer-events-none"
+                          />
                         ) : !shotGen ? (
                           <div className="flex h-full items-center justify-center text-[10px] text-[var(--text-muted)]">
                             待生成
@@ -1897,15 +2107,15 @@ export function ShotWorkbenchPage() {
                           </div>
                         )}
                         <span
-                          className={`absolute left-1.5 top-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] backdrop-blur-sm ${
+                          className={`absolute left-1.5 top-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] ${
                             active && !multiSelectMode
                               ? 'bg-[var(--accent)] text-white font-bold shadow-sm'
-                              : 'bg-black/65 text-white'
+                              : 'bg-black/75 text-white'
                           }`}
                         >
                           {active && !multiSelectMode ? `当前 #${s.order_index}` : `#${s.order_index}`}
                         </span>
-                        <span className="absolute right-1.5 top-1 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] text-white/90 backdrop-blur-sm">
+                        <span className="absolute right-1.5 top-1 rounded-md bg-black/75 px-1.5 py-0.5 text-[10px] text-white/95">
                           {s.duration}s
                         </span>
                         {!multiSelectMode && !shotGen && (
@@ -1916,7 +2126,7 @@ export function ShotWorkbenchPage() {
                               flushPendingSave(false)
                               setSingleScheduleShot(s)
                             }}
-                            className={`absolute bottom-1 left-1.5 inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 font-mono text-[9px] font-semibold shadow-sm backdrop-blur-sm transition ${
+                            className={`absolute bottom-1 left-1.5 inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 font-mono text-[9px] font-semibold shadow-sm transition ${
                               scheduledTimeByShotId.has(s.id)
                                 ? 'bg-amber-500/95 text-white hover:bg-amber-600'
                                 : 'bg-black/65 text-white/85 opacity-0 hover:bg-[var(--accent)] hover:text-white group-hover:opacity-100'
@@ -2018,6 +2228,7 @@ export function ShotWorkbenchPage() {
         <div className="space-y-3">
           {(currentShot?.versions || []).map((v) => {
             const expanded = Boolean(expandedVersionPrompts[v.id])
+            const verModelName = getVersionModelShortName(v.model_id)
             return (
               <div
                 key={v.id}
@@ -2026,10 +2237,15 @@ export function ShotWorkbenchPage() {
                 }`}
               >
                 <div className="flex items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-1.5 min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                     <span className="font-semibold text-[var(--text-primary)] truncate">
                       {v.label}
                     </span>
+                    {verModelName && (
+                      <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)]">
+                        {verModelName}
+                      </span>
+                    )}
                     <span className="text-[10px] text-[var(--text-muted)] shrink-0">
                       {v.resolution || ''}
                       {v.duration ? ` · ${v.duration}s` : ''}
@@ -2040,9 +2256,31 @@ export function ShotWorkbenchPage() {
                       if (!projectId || !currentShot) return
                       const updated = await api.selectShotVersion(projectId, currentShot.id, v.id)
                       setShots((p) => p.map((s) => (s.id === updated.id ? updated : s)))
-                      notify(`已采纳 ${v.label}`, 'success')
+                      const matchedKey = resolveCatalogModelKey(v.model_id)
+                      const nextModel = matchedKey || draftVideoModel
+                      const nextRes = v.resolution || draftRes
+                      const nextDur = v.duration
+                        ? Math.min(30, Math.max(4, v.duration))
+                        : draftDuration
+                      if (matchedKey) setDraftVideoModel(matchedKey)
+                      if (v.resolution) setDraftRes(v.resolution)
+                      if (v.duration) setDraftDuration(nextDur)
+                      savedSnapshotRef.current = JSON.stringify({
+                        id: currentShot.id,
+                        scene_title: draftSceneTitle,
+                        prompt: draftPrompt,
+                        resolution: nextRes,
+                        duration: nextDur,
+                        video_model_id: nextModel,
+                      })
+                      notify(
+                        verModelName
+                          ? `已采纳 ${v.label}（${verModelName}）`
+                          : `已采纳 ${v.label}`,
+                        'success',
+                      )
                     }}
-                    className="shrink-0 font-medium text-[var(--accent-text)] hover:underline"
+                    className="shrink-0 font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
                   >
                     {v.is_selected ? '当前使用' : '切换使用'}
                   </button>
@@ -2050,7 +2288,12 @@ export function ShotWorkbenchPage() {
                 {v.kind === 'first_frame' || v.kind === 'last_frame' ? (
                   <img src={v.media_url} className="max-h-40 rounded-xl object-contain bg-black" />
                 ) : (
-                  <video src={v.media_url} controls className="max-h-44 w-full rounded-xl bg-black" />
+                  <video
+                    src={v.media_url}
+                    controls
+                    preload="metadata"
+                    className="max-h-44 w-full rounded-xl bg-black"
+                  />
                 )}
 
                 <div className="rounded-xl bg-[var(--bg-surface)]/80 p-2.5 space-y-1.5 border border-[var(--hairline)]">
@@ -2149,17 +2392,16 @@ export function ShotWorkbenchPage() {
         )}
       </Modal>
 
-      {/* Script Preview Drawer */}
-      <Drawer
-        open={showScriptDrawer && Boolean(currentEp)}
-        onClose={() => setShowScriptDrawer(false)}
-        title={currentEp?.title || '剧本对照'}
-        subtitle="单集原剧本"
-      >
-        <pre className="whitespace-pre-wrap font-mono text-xs leading-7 text-[var(--text-secondary)]">
-          {currentEp?.script_content}
-        </pre>
-      </Drawer>
+      {/* Dialogue Check & Live Script Sync Modal */}
+      {projectId && (
+        <DialogueCheckModal
+          open={showScriptDrawer && Boolean(currentEp)}
+          onClose={() => setShowScriptDrawer(false)}
+          projectId={projectId}
+          episode={currentEp}
+          shot={currentShot}
+        />
+      )}
 
       {/* Deleted Shots Restore Modal */}
       <Modal
@@ -2197,6 +2439,15 @@ export function ShotWorkbenchPage() {
           onClose={() => setShowLabelerModal(false)}
           frameDataUrl={labelerFrameUrl}
           timestampSec={labelerTimestamp}
+          fps={labelerFps}
+          videoDuration={labelerVideoDur}
+          seekingFrame={labelerSeeking}
+          enhanceFrame={labelerEnhance}
+          onToggleEnhanceFrame={(next) => {
+            setLabelerEnhance(next)
+            return handleSeekLabelerFrame(labelerTimestamp, next)
+          }}
+          onSeekFrame={handleSeekLabelerFrame}
           shotOrderIndex={currentShot.order_index}
           shotPrompt={draftPrompt}
           episodeNumber={currentEp?.episode_number}
@@ -2416,6 +2667,7 @@ export function ShotWorkbenchPage() {
           open={showExportModal}
           onClose={() => setShowExportModal(false)}
           projectId={projectId}
+          projectName={project?.name || ''}
           episode={currentEp}
           shots={shots}
         />
@@ -2510,6 +2762,20 @@ export function ShotWorkbenchPage() {
           onSuccess={async (targetCategory) => {
             setLeftTab(targetCategory)
             await loadData()
+          }}
+        />
+      )}
+
+      {projectId && editingAssetId && (
+        <AssetsPage
+          modalProjectId={projectId}
+          modalAssetId={editingAssetId}
+          onModalClose={() => {
+            setEditingAssetId(null)
+            loadData()
+          }}
+          onModalAssetsChanged={() => {
+            loadData()
           }}
         />
       )}

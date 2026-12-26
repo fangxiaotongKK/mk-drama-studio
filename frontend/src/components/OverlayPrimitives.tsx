@@ -7,6 +7,7 @@ interface ModalProps {
   title: string
   subtitle?: string
   maxWidthClass?: string
+  disableBackdropBlur?: boolean
   children: React.ReactNode
   footer?: React.ReactNode
 }
@@ -23,6 +24,7 @@ export function Modal({
   title,
   subtitle,
   maxWidthClass = 'max-w-lg',
+  disableBackdropBlur = false,
   children,
   footer,
 }: ModalProps) {
@@ -58,7 +60,9 @@ export function Modal({
         if (e.target === e.currentTarget) onClose()
       }}
       style={{ backgroundColor: 'var(--overlay-backdrop)' }}
-      className={`fixed inset-0 z-50 flex items-center justify-center p-5 backdrop-blur-[6px] overlay-fade ${
+      className={`fixed inset-0 z-50 flex items-center justify-center p-5 ${
+        disableBackdropBlur ? '' : 'backdrop-blur-[6px]'
+      } overlay-fade ${
         visible ? 'opacity-100' : 'opacity-0'
       }`}
     >

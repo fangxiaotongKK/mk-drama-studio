@@ -6,6 +6,7 @@
 """
 
 import json
+import math
 import os
 import re
 import shutil
@@ -535,7 +536,7 @@ def import_bridge_json(project_id: str, body: BridgeImportRequest):
                         dumps(bound),
                         str(sh.get("generation_mode") or "multi_ref"),
                         proj["video_resolution"] or "720P",
-                        int(sh.get("duration") or 5),
+                        max(4, min(30, int(math.ceil(round(float(sh.get("duration") or 5), 6))))),
                         ts,
                         ts,
                     ),
@@ -767,20 +768,20 @@ def _parse_slate_meta(
         sc_span = f"{raw_start}~{raw_end}" if raw_end else raw_start
         slate_code = f"Ep{m_code.group(1)}-Sc{sc_span}" + (f"-Slate{slate_idx}" if slate_idx else "")
 
-    # Parse total duration from 【场记】 line first
+    # Parse total duration from 【场记】 line first — always ceil ("只能多不能少")
     duration = 15
-    m_dur = re.search(r"【场记】[^\n]*?[｜|]\s*(\d+(?:\.\d+)?)\s*秒", slate_text)
+    m_dur = re.search(r"【场记】[^\n]*?[｜|]\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)", slate_text, re.IGNORECASE)
     if not m_dur:
-        m_dur = re.search(r"总时长[：:]?\s*(\d+(?:\.\d+)?)\s*秒", slate_text)
+        m_dur = re.search(r"总时长[：:]?\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)", slate_text, re.IGNORECASE)
     if m_dur:
-        duration = round(float(m_dur.group(1)))
+        duration = math.ceil(round(float(m_dur.group(1)), 6))
     else:
         shot_durs = [
             float(d)
-            for d in re.findall(r"Shot\s*\d+\s*[\[\(【]\s*(\d+(?:\.\d+)?)\s*秒", slate_text, re.IGNORECASE)
+            for d in re.findall(r"Shot\s*\d+\s*[\[\(【]\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)", slate_text, re.IGNORECASE)
         ]
         if shot_durs:
-            duration = round(sum(shot_durs))
+            duration = math.ceil(round(sum(shot_durs), 6))
     duration = max(4, min(30, int(duration)))
 
     # Match real scene header from episode script using primary_code (e.g. '2-1' for '2-1~2-2')
