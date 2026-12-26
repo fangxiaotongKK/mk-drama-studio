@@ -96,6 +96,7 @@ def init_db() -> None:
                 voice_config_json TEXT NOT NULL DEFAULT '{}',
                 status TEXT NOT NULL DEFAULT 'pending',
                 extra_json TEXT NOT NULL DEFAULT '{}',
+                deleted_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -223,3 +224,6 @@ def init_db() -> None:
         proj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
         if "storyboard_rules" not in proj_cols:
             conn.execute("ALTER TABLE projects ADD COLUMN storyboard_rules TEXT NOT NULL DEFAULT ''")
+        asset_cols = {r["name"] for r in conn.execute("PRAGMA table_info(assets)").fetchall()}
+        if "deleted_at" not in asset_cols:
+            conn.execute("ALTER TABLE assets ADD COLUMN deleted_at TEXT")

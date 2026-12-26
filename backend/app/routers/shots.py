@@ -539,6 +539,14 @@ def save_shot_staging(project_id: str, shot_id: str, body: StagingSaveBody):
             """,
             (aid, project_id, mat_name, ep_tags_json, media_url, str(out_path), ts, ts),
         )
+        conn.execute(
+            """
+            INSERT INTO asset_versions (id, asset_id, version_number, label, image_url, image_path, prompt,
+                                        resolution, quality, is_selected, created_at)
+            VALUES (?, ?, 1, 'V001-站位原图', ?, ?, '', '原图', '无损原图', 1, ?)
+            """,
+            (f"av_{uuid.uuid4().hex[:10]}", aid, media_url, str(out_path), ts),
+        )
 
         bound = loads(shot["bound_assets_json"], [])
         if body.bind_to_shot:
@@ -632,6 +640,14 @@ def capture_shot_frame(project_id: str, shot_id: str, body: FrameCaptureBody):
             """,
             (aid, project_id, mat_name, ep_tags_json, media_url, str(out_path), ts, ts),
         )
+        conn.execute(
+            """
+            INSERT INTO asset_versions (id, asset_id, version_number, label, image_url, image_path, prompt,
+                                        resolution, quality, is_selected, created_at)
+            VALUES (?, ?, 1, 'V001-截帧原图', ?, ?, '', '原图', '无损原图', 1, ?)
+            """,
+            (f"av_{uuid.uuid4().hex[:10]}", aid, media_url, str(out_path), ts),
+        )
 
         next_shot_id = None
         if body.set_as_next_first_frame:
@@ -683,6 +699,14 @@ def save_labeled_frame(project_id: str, shot_id: str, body: SaveLabeledFrameBody
             VALUES (?, ?, 'material', NULL, ?, '截帧自动标人站位参考图', '', ?, ?, ?, 'ready', ?, ?)
             """,
             (aid, project_id, mat_name, ep_tags_json, media_url, str(out_path), ts, ts),
+        )
+        conn.execute(
+            """
+            INSERT INTO asset_versions (id, asset_id, version_number, label, image_url, image_path, prompt,
+                                        resolution, quality, is_selected, created_at)
+            VALUES (?, ?, 1, 'V001-标人原图', ?, ?, '', '原图', '无损原图', 1, ?)
+            """,
+            (f"av_{uuid.uuid4().hex[:10]}", aid, media_url, str(out_path), ts),
         )
 
         next_shot_id = None

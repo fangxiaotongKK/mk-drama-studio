@@ -138,7 +138,11 @@ export const api = {
       ready_image_count?: number
       char_count: number
     }>(`/api/projects/${projectId}/bridge/export-slate-prep`, 'POST', data),
-  openEpisodeAssetsFolder: (projectId: string, episodeId: string) =>
+  openEpisodeAssetsFolder: (
+    projectId: string,
+    episodeId: string,
+    includeMaterialIds: string[] = [],
+  ) =>
     jsonReq<{
       ok: boolean
       count: number
@@ -148,6 +152,7 @@ export const api = {
     }>(`/api/projects/${projectId}/bridge/open-episode-assets-folder`, 'POST', {
       episode_id: episodeId,
       open_folder: true,
+      include_material_ids: includeMaterialIds,
     }),
   importSlateText: (
     projectId: string,
@@ -184,6 +189,8 @@ export const api = {
     const qs = q.toString()
     return req<Asset[]>(`/api/projects/${projectId}/assets${qs ? `?${qs}` : ''}`)
   },
+  listDeletedAssets: (projectId: string) =>
+    req<Asset[]>(`/api/projects/${projectId}/assets?only_deleted=true`),
   createAsset: (
     projectId: string,
     data: {
@@ -199,8 +206,15 @@ export const api = {
   ) => jsonReq<Asset>(`/api/projects/${projectId}/assets`, 'POST', data),
   updateAsset: (projectId: string, assetId: string, data: Partial<Asset>) =>
     jsonReq<Asset>(`/api/projects/${projectId}/assets/${assetId}`, 'PATCH', data),
-  deleteAsset: (projectId: string, assetId: string) =>
-    jsonReq<{ ok: boolean }>(`/api/projects/${projectId}/assets/${assetId}`, 'DELETE'),
+  deleteAsset: (projectId: string, assetId: string, permanent = false) =>
+    jsonReq<{ ok: boolean; permanent?: boolean }>(
+      `/api/projects/${projectId}/assets/${assetId}${permanent ? '?permanent=true' : ''}`,
+      'DELETE',
+    ),
+  restoreAsset: (projectId: string, assetId: string) =>
+    jsonReq<Asset>(`/api/projects/${projectId}/assets/${assetId}/restore`, 'POST'),
+  clearAssetTrash: (projectId: string) =>
+    jsonReq<{ ok: boolean; removed: number }>(`/api/projects/${projectId}/assets/trash/clear`, 'POST'),
   uploadAssetImage: (projectId: string, assetId: string, file: File, label?: string) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -305,6 +319,40 @@ export const api = {
       'POST',
       assetIds,
     ),
+  exportAssetsExcel: (
+    projectId: string,
+    layout: 'stacked' | 'single_row' = 'stacked',
+    targetPath?: string | null,
+  ) =>
+    jsonReq<{
+      file_path: string
+      file_url?: string | null
+      filename: string
+      layout: string
+      counts: {
+        character_groups: number
+        scene_groups: number
+        prop_groups: number
+        embedded_images: number
+      }
+    }>(`/api/projects/${projectId}/assets/export-excel`, 'POST', {
+      layout,
+      target_path: targetPath || null,
+    }),
+  importAssetsExcel: (projectId: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return req<{
+      ok: boolean
+      created: number
+      updated: number
+      images_imported: number
+      per_category: { character: number; scene: number; prop: number }
+    }>(`/api/projects/${projectId}/assets/import-excel`, {
+      method: 'POST',
+      body: fd,
+    })
+  },
   downloadEpisodeAssetsZip: (projectId: string, episodeNumber: number) =>
     jsonReq<{
       zip_url: string
@@ -614,11 +662,17 @@ export const api = {
       title,
       initial_dir: initialDir,
     }),
-  pickSaveFile: (title = '另存为 ZIP 压缩包', defaultName = 'export.zip', initialDir = '') =>
+  pickSaveFile: (
+    title = '另存为 ZIP 压缩包',
+    defaultName = 'export.zip',
+    initialDir = '',
+    filterSpec = '',
+  ) =>
     jsonReq<{ path: string; cancelled: boolean }>('/api/system/pick-save-file', 'POST', {
       title,
       default_name: defaultName,
       initial_dir: initialDir,
+      filter_spec: filterSpec,
     }),
   openFolder: (path: string) =>
     jsonReq<{ ok: boolean; message?: string }>('/api/system/open-folder', 'POST', { path }),

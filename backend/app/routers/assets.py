@@ -9,8 +9,10 @@ from pydantic import BaseModel, Field
 from ..adapters import get_llm_adapter
 from ..config import DATA_DIR, get_project_dir, to_media_url
 from ..database import db_session, dumps, loads, now_iso
+from ..services.asset_excel_service import export_assets_excel, import_assets_excel
 from ..services.media_service import (
     clear_asset_image_references,
+    ensure_asset_baseline_version,
     extract_character_base_name,
     sanitize_filename,
     save_uploaded_file,
@@ -101,6 +103,7 @@ def _serialize_asset(conn, row: Any, include_versions: bool = True) -> dict[str,
         "reference_images": loads(row["reference_images_json"], []),
         "voice_config": loads(row["voice_config_json"], {}),
         "status": row["status"],
+        "deleted_at": row["deleted_at"] if "deleted_at" in row.keys() else None,
         "versions": versions,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -108,16 +111,29 @@ def _serialize_asset(conn, row: Any, include_versions: bool = True) -> dict[str,
 
 
 @router.get("")
-def list_assets(project_id: str, category: str | None = None, episode: int | None = None):
+def list_assets(
+    project_id: str,
+    category: str | None = None,
+    episode: int | None = None,
+    include_deleted: bool = False,
+    only_deleted: bool = False,
+):
     with db_session() as conn:
         sql = "SELECT * FROM assets WHERE project_id = ?"
         params: list[Any] = [project_id]
+        if only_deleted:
+            sql += " AND deleted_at IS NOT NULL"
+        elif not include_deleted:
+            sql += " AND deleted_at IS NULL"
         if category:
             sql += " AND category = ?"
             params.append(category)
         else:
             sql += " AND category != '__draft__'"
-        sql += " ORDER BY parent_id IS NOT NULL ASC, created_at ASC"
+        if only_deleted:
+            sql += " ORDER BY deleted_at DESC, updated_at DESC"
+        else:
+            sql += " ORDER BY parent_id IS NOT NULL ASC, created_at ASC"
         rows = conn.execute(sql, params).fetchall()
         items = [_serialize_asset(conn, r) for r in rows]
     if episode is not None:
@@ -152,7 +168,7 @@ def _find_inherited_character_voice(
     base_key = extract_character_base_name(name)
     if base_key:
         for crow in conn.execute(
-            "SELECT id, name, voice_config_json FROM assets WHERE project_id = ? AND category = 'character'",
+            "SELECT id, name, voice_config_json FROM assets WHERE project_id = ? AND category = 'character' AND deleted_at IS NULL",
             (project_id,),
         ).fetchall():
             if exclude_id and crow["id"] == exclude_id:
@@ -248,10 +264,63 @@ def update_asset(project_id: str, asset_id: str, body: AssetUpdate):
 
 
 @router.delete("/{asset_id}")
-def delete_asset(project_id: str, asset_id: str):
+def delete_asset(project_id: str, asset_id: str, permanent: bool = False):
+    ts = now_iso()
     with db_session() as conn:
-        conn.execute("DELETE FROM assets WHERE (id = ? OR parent_id = ?) AND project_id = ?", (asset_id, asset_id, project_id))
-    return {"ok": True}
+        if permanent:
+            conn.execute(
+                "DELETE FROM assets WHERE (id = ? OR parent_id = ?) AND project_id = ?",
+                (asset_id, asset_id, project_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE assets SET deleted_at = ?, updated_at = ? WHERE (id = ? OR parent_id = ?) AND project_id = ? AND deleted_at IS NULL",
+                (ts, ts, asset_id, asset_id, project_id),
+            )
+    return {"ok": True, "permanent": permanent}
+
+
+@router.post("/{asset_id}/restore")
+def restore_asset(project_id: str, asset_id: str):
+    """从回收站一键找回已删除资产（若为主资产，同步恢复同批删除的子形态；若为子形态且主资产也在回收站，一并恢复）。"""
+    ts = now_iso()
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT * FROM assets WHERE id = ? AND project_id = ?",
+            (asset_id, project_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="资产不存在或已被彻底删除")
+        del_ts = row["deleted_at"]
+        conn.execute(
+            "UPDATE assets SET deleted_at = NULL, updated_at = ? WHERE id = ? AND project_id = ?",
+            (ts, asset_id, project_id),
+        )
+        # If parent asset restored, also restore child variants deleted at the same moment
+        if not row["parent_id"] and del_ts:
+            conn.execute(
+                "UPDATE assets SET deleted_at = NULL, updated_at = ? WHERE parent_id = ? AND project_id = ? AND deleted_at = ?",
+                (ts, asset_id, project_id, del_ts),
+            )
+        # If child variant restored while its parent is in trash, restore parent too so it appears in the tree
+        if row["parent_id"]:
+            conn.execute(
+                "UPDATE assets SET deleted_at = NULL, updated_at = ? WHERE id = ? AND project_id = ? AND deleted_at IS NOT NULL",
+                (ts, row["parent_id"], project_id),
+            )
+        restored = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        return _serialize_asset(conn, restored)
+
+
+@router.post("/trash/clear")
+def clear_asset_trash(project_id: str):
+    """清空当前项目的资产回收站（永久删除所有已软删资产）。"""
+    with db_session() as conn:
+        cur = conn.execute(
+            "DELETE FROM assets WHERE project_id = ? AND deleted_at IS NOT NULL",
+            (project_id,),
+        )
+        return {"ok": True, "removed": cur.rowcount}
 
 
 @router.post("/{asset_id}/upload-image")
@@ -269,8 +338,8 @@ async def upload_asset_image(
         asset = conn.execute("SELECT * FROM assets WHERE id = ? AND project_id = ?", (asset_id, project_id)).fetchone()
         if not asset:
             raise HTTPException(status_code=404, detail="资产不存在")
-        max_v = conn.execute("SELECT COALESCE(MAX(version_number), 0) AS m FROM asset_versions WHERE asset_id = ?", (asset_id,)).fetchone()["m"]
-        next_v = int(max_v) + 1
+        max_v = ensure_asset_baseline_version(conn, asset, fallback_label="原图")
+        next_v = max_v + 1
         conn.execute("UPDATE asset_versions SET is_selected = 0 WHERE asset_id = ?", (asset_id,))
         conn.execute(
             """
@@ -435,13 +504,13 @@ def batch_generate_assets(
         if req_ids:
             placeholders = ",".join("?" for _ in req_ids)
             rows = conn.execute(
-                f"SELECT id, name FROM assets WHERE project_id = ? AND category NOT IN ('material', 'audio', '__draft__') AND id IN ({placeholders})",
+                f"SELECT id, name FROM assets WHERE project_id = ? AND deleted_at IS NULL AND category NOT IN ('material', 'audio', '__draft__') AND id IN ({placeholders})",
                 [project_id, *req_ids],
             ).fetchall()
             row_map = {r["id"]: r for r in rows}
             rows = [row_map[i] for i in req_ids if i in row_map]
         else:
-            sql = "SELECT id, name FROM assets WHERE project_id = ? AND status != 'ready' AND category NOT IN ('material', 'audio', '__draft__', 'undefined')"
+            sql = "SELECT id, name FROM assets WHERE project_id = ? AND deleted_at IS NULL AND status != 'ready' AND category NOT IN ('material', 'audio', '__draft__', 'undefined')"
             params: list[Any] = [project_id]
             if category:
                 sql += " AND category = ?"
@@ -534,10 +603,7 @@ def replace_asset_from_draft(project_id: str, asset_id: str, body: ReplaceFromDr
         if not ver or not ver["image_url"]:
             raise HTTPException(status_code=400, detail="预览草稿尚未生成可用图片")
 
-        max_v = conn.execute(
-            "SELECT COALESCE(MAX(version_number), 0) AS m FROM asset_versions WHERE asset_id = ?",
-            (asset_id,),
-        ).fetchone()["m"]
+        max_v = ensure_asset_baseline_version(conn, target, fallback_label="原图")
         next_v = int(max_v) + 1
         conn.execute("UPDATE asset_versions SET is_selected = 0 WHERE asset_id = ?", (asset_id,))
         conn.execute(
@@ -692,12 +758,12 @@ def download_assets_zip(project_id: str, asset_ids: list[str] | None = None):
         if asset_ids:
             placeholders = ",".join("?" for _ in asset_ids)
             rows = conn.execute(
-                f"SELECT name, category, image_path FROM assets WHERE project_id = ? AND id IN ({placeholders})",
+                f"SELECT name, category, image_path FROM assets WHERE project_id = ? AND deleted_at IS NULL AND id IN ({placeholders})",
                 [project_id, *asset_ids],
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT name, category, image_path FROM assets WHERE project_id = ? AND image_path IS NOT NULL AND category NOT IN ('material', '__draft__')",
+                "SELECT name, category, image_path FROM assets WHERE project_id = ? AND deleted_at IS NULL AND image_path IS NOT NULL AND category NOT IN ('material', '__draft__')",
                 (project_id,),
             ).fetchall()
     out_dir = get_project_dir(project_id) / "exports"
@@ -753,7 +819,7 @@ def download_episode_assets_zip(project_id: str, body: DownloadEpisodeAssetsZipB
             raise HTTPException(status_code=404, detail="项目不存在")
         project_title = (proj["name"] or "短剧项目").strip()
         rows = conn.execute(
-            "SELECT * FROM assets WHERE project_id = ? AND category != '__draft__' ORDER BY category, created_at ASC",
+            "SELECT * FROM assets WHERE project_id = ? AND deleted_at IS NULL AND category != '__draft__' ORDER BY category, created_at ASC",
             (project_id,),
         ).fetchall()
 
@@ -891,3 +957,54 @@ def download_episode_assets_zip(project_id: str, body: DownloadEpisodeAssetsZipB
         "voice_count": voice_count,
         "breakdown": breakdown,
     }
+
+
+class ExportAssetsExcelBody(BaseModel):
+    layout: str = "stacked"  # stacked | single_row
+    target_path: str | None = None
+
+
+@router.post("/export-excel")
+def export_project_assets_excel(project_id: str, body: ExportAssetsExcelBody):
+    """原图无损导出 3 工作表资产审核总表（人物资产 / 场景资产 / 道具资产）。"""
+    layout = "single_row" if body.layout == "single_row" else "stacked"
+    target = Path(body.target_path.strip()) if body.target_path and body.target_path.strip() else None
+    if target is not None and target.suffix.lower() != ".xlsx":
+        target = target.with_suffix(".xlsx")
+    with db_session() as conn:
+        proj = conn.execute("SELECT id, name FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        return export_assets_excel(
+            conn,
+            project_id=project_id,
+            project_name=proj["name"] or project_id,
+            layout=layout,
+            target_path=target,
+        )
+
+
+@router.post("/import-excel")
+async def import_project_assets_excel(project_id: str, file: UploadFile = File(...)):
+    """原图无损导入资产审核总表 (.xlsx)，支持 Excel 365 / WPS / 飞书导出的内嵌图与浮动图。"""
+    raw_name = file.filename or "assets.xlsx"
+    if not raw_name.lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="请上传 .xlsx 格式的 Excel 表格文件")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="上传的表格文件为空")
+    try:
+        with db_session() as conn:
+            proj = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if not proj:
+                raise HTTPException(status_code=404, detail="项目不存在")
+            return import_assets_excel(
+                conn,
+                project_id=project_id,
+                xlsx_bytes=content,
+                find_inherited_voice_fn=_find_inherited_character_voice,
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"解析 Excel 资产表失败：{exc}") from exc

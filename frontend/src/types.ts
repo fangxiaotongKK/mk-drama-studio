@@ -98,6 +98,7 @@ export interface Asset {
   reference_images: string[]
   voice_config: VoiceConfig
   status: 'pending' | 'generating' | 'ready'
+  deleted_at?: string | null
   versions: AssetVersion[]
   created_at: string
   updated_at: string

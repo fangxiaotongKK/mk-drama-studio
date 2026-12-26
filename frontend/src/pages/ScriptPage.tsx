@@ -6,6 +6,7 @@ import {
   FileUp,
   Save,
   Sparkles,
+  X,
 } from 'lucide-react'
 import React, { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
@@ -39,7 +40,30 @@ export function ScriptPage() {
   const [showBridge, setShowBridge] = useState(false)
   const [supText, setSupText] = useState('')
   const [supFile, setSupFile] = useState<File | null>(null)
+  const [supDragging, setSupDragging] = useState(false)
   const [saving, setSaving] = useState(false)
+
+  const handleSupFileSelect = (f: File | null | undefined) => {
+    if (!f) {
+      setSupFile(null)
+      return
+    }
+    const ext = (f.name.split('.').pop() || '').toLowerCase()
+    if (!['txt', 'md', 'pdf', 'doc', 'docx'].includes(ext)) {
+      notify('仅支持 TXT / MD / PDF / DOC / DOCX 格式的剧本文件', 'error')
+      return
+    }
+    setSupFile(f)
+    if (ext === 'txt' || ext === 'md') {
+      const reader = new FileReader()
+      reader.onload = () => {
+        const text = String(reader.result || '')
+        if (text.trim()) setSupText(text)
+      }
+      reader.readAsText(f, 'utf-8')
+    }
+    notify(`已载入剧本文件：${f.name}`, 'success')
+  }
 
   const loadData = async () => {
     if (!projectId) return
@@ -367,24 +391,76 @@ export function ScriptPage() {
           </div>
         }
       >
-        <div className="space-y-3">
+        <div
+          onDragEnter={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            setSupDragging(true)
+          }}
+          onDragOver={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            e.dataTransfer.dropEffect = 'copy'
+            if (!supDragging) setSupDragging(true)
+          }}
+          onDragLeave={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setSupDragging(false)
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            setSupDragging(false)
+            const dropped = e.dataTransfer.files?.[0]
+            if (dropped) handleSupFileSelect(dropped)
+          }}
+          className={`relative space-y-3 rounded-2xl transition ${
+            supDragging ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]/20 p-2' : ''
+          }`}
+        >
+          {supDragging && (
+            <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[var(--accent)] bg-[var(--bg-elevated)]/90 backdrop-blur-[2px]">
+              <FileUp className="h-6 w-6 text-[var(--accent)]" />
+              <div className="text-xs font-semibold text-[var(--accent-text)]">
+                松手即可载入剧本文件（TXT / PDF / DOCX）
+              </div>
+            </div>
+          )}
           <div className="card-subtle flex items-center justify-between p-3">
-            <span className="text-xs text-[var(--text-secondary)]">TXT / PDF / DOCX</span>
-            <label className="studio-btn cursor-pointer text-xs bg-[var(--bg-surface)]">
-              <FileUp className="h-3.5 w-3.5 text-[var(--accent)]" />
-              {supFile ? supFile.name : '选择文件'}
-              <input
-                type="file"
-                accept=".txt,.md,.pdf,.doc,.docx"
-                className="hidden"
-                onChange={(e) => setSupFile(e.target.files?.[0] || null)}
-              />
-            </label>
+            <span className="text-xs text-[var(--text-secondary)]">支持拖拽上传 TXT / PDF / DOCX</span>
+            <div className="flex items-center gap-1.5">
+              <label className="studio-btn cursor-pointer text-xs bg-[var(--bg-surface)]">
+                <FileUp className="h-3.5 w-3.5 text-[var(--accent)]" />
+                {supFile ? supFile.name : '选择文件'}
+                <input
+                  type="file"
+                  accept=".txt,.md,.pdf,.doc,.docx"
+                  className="hidden"
+                  onChange={(e) => {
+                    handleSupFileSelect(e.target.files?.[0] || null)
+                    e.target.value = ''
+                  }}
+                />
+              </label>
+              {supFile && (
+                <button
+                  type="button"
+                  onClick={() => setSupFile(null)}
+                  className="studio-icon-btn p-1 hover:text-[var(--danger)]"
+                  title="移除已选文件"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
           </div>
           <textarea
             rows={8}
             className="studio-input font-mono text-xs"
-            placeholder="或直接粘贴后续剧本文本..."
+            placeholder="直接粘贴后续剧本文本，或将 TXT / PDF / DOCX 文件拖拽到此处..."
             value={supText}
             onChange={(e) => setSupText(e.target.value)}
           />

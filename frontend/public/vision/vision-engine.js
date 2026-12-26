@@ -1052,11 +1052,14 @@ function compareHeadHairAndCollar(a, b) {
  */
 function computeZoneDescriptor(rgba, w, h, x0, y0, x1, y1, { ignoreWhiteBg = true, ignoreSkin = false } = {}) {
   const bins = new Float32Array(28); // 0..7 灰度亮度桶(高斯平滑), 8..27 10色相×2明度桶
+  const chromaBins = new Float32Array(12); // 12色相纯彩色直方图（精准区分明黄/酒红/藏青/绿等高辨识度服装色）
   let count = 0;
+  let chromaCnt = 0;
   let lumSum = 0;
   let lumSqSum = 0;
   let warmthSum = 0;
   let darkCnt = 0;
+  let lightCnt = 0;
   const ix0 = Math.max(0, Math.floor(x0 * w));
   const ix1 = Math.min(w, Math.ceil(x1 * w));
   const iy0 = Math.max(0, Math.floor(y0 * h));
@@ -1068,13 +1071,15 @@ function computeZoneDescriptor(rgba, w, h, x0, y0, x1, y1, { ignoreWhiteBg = tru
       const r = rgba[p];
       const g = rgba[p + 1];
       const b = rgba[p + 2];
-      // 剔除角色三视图纯白/近白棚拍底色
-      if (ignoreWhiteBg && r > 236 && g > 236 && b > 236) continue;
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      // 仅剔除三视图纯白棚拍底色（保留米白/象牙白/浅卡其风衣！）
+      if (ignoreWhiteBg && r > 246 && g > 246 && b > 246 && (maxC - minC) <= 10) continue;
       if (ignoreSkin && isSkinPixelRgb(r, g, b)) continue;
 
       const rf = r / 255, gf = g / 255, bf = b / 255;
-      const max = Math.max(rf, gf, bf);
-      const min = Math.min(rf, gf, bf);
+      const max = maxC / 255;
+      const min = minC / 255;
       const d = max - min;
       const sat = max > 1e-4 ? d / max : 0;
       const lum = 0.299 * rf + 0.587 * gf + 0.114 * bf;
@@ -1082,7 +1087,8 @@ function computeZoneDescriptor(rgba, w, h, x0, y0, x1, y1, { ignoreWhiteBg = tru
       lumSum += lum;
       lumSqSum += lum * lum;
       warmthSum += (rf - bf);
-      if (lum < 0.27) darkCnt++;
+      if (lum < 0.26) darkCnt++;
+      if (lum > 0.68 && sat < 0.24) lightCnt++;
 
       if (sat < 0.16) {
         // 对低饱和灰/黑/白/浅灰面料使用高斯核扩散到相邻亮度桶（抗逆光/过曝导致的跨桶漂移！）
@@ -1107,9 +1113,22 @@ function computeZoneDescriptor(rgba, w, h, x0, y0, x1, y1, { ignoreWhiteBg = tru
         if (hue < 0) hue += 6;
         const hBin = Math.min(9, Math.floor((hue / 6) * 10));
         const vBin = max < 0.48 ? 0 : 1;
-        // 色相也轻度兼容高低明度桶，避免逆光把浅卡其压到暗桶直接零重合
         bins[8 + hBin * 2 + vBin] += 0.78;
         bins[8 + hBin * 2 + (1 - vBin)] += 0.22;
+
+        // 对明显有色服装像素（黄外卖服/酒红西装/藏青西装/蓝牛仔裤等）写入环形高斯色相桶
+        if (sat >= 0.22 && max >= 0.18) {
+          const cPos = (hue / 6) * 12;
+          const wSat = Math.min(1.5, sat * 1.4);
+          for (let k = 0; k < 12; k++) {
+            let dh = Math.abs(k - cPos);
+            if (dh > 6) dh = 12 - dh;
+            if (dh <= 1.8) {
+              chromaBins[k] += Math.exp(-0.5 * (dh / 0.72) * (dh / 0.72)) * wSat;
+            }
+          }
+          chromaCnt += wSat;
+        }
       }
       count++;
     }
@@ -1119,28 +1138,65 @@ function computeZoneDescriptor(rgba, w, h, x0, y0, x1, y1, { ignoreWhiteBg = tru
   for (let i = 0; i < bins.length; i++) {
     bins[i] = Math.sqrt(Math.max(0, bins[i]) / count);
   }
+  let chromaHist = null;
+  if (chromaCnt >= 3) {
+    let cSum = 0;
+    for (let i = 0; i < 12; i++) cSum += chromaBins[i];
+    if (cSum > 1e-6) {
+      for (let i = 0; i < 12; i++) chromaBins[i] = Math.sqrt(chromaBins[i] / cSum);
+      chromaHist = chromaBins;
+    }
+  }
   const meanLum = lumSum / count;
   const variance = Math.max(0, lumSqSum / count - meanLum * meanLum);
   const contrast = Math.sqrt(variance);
   const warmth = warmthSum / count;
   const darkFrac = darkCnt / count;
+  const lightFrac = lightCnt / count;
+  const satFrac = Math.min(1, chromaCnt / Math.max(1, count));
 
-  return { hist: bins, meanLum, warmth, contrast, darkFrac };
+  return { hist: bins, chromaHist, meanLum, warmth, contrast, darkFrac, lightFrac, satFrac };
 }
 
 function compareZoneDescriptor(a, b, relLumA = null, relLumB = null) {
   if (!a || !b) return null;
   const histSim = dotProduct(a.hist, b.hist);
-  const darkSim = Math.max(0, 1 - Math.abs((a.darkFrac ?? 0) - (b.darkFrac ?? 0)) * 1.45);
+  const darkSim = Math.max(0, 1 - Math.abs((a.darkFrac ?? 0) - (b.darkFrac ?? 0)) * 1.55);
+  const lightSim = Math.max(0, 1 - Math.abs((a.lightFrac ?? 0) - (b.lightFrac ?? 0)) * 1.65);
   const lumSim = Math.max(0, 1 - Math.abs(a.meanLum - b.meanLum) * 1.55);
   const warmSim = Math.max(0, 1 - Math.abs(a.warmth - b.warmth) * 2.8);
   const contrastSim = Math.max(0, 1 - Math.abs(a.contrast - b.contrast) * 2.4);
-  const baseSim = 0.36 * histSim + 0.24 * darkSim + 0.16 * lumSim + 0.14 * warmSim + 0.10 * contrastSim;
+
+  let baseSim = 0.34 * histSim + 0.20 * darkSim + 0.14 * lightSim + 0.13 * lumSim + 0.11 * warmSim + 0.08 * contrastSim;
+
+  // 显式彩色服装一致性加权：
+  // - 双方均为鲜明彩色服装（如明黄外卖服 vs 明黄外卖服、酒红西装 vs 酒红西装）：色相一致大幅加分，色相冲突大幅扣分！
+  // - 一方为鲜明彩色（如黄色外卖服 satFrac >= 0.22）、另一方为黑白灰素色（如黑西装保镖 satFrac < 0.08）：强力惩罚杜绝误匹配！
+  const satA = a.satFrac ?? 0;
+  const satB = b.satFrac ?? 0;
+  const maxSat = Math.max(satA, satB);
+  const minSat = Math.min(satA, satB);
+  if (maxSat >= 0.14) {
+    if (minSat >= 0.08 && a.chromaHist && b.chromaHist) {
+      const chromaSim = dotProduct(a.chromaHist, b.chromaHist);
+      const chromaWt = Math.min(0.46, 0.20 + maxSat * 0.45);
+      baseSim = (1 - chromaWt) * baseSim + chromaWt * chromaSim;
+    } else if (maxSat - minSat >= 0.12) {
+      baseSim = Math.max(0, baseSim - Math.min(0.36, (maxSat - minSat) * 0.72));
+    }
+  }
+
+  // 浅白/米白大衣 vs 纯黑西装强区分惩罚（防止克洛伊白风衣与黑衣保镖互相误配）
+  const lightGap = Math.abs((a.lightFrac ?? 0) - (b.lightFrac ?? 0));
+  const darkGap = Math.abs((a.darkFrac ?? 0) - (b.darkFrac ?? 0));
+  if (lightGap > 0.35 && darkGap > 0.35) {
+    baseSim = Math.max(0, baseSim - 0.16);
+  }
 
   // 多人同框场景叠加“相对画面明暗度”相似度（抵消整张画面的逆光/暖光曝光偏移！）
   if (relLumA !== null && relLumB !== null) {
     const relSim = Math.max(0, 1 - Math.abs(relLumA - relLumB) * 0.85);
-    return 0.78 * baseSim + 0.22 * relSim;
+    return 0.82 * baseSim + 0.18 * relSim;
   }
   return baseSim;
 }
@@ -1381,7 +1437,9 @@ function findFrontStandingBodyBoxOnRefSheet(fullCanvas) {
 
     const isFg = (x, y) => {
       const p = (y * sw + x) * 4;
-      return rgba[p] < 238 || rgba[p + 1] < 238 || rgba[p + 2] < 238;
+      const r = rgba[p], g = rgba[p + 1], b = rgba[p + 2];
+      const maxC = Math.max(r, g, b), minC = Math.min(r, g, b);
+      return r < 246 || g < 246 || b < 246 || (maxC - minC) > 10;
     };
 
     const scanX0 = Math.floor(sw * 0.34);
@@ -1501,7 +1559,8 @@ async function getOrBuildReferenceProfile(ref, preloadedImg = null) {
     //    - 标准三视图（宽图且左侧已有特写大头）：直接像素级精扫右侧正面站立全身区，免跑 YOLOv8n！
     //    - 纯全身照或未找到大头照：跑 YOLOv8n 找主人物框，并补裁头部放大重跑 YuNet
     let bodyBox = { x: 0.15, y: 0.05, w: 0.7, h: 0.9 };
-    if (isWideSheet && faceEmb && bestFaceNormCx >= 0 && bestFaceNormCx < 0.45) {
+    const isCrowdRef = Boolean(ref.isGroup) || /群像|保镖|黑衣人|随从|侍者|保安|路人|群演|打手|士兵/.test(ref.name || '');
+    if (!isCrowdRef && isWideSheet && faceEmb && bestFaceNormCx >= 0 && bestFaceNormCx < 0.45) {
       bodyBox = findFrontStandingBodyBoxOnRefSheet(fullCanvas);
     } else {
       const refDataUrl = fullCanvas.toDataURL('image/jpeg', 0.88);
@@ -1518,7 +1577,11 @@ async function getOrBuildReferenceProfile(ref, preloadedImg = null) {
       if (pBoxes.length === 1) {
         bodyBox = pBoxes[0];
       } else if (pBoxes.length > 1) {
-        if (isWideSheet) {
+        if (isCrowdRef) {
+          // 群像图（如一排黑衣保镖）：取画面最居中的一个站立个体作为服装特征样本，避免把整排人群混采样
+          const sortedMid = [...pBoxes].sort((a, b) => Math.abs((a.x + a.w * 0.5) - 0.5) - Math.abs((b.x + b.w * 0.5) - 0.5));
+          bodyBox = sortedMid[0];
+        } else if (isWideSheet) {
           const standing = pBoxes
             .filter((b) => (b.h * imgH) / Math.max(1, b.w * imgW) > 1.55)
             .sort((a, b) => a.x - b.x);
@@ -1530,10 +1593,17 @@ async function getOrBuildReferenceProfile(ref, preloadedImg = null) {
     }
 
     const bodyHist = extractBodyAppearance(img, bodyBox, true);
-    if (portraitHairDesc) {
+    if (portraitHairDesc && !isCrowdRef) {
       bodyHist.hair = portraitHairDesc;
     }
-    const profile = { faceEmb, faceScore, headExtra, bodyHist };
+    // 群像角色不锁定某一张具体脸（如不同保镖戴墨镜或长相不同），专注衣着/剪影匹配
+    const profile = {
+      faceEmb: isCrowdRef ? null : faceEmb,
+      faceScore: isCrowdRef ? 0 : faceScore,
+      headExtra: isCrowdRef ? null : headExtra,
+      bodyHist,
+      isGroup: isCrowdRef
+    };
     refProfileCache.set(ref.imageUrl, profile);
     return { name: ref.name, ...profile };
   } catch (err) {
@@ -1543,7 +1613,8 @@ async function getOrBuildReferenceProfile(ref, preloadedImg = null) {
 }
 
 /**
- * 全局最优 1-to-1 人物分配（防止多个检测到的人被标成同一个名字）
+ * 全局最优最大权分配（Hungarian / Kuhn-Munkres 算法，O(N^3) < 0.3ms，任意人数和角色数均求精确全局最优！）
+ * 支持列允许留空（当某人分数过低或人数多于角色数时返回 -1）
  */
 function solveOptimalAssignment(scoreMatrix) {
   const numP = scoreMatrix.length;
@@ -1551,67 +1622,99 @@ function solveOptimalAssignment(scoreMatrix) {
   const numC = scoreMatrix[0].length;
   if (numC === 0) return new Array(numP).fill(-1);
 
-  // 人数 <= 9 且角色 <= 14 时用精确回溯搜索全局最大总分（< 1ms）
-  if (numP <= 9 && numC <= 14) {
-    let bestScore = -1e9;
-    let bestAssign = new Array(numP).fill(-1);
-    const used = new Uint8Array(numC);
-    const cur = new Array(numP).fill(-1);
-
-    // 预计算每行最大可能分，用于剪枝
-    const rowMax = scoreMatrix.map((row) => Math.max(0, ...row));
-    const suffixMax = new Float64Array(numP + 1);
-    for (let i = numP - 1; i >= 0; i--) {
-      suffixMax[i] = suffixMax[i + 1] + rowMax[i];
-    }
-
-    function dfs(pIdx, acc) {
-      if (acc + suffixMax[pIdx] <= bestScore) return;
-      if (pIdx === numP) {
-        bestScore = acc;
-        bestAssign = cur.slice();
-        return;
-      }
-      // 按当前行分数从高到低尝试，快速找到高分剪枝
-      const order = [];
-      for (let c = 0; c < numC; c++) {
-        if (!used[c]) order.push(c);
-      }
-      order.sort((a, b) => scoreMatrix[pIdx][b] - scoreMatrix[pIdx][a]);
-
-      for (const c of order) {
-        used[c] = 1;
-        cur[pIdx] = c;
-        dfs(pIdx + 1, acc + scoreMatrix[pIdx][c]);
-        used[c] = 0;
-      }
-      // 允许当人数 > 角色数时留空
-      if (numP > numC) {
-        cur[pIdx] = -1;
-        dfs(pIdx + 1, acc);
-      }
-    }
-
-    dfs(0, 0);
-    return bestAssign;
-  }
-
-  // 人数较多时贪心按最高分 1-to-1 配对
-  const pairs = [];
-  for (let p = 0; p < numP; p++) {
-    for (let c = 0; c < numC; c++) {
-      pairs.push({ p, c, s: scoreMatrix[p][c] });
+  const n = Math.max(numP, numC);
+  // 构建 n x n 成本矩阵（最大化 score 等价于最小化 maxScore - score，补齐虚列成本 = maxScore 即得分 0）
+  let maxVal = 0;
+  for (let i = 0; i < numP; i++) {
+    for (let j = 0; j < numC; j++) {
+      if (scoreMatrix[i][j] > maxVal) maxVal = scoreMatrix[i][j];
     }
   }
-  pairs.sort((a, b) => b.s - a.s);
+  const cost = Array.from({ length: n + 1 }, () => new Float64Array(n + 1));
+  for (let i = 1; i <= n; i++) {
+    for (let j = 1; j <= n; j++) {
+      const s = (i <= numP && j <= numC) ? Math.max(0, scoreMatrix[i - 1][j - 1]) : 0;
+      cost[i][j] = maxVal - s;
+    }
+  }
+
+  const u = new Float64Array(n + 1);
+  const v = new Float64Array(n + 1);
+  const p = new Int32Array(n + 1);
+  const way = new Int32Array(n + 1);
+
+  for (let i = 1; i <= n; i++) {
+    p[0] = i;
+    let j0 = 0;
+    const minv = new Float64Array(n + 1).fill(Infinity);
+    const used = new Uint8Array(n + 1);
+    do {
+      used[j0] = 1;
+      const i0 = p[j0];
+      let delta = Infinity;
+      let j1 = 0;
+      for (let j = 1; j <= n; j++) {
+        if (used[j]) continue;
+        const cur = cost[i0][j] - u[i0] - v[j];
+        if (cur < minv[j]) {
+          minv[j] = cur;
+          way[j] = j0;
+        }
+        if (minv[j] < delta) {
+          delta = minv[j];
+          j1 = j;
+        }
+      }
+      for (let j = 0; j <= n; j++) {
+        if (used[j]) {
+          u[p[j]] += delta;
+          v[j] -= delta;
+        } else {
+          minv[j] -= delta;
+        }
+      }
+      j0 = j1;
+    } while (p[j0] !== 0);
+    do {
+      const j1 = way[j0];
+      p[j0] = p[j1];
+      j0 = j1;
+    } while (j0 !== 0);
+  }
+
   const assign = new Array(numP).fill(-1);
-  const usedC = new Set();
-  for (const item of pairs) {
-    if (assign[item.p] !== -1 || usedC.has(item.c)) continue;
-    assign[item.p] = item.c;
-    usedC.add(item.c);
+  for (let j = 1; j <= numC; j++) {
+    if (p[j] >= 1 && p[j] <= numP) {
+      assign[p[j] - 1] = j - 1;
+    }
   }
   return assign;
+}
+
+/**
+ * 过滤远景微小路人（例如大厦门口极远处的微小虚化路人，高度不足前景主人物一半且处于高处背景平面），
+ * 彻底防止远景路人抢走前景主角名字！
+ */
+function filterDistantBackgroundPersons(items) {
+  if (!Array.isArray(items) || items.length < 3) return items;
+  const heights = items.map((it) => it.box.h).sort((a, b) => a - b);
+  const bottoms = items.map((it) => it.box.y + it.box.h).sort((a, b) => a - b);
+  const refH = heights[Math.min(heights.length - 1, Math.floor(heights.length * 0.72))];
+  const refBottom = bottoms[Math.min(bottoms.length - 1, Math.floor(bottoms.length * 0.62))];
+  if (refH < 0.08) return items;
+
+  const kept = items.filter((it) => {
+    const b = it.box;
+    const hasClearFace = Boolean(it.face && Math.min(it.face.w, it.face.h) >= 24 && it.face.score >= 0.65);
+    if (hasClearFace) return true;
+    const tooTiny = b.h < refH * 0.48;
+    const farBehind = (b.y + b.h) < (refBottom - refH * 0.28);
+    if (tooTiny && farBehind) return false;
+    // 极小背景噪点框（不到主体高度 34%）直接过滤
+    if (b.h < refH * 0.34 && (b.score || 0) < 0.75) return false;
+    return true;
+  });
+  return kept.length > 0 ? kept : items;
 }
 
 /**
@@ -1776,8 +1879,8 @@ async function matchCharactersLocal({ imageDataUrl, detections, references, spat
     }
   }
 
-  // 过滤虚空多检出的“无人脸+低置信度+被真人框大面积覆盖”的假人残影框，再按从左到右排序
-  const cleanWorkingItems = filterGhostOverlapDetections(workingItems);
+  // 过滤虚空假人残影框 + 远景微小路人，再按从左到右排序
+  const cleanWorkingItems = filterDistantBackgroundPersons(filterGhostOverlapDetections(workingItems));
   cleanWorkingItems.sort((a, b) => (a.box.x + a.box.w * 0.5) - (b.box.x + b.box.w * 0.5));
   const workingDetections = cleanWorkingItems.map((it) => it.box);
   const assignedFaceForPerson = cleanWorkingItems.map((it) => it.face);
@@ -1910,7 +2013,7 @@ async function matchCharactersLocal({ imageDataUrl, detections, references, spat
     });
   }
 
-  // 将参考档案按“唯一角色名”分组（同一角色支持多套造型卡如「苏晚·日常」+「苏晚·晚宴」，自动取最匹配那套造型，同时保证 1 对 1 绝不重名！）
+  // 将参考档案按“唯一角色名”分组（同一角色支持多套造型卡如「伊森·外卖服」+「伊森·狼狈外卖服」，自动取最匹配那套造型）
   const charGroups = [];
   const charGroupMap = new Map();
   for (let cIdx = 0; cIdx < refProfiles.length; cIdx++) {
@@ -1919,9 +2022,11 @@ async function matchCharactersLocal({ imageDataUrl, detections, references, spat
     if (!name) continue;
     let grp = charGroupMap.get(name);
     if (!grp) {
-      grp = { name, entries: [] };
+      grp = { name, isGroup: Boolean(rp.isGroup), entries: [] };
       charGroupMap.set(name, grp);
       charGroups.push(grp);
+    } else if (rp.isGroup) {
+      grp.isGroup = true;
     }
     grp.entries.push({ rp, origIdx: cIdx });
   }
@@ -2000,21 +2105,49 @@ async function matchCharactersLocal({ imageDataUrl, detections, references, spat
     });
   });
 
-  const scoreMatrix = bestDetailMatrix.map((row) => row.map((d) => Math.max(0, d.total)));
-  const assignment = solveOptimalAssignment(scoreMatrix);
+  // 构建全局最优分配槽位：
+  // - 独立角色 (!isGroup)：严格 1 对 1（仅占 1 个槽位，绝不重名）
+  // - 群像角色 (isGroup，如黑衣保镖)：支持 1 对多（展开多个槽位并施加轻微 -0.035 让位系数，让独立主角优先锁定自己，其余全部保镖精准归队「黑衣保镖」！）
+  const slotToGroupIdx = [];
+  const slotPenalty = [];
+  const individualCount = charGroups.filter((g) => !g.isGroup).length;
+  const maxGroupCopies = Math.max(1, personFeatures.length - Math.max(0, individualCount - 2));
+  for (let gIdx = 0; gIdx < charGroups.length; gIdx++) {
+    const grp = charGroups[gIdx];
+    const copies = grp.isGroup ? Math.min(personFeatures.length, Math.max(2, maxGroupCopies)) : 1;
+    for (let k = 0; k < copies; k++) {
+      slotToGroupIdx.push(gIdx);
+      slotPenalty.push(grp.isGroup ? 0.035 + k * 0.002 : 0);
+    }
+  }
+
+  const slotScoreMatrix = bestDetailMatrix.map((row) =>
+    slotToGroupIdx.map((gIdx, sIdx) => {
+      const raw = row[gIdx].total;
+      const pen = slotPenalty[sIdx];
+      // 群像角色要求一定衣着相似度门槛，避免把浅色/鲜艳服装的人物乱标成保镖
+      if (charGroups[gIdx].isGroup && row[gIdx].clothSim < 0.42) return 0;
+      return Math.max(0, raw - pen);
+    })
+  );
+  const slotAssignment = solveOptimalAssignment(slotScoreMatrix);
   const refFacesCount = refProfiles.filter((r) => Boolean(r.faceEmb)).length;
   const frameFacesCount = personFeatures.filter((p) => Boolean(p.faceEmb)).length;
 
-  const matches = assignment.map((gIdx, pIdx) => {
+  const matches = slotAssignment.map((sIdx, pIdx) => {
     const pf = personFeatures[pIdx];
+    const gIdx = sIdx >= 0 ? slotToGroupIdx[sIdx] : -1;
     if (gIdx < 0 || !charGroups[gIdx]) {
       return { name: null, score: 0, faceSim: 0, clothSim: 0, method: 'none', faceBox: pf?.faceBoxNorm || null };
     }
     const grp = charGroups[gIdx];
     const det = bestDetailMatrix[pIdx][gIdx];
+    if (det.total < 0.28) {
+      return { name: null, score: 0, faceSim: 0, clothSim: 0, method: 'none', faceBox: pf?.faceBoxNorm || null };
+    }
     return {
       name: grp.name,
-      score: Math.round(scoreMatrix[pIdx][gIdx] * 100) / 100,
+      score: Math.round(Math.max(0, det.total) * 100) / 100,
       faceSim: Math.round(det.faceSim * 100) / 100,
       clothSim: Math.round(det.clothSim * 100) / 100,
       faceQuality: Math.round((pf.faceQuality || 0) * 100) / 100,

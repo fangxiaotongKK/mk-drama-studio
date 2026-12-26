@@ -8,7 +8,9 @@ import {
   FileText,
   Film,
   FolderOpen,
+  Image as ImageIcon,
   Loader2,
+  Search,
   Sparkles,
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
@@ -71,6 +73,9 @@ export function SlateContinuityModal({
   const [prepLoading, setPrepLoading] = useState(false)
   const [openingAssetsDir, setOpeningAssetsDir] = useState(false)
   const [copiedPrep, setCopiedPrep] = useState(false)
+  const [selectedMaterialIds, setSelectedMaterialIds] = useState<string[]>([])
+  const [showMaterialPicker, setShowMaterialPicker] = useState(false)
+  const [materialPickerSearch, setMaterialPickerSearch] = useState('')
 
   // Import tab state
   const [rawSlate, setRawSlate] = useState('')
@@ -89,7 +94,33 @@ export function SlateContinuityModal({
     setStagingAssetId(materialAssets[0]?.id || '')
     setLastUnmatched([])
     setCopiedPrep(false)
+    setSelectedMaterialIds([])
+    setShowMaterialPicker(false)
+    setMaterialPickerSearch('')
   }, [open, episode?.id])
+
+  // Newest captured frames first across all episodes (so Episode N-1's latest frame sits at #1)
+  const sortedMaterialAssets = useMemo(
+    () =>
+      [...materialAssets]
+        .filter((a) => Boolean(a.image_url))
+        .sort((a, b) =>
+          (b.created_at || b.updated_at || '').localeCompare(a.created_at || a.updated_at || ''),
+        ),
+    [materialAssets],
+  )
+
+  const filteredPickerMaterials = useMemo(() => {
+    const q = materialPickerSearch.trim().toLowerCase()
+    if (!q) return sortedMaterialAssets
+    return sortedMaterialAssets.filter((m) => m.name.toLowerCase().includes(q))
+  }, [sortedMaterialAssets, materialPickerSearch])
+
+  const toggleMaterialSelection = (id: string) => {
+    setSelectedMaterialIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    )
+  }
 
   // Auto-generate prep prompt when on Prep tab or parameters change
   useEffect(() => {
@@ -168,13 +199,15 @@ export function SlateContinuityModal({
     }
   }
 
-  const handleOpenEpisodeAssets = async () => {
+  const handleOpenEpisodeAssets = async (explicitMaterialIds?: string[]) => {
     if (!projectId || !episode?.id) return
+    const matIds = explicitMaterialIds !== undefined ? explicitMaterialIds : selectedMaterialIds
     setOpeningAssetsDir(true)
     try {
-      const res = await api.openEpisodeAssetsFolder(projectId, episode.id)
+      const res = await api.openEpisodeAssetsFolder(projectId, episode.id, matIds)
+      const matHint = matIds.length > 0 ? `（含你勾选的 ${matIds.length} 张截帧站位图）` : ''
       notify(
-        `已生成 ${res.count} 张带顶部 @资产名 标签的轻量看图 JPG 并打开文件夹（不改动原图，直接拖进 Gemini / AI Studio 即可精准识别）`,
+        `已生成 ${res.count} 张带顶部 @资产名 标签的轻量看图 JPG${matHint}并打开文件夹，直接全选拖进 Gemini / AI Studio 即可`,
         'success',
       )
     } catch (e: any) {
@@ -219,70 +252,97 @@ export function SlateContinuityModal({
   if (!episode) return null
 
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title={`逐镜拆镜 · 第${episode.episode_number}集`}
-      subtitle="适配 v4.4.20 一次一条母带接戏流：复制本集备料给 Gemini → 粘贴单条母带自动绑图建镜"
-      maxWidthClass="max-w-3xl"
-      footer={
-        tab === 'prep' ? (
-          <div className="flex w-full flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <a
-                href="https://gemini.google.com/app"
-                target="_blank"
-                rel="noreferrer"
-                className="studio-btn text-xs"
-              >
-                <ExternalLink className="h-3.5 w-3.5 text-[var(--accent)]" /> Gemini
-              </a>
-              <a
-                href="https://aistudio.google.com/prompts/new_chat"
-                target="_blank"
-                rel="noreferrer"
-                className="studio-btn text-xs"
-              >
-                <ExternalLink className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> AI Studio
-              </a>
+    <>
+      <Modal
+        open={open}
+        onClose={() => {
+          if (showMaterialPicker) {
+            setShowMaterialPicker(false)
+          } else {
+            onClose()
+          }
+        }}
+        title={`逐镜拆镜 · 第${episode.episode_number}集`}
+        subtitle="适配 v4.4.20 一次一条母带接戏流：复制本集备料给 Gemini → 粘贴单条母带自动绑图建镜"
+        maxWidthClass="max-w-3xl"
+        footer={
+          tab === 'prep' ? (
+            <div className="flex w-full flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <a
+                  href="https://gemini.google.com/app"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="studio-btn text-xs"
+                >
+                  <ExternalLink className="h-3.5 w-3.5 text-[var(--accent)]" /> Gemini
+                </a>
+                <a
+                  href="https://aistudio.google.com/prompts/new_chat"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="studio-btn text-xs"
+                >
+                  <ExternalLink className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> AI Studio
+                </a>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowMaterialPicker(true)}
+                  className={`text-xs transition cursor-pointer inline-flex items-center gap-1.5 rounded-2xl px-3 py-2 font-medium ${
+                    selectedMaterialIds.length > 0
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent)]/40 hover:opacity-90'
+                      : 'studio-btn'
+                  }`}
+                  title="选择截帧/站位参考图（最新排最前），将随本集资产图一起带标打包打开"
+                >
+                  <ImageIcon className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  {selectedMaterialIds.length > 0
+                    ? `已选截帧 (${selectedMaterialIds.length})`
+                    : '选择截帧'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenEpisodeAssets()}
+                  disabled={
+                    openingAssetsDir ||
+                    ((prepMeta?.ready_image_count ?? 1) === 0 && selectedMaterialIds.length === 0)
+                  }
+                  className="studio-btn text-xs"
+                  title="自动导出轻量看图 JPG（顶部自动印上 @资产名 标签，含已选截帧，不改原图）并打开文件夹，拖进 Gemini / AI Studio 免手打图号"
+                >
+                  {openingAssetsDir ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                  ) : (
+                    <FolderOpen className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  打开本集资产图
+                  {typeof prepMeta?.ready_image_count === 'number'
+                    ? selectedMaterialIds.length > 0
+                      ? ` (${prepMeta.ready_image_count}+${selectedMaterialIds.length}张)`
+                      : ` (${prepMeta.ready_image_count}张)`
+                    : ''}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyPrep}
+                  disabled={prepLoading || !prepPrompt}
+                  className="studio-btn-primary text-xs"
+                >
+                  {copiedPrep ? (
+                    <>
+                      <Check className="h-3.5 w-3.5" /> 已复制备料包
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" /> 复制本集备料包
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleOpenEpisodeAssets}
-                disabled={openingAssetsDir || (prepMeta?.ready_image_count ?? 1) === 0}
-                className="studio-btn text-xs"
-                title="自动导出轻量看图 JPG（顶部自动印上 @资产名 标签，不改原图）并打开文件夹，拖进 Gemini / AI Studio 免手打图号"
-              >
-                {openingAssetsDir ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                ) : (
-                  <FolderOpen className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                )}
-                打开本集资产图
-                {typeof prepMeta?.ready_image_count === 'number'
-                  ? ` (${prepMeta.ready_image_count}张)`
-                  : ''}
-              </button>
-              <button
-                type="button"
-                onClick={handleCopyPrep}
-                disabled={prepLoading || !prepPrompt}
-                className="studio-btn-primary text-xs"
-              >
-                {copiedPrep ? (
-                  <>
-                    <Check className="h-3.5 w-3.5" /> 已复制备料包
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" /> 复制本集备料包
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        ) : (
+          ) : (
           <div className="flex w-full flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <a
@@ -578,5 +638,140 @@ export function SlateContinuityModal({
         )}
       </div>
     </Modal>
+
+    {/* Captured Frame Multi-Select Picker Modal (Newest First) */}
+    <Modal
+      open={open && showMaterialPicker}
+      onClose={() => setShowMaterialPicker(false)}
+      title="选择截帧 / 站位参考图"
+      subtitle="按最新时间倒序排列，选中后将与本集资产图一起带 @ 标签生成并打开文件夹"
+      maxWidthClass="max-w-2xl"
+      footer={
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+            <span>
+              已选 <strong className="text-[var(--accent-text)]">{selectedMaterialIds.length}</strong> 张截帧
+            </span>
+            {selectedMaterialIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedMaterialIds([])}
+                className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] underline cursor-pointer"
+              >
+                清空已选
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowMaterialPicker(false)}
+              className="studio-btn text-xs"
+            >
+              确定
+            </button>
+            <button
+              type="button"
+              disabled={openingAssetsDir}
+              onClick={async () => {
+                setShowMaterialPicker(false)
+                await handleOpenEpisodeAssets(selectedMaterialIds)
+              }}
+              className="studio-btn-primary text-xs"
+            >
+              {openingAssetsDir ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FolderOpen className="h-3.5 w-3.5" />
+              )}
+              确定并打开本集资产图
+            </button>
+          </div>
+        </div>
+      }
+    >
+      <div className="space-y-3">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+          <input
+            type="text"
+            value={materialPickerSearch}
+            onChange={(e) => setMaterialPickerSearch(e.target.value)}
+            placeholder="搜索截帧或站位图名称..."
+            className="studio-input pl-8 text-xs"
+          />
+        </div>
+
+        {filteredPickerMaterials.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-12 text-center text-xs text-[var(--text-muted)] space-y-2">
+            <ImageIcon className="h-8 w-8 opacity-40" />
+            <div>{sortedMaterialAssets.length === 0 ? '全剧暂无截帧/站位参考图' : '没有匹配的截帧'}</div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 max-h-[54vh] overflow-y-auto pr-1">
+            {filteredPickerMaterials.map((m, idx) => {
+              const checked = selectedMaterialIds.includes(m.id)
+              const isNewest = idx === 0 && !materialPickerSearch.trim()
+              const epTags = (m.episode_tags || []).filter((n) => Number.isFinite(n))
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => toggleMaterialSelection(m.id)}
+                  className={`group relative flex flex-col overflow-hidden rounded-2xl border text-left transition cursor-pointer ${
+                    checked
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)]/50 ring-2 ring-[var(--accent)]/40'
+                      : 'border-[var(--hairline)] bg-[var(--bg-subtle)]/50 hover:border-[var(--accent)]/45 hover:bg-[var(--bg-hover)]/45'
+                  }`}
+                >
+                  <div
+                    className="relative flex h-36 w-full items-center justify-center overflow-hidden"
+                    style={{ backgroundColor: 'var(--bg-media)' }}
+                  >
+                    {m.image_url && (
+                      <img
+                        src={m.image_url}
+                        alt={m.name}
+                        className="h-full w-full object-contain"
+                      />
+                    )}
+                    <div className="absolute left-1.5 top-1.5 flex items-center gap-1">
+                      {isNewest && (
+                        <span className="rounded-md bg-emerald-600/90 px-1.5 py-0.5 text-[9.5px] font-semibold text-white shadow-sm">
+                          最新
+                        </span>
+                      )}
+                      {epTags.length > 0 && (
+                        <span className="rounded-md bg-black/65 px-1.5 py-0.5 text-[9.5px] font-medium text-white">
+                          第{epTags[0]}集
+                        </span>
+                      )}
+                    </div>
+                    <span
+                      className={`absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition ${
+                        checked
+                          ? 'border-[var(--accent)] bg-[var(--accent)] text-white shadow-sm'
+                          : 'border-white/70 bg-black/45 text-transparent group-hover:border-white'
+                      }`}
+                    >
+                      <Check className="h-3 w-3 stroke-[2.8]" />
+                    </span>
+                  </div>
+                  <div className="px-2.5 py-2">
+                    <div
+                      className="truncate text-[11px] font-medium text-[var(--text-primary)]"
+                      title={m.name}
+                    >
+                      {m.name}
+                    </div>
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    </Modal>
+    </>
   )
 }

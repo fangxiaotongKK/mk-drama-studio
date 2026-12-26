@@ -621,23 +621,37 @@ def _pick_save_file_dialog_sync(
     safe_name = (default_name or "export.zip").replace("'", "''")
     safe_init = (initial_dir or "").replace("'", "''")
     safe_filter = (filter_spec or "ZIP 压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*").replace("'", "''")
+    cs_owner = """
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+public class MkFgOwner : IWin32Window {
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+    private readonly IntPtr _hwnd;
+    public MkFgOwner() { _hwnd = GetForegroundWindow(); }
+    public IntPtr Handle { get { return _hwnd; } }
+}
+"""
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
         "Add-Type -AssemblyName System.Windows.Forms\n"
+        f"Add-Type -TypeDefinition @'\n{cs_owner}\n'@ -ReferencedAssemblies System.Windows.Forms\n"
         "$dlg = New-Object System.Windows.Forms.SaveFileDialog\n"
         f"$dlg.Title = '{safe_title}'\n"
         f"$dlg.FileName = '{safe_name}'\n"
         f"$dlg.Filter = '{safe_filter}'\n"
         "$dlg.OverwritePrompt = $true\n"
         "$dlg.AddExtension = $true\n"
+        "$dlg.RestoreDirectory = $true\n"
         f"if ('{safe_init}' -and (Test-Path -LiteralPath '{safe_init}')) {{ $dlg.InitialDirectory = '{safe_init}' }}\n"
-        "$owner = New-Object System.Windows.Forms.Form\n"
-        "$owner.TopMost = $true\n"
-        "$owner.StartPosition = 'Manual'\n"
-        "$owner.Location = New-Object System.Drawing.Point(-32000, -32000)\n"
-        "$owner.ShowInTaskbar = $false\n"
-        "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }\n"
-        "$owner.Dispose()\n"
+        "$owner = New-Object MkFgOwner\n"
+        "if ($owner.Handle -ne [IntPtr]::Zero) {\n"
+        "    $dr = $dlg.ShowDialog($owner)\n"
+        "} else {\n"
+        "    $dr = $dlg.ShowDialog()\n"
+        "}\n"
+        "if ($dr -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }\n"
     )
     encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
     res = subprocess.run(

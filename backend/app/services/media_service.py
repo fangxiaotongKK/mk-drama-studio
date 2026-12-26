@@ -15,6 +15,41 @@ def sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|\s]+', "_", name).strip("_") or "item"
 
 
+def ensure_asset_baseline_version(conn, asset_row, fallback_label: str = "原图") -> int:
+    """
+    Ensure that if an asset already has an image_url with 0 rows in asset_versions
+    (e.g. captured frames or legacy imports), its existing image is preserved as V001
+    before a new generated/uploaded version is inserted.
+    """
+    asset_id = asset_row["id"]
+    max_v = int(
+        conn.execute(
+            "SELECT COALESCE(MAX(version_number), 0) AS m FROM asset_versions WHERE asset_id = ?",
+            (asset_id,),
+        ).fetchone()["m"]
+    )
+    if max_v == 0 and asset_row["image_url"]:
+        ts_orig = asset_row["created_at"] or asset_row["updated_at"] or ""
+        conn.execute(
+            """
+            INSERT INTO asset_versions (id, asset_id, version_number, label, image_url, image_path, prompt,
+                                        resolution, quality, is_selected, created_at)
+            VALUES (?, ?, 1, ?, ?, ?, ?, '原图', '无损原图', 0, ?)
+            """,
+            (
+                f"av_{uuid.uuid4().hex[:10]}",
+                asset_id,
+                f"V001-{fallback_label}",
+                asset_row["image_url"],
+                asset_row["image_path"] or "",
+                asset_row["prompt"] or "",
+                ts_orig,
+            ),
+        )
+        return 1
+    return max_v
+
+
 def build_shot_video_label(conn, shot_row) -> tuple[str, int]:
     """
     Build standardized video version label:

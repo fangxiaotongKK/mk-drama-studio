@@ -1,9 +1,11 @@
 import {
   AlertCircle,
   Check,
+  FolderPlus,
   ImagePlus,
   Loader2,
   RefreshCw,
+  Search,
   Sparkles,
   Trash2,
   Upload,
@@ -122,10 +124,17 @@ export function QuickAddAssetModal({
 }: QuickAddAssetModalProps) {
   const { notify, confirmDelete, providers, tasks, taskVersion, refreshTasks } = useStudio()
   const isReplaceMode = Boolean(replaceAsset)
+  const canPickFromOtherEp = Boolean(episodeNumber && !isReplaceMode && !lockCategory && !parentId)
 
-  const [mode, setMode] = useState<'generate' | 'upload'>(
+  const [mode, setMode] = useState<'generate' | 'upload' | 'from_other_ep'>(
     defaultCategory === 'audio' ? 'upload' : 'generate',
   )
+  // "从其他集添加" picker state
+  const [otherEpFilter, setOtherEpFilter] = useState<string>('all')
+  const [otherCatFilter, setOtherCatFilter] = useState<'all' | WorkbenchAssetCategory>('all')
+  const [otherSearch, setOtherSearch] = useState('')
+  const [otherSelectedIds, setOtherSelectedIds] = useState<string[]>([])
+  const [otherAdding, setOtherAdding] = useState(false)
   const [category, setCategory] = useState<WorkbenchAssetCategory>(defaultCategory)
   const [epScope, setEpScope] = useState<'episode' | 'all'>(episodeNumber ? 'episode' : 'all')
   const [selectedEpTags, setSelectedEpTags] = useState<number[]>(defaultEpisodeTags || [])
@@ -315,6 +324,11 @@ export function QuickAddAssetModal({
       if (prev) URL.revokeObjectURL(prev)
       return null
     })
+    setOtherEpFilter(episodeNumber && episodeNumber > 1 ? String(episodeNumber - 1) : 'all')
+    setOtherCatFilter('all')
+    setOtherSearch('')
+    setOtherSelectedIds([])
+    setOtherAdding(false)
   }, [
     open,
     replaceAsset,
@@ -752,6 +766,102 @@ export function QuickAddAssetModal({
     }
   }
 
+  const otherEpisodeNumbers = useMemo(() => {
+    const nums = new Set<number>()
+    for (const n of allEpisodeNumbers || []) {
+      if (Number.isFinite(n) && n !== episodeNumber) nums.add(n)
+    }
+    for (const a of effectiveAssets) {
+      if ((a.category as string) === '__draft__') continue
+      for (const n of a.episode_tags || []) {
+        if (Number.isFinite(n) && n !== episodeNumber) nums.add(n)
+      }
+    }
+    return Array.from(nums).sort((a, b) => a - b)
+  }, [allEpisodeNumbers, effectiveAssets, episodeNumber])
+
+  const otherEpisodeEligibleBase = useMemo(() => {
+    if (!episodeNumber) return []
+    return effectiveAssets.filter((a) => {
+      if ((a.category as string) === '__draft__') return false
+      const tags = a.episode_tags || []
+      // Exclude assets already associated with the current episode
+      if (tags.includes(episodeNumber)) return false
+      if (otherEpFilter !== 'all') {
+        const targetEp = Number(otherEpFilter)
+        if (!tags.includes(targetEp)) return false
+      }
+      return true
+    })
+  }, [effectiveAssets, episodeNumber, otherEpFilter])
+
+  const otherCatCounts = useMemo(() => {
+    const counts: Record<string, number> = {
+      all: otherEpisodeEligibleBase.length,
+      character: 0,
+      scene: 0,
+      prop: 0,
+      material: 0,
+      audio: 0,
+      undefined: 0,
+    }
+    for (const a of otherEpisodeEligibleBase) {
+      if (a.category in counts) counts[a.category] += 1
+    }
+    return counts
+  }, [otherEpisodeEligibleBase])
+
+  const otherFilteredAssets = useMemo(() => {
+    const q = otherSearch.trim().toLowerCase()
+    const list = otherEpisodeEligibleBase.filter((a) => {
+      if (otherCatFilter !== 'all' && a.category !== otherCatFilter) return false
+      if (q && !a.name.toLowerCase().includes(q)) return false
+      return true
+    })
+    return [...list].sort((a, b) => {
+      if (a.category === 'material' && b.category === 'material') {
+        return (b.created_at || b.updated_at || '').localeCompare(a.created_at || a.updated_at || '')
+      }
+      const hasA = a.image_url || a.category === 'audio' ? 0 : 1
+      const hasB = b.image_url || b.category === 'audio' ? 0 : 1
+      if (hasA !== hasB) return hasA - hasB
+      return (b.created_at || b.updated_at || '').localeCompare(a.created_at || a.updated_at || '')
+    })
+  }, [otherEpisodeEligibleBase, otherCatFilter, otherSearch])
+
+  const handleConfirmAddFromOtherEp = async () => {
+    if (!projectId || !episodeNumber || otherSelectedIds.length === 0) return
+    setOtherAdding(true)
+    try {
+      const targetAssets = effectiveAssets.filter((a) => otherSelectedIds.includes(a.id))
+      let lastUpdated: Asset | null = null
+      let firstCat: WorkbenchAssetCategory = defaultCategory
+      for (let i = 0; i < targetAssets.length; i++) {
+        const a = targetAssets[i]
+        const nextEps = Array.from(new Set([...(a.episode_tags || []), episodeNumber])).sort(
+          (x, y) => x - y,
+        )
+        const nextName = syncNameWithEpisodes(a.name, nextEps)
+        const updated = await api.updateAsset(projectId, a.id, {
+          episode_tags: nextEps,
+          ...(nextName && nextName !== a.name ? { name: nextName } : {}),
+        })
+        if (i === 0) firstCat = (updated.category as WorkbenchAssetCategory) || defaultCategory
+        lastUpdated = updated
+      }
+      await onAssetsChanged?.()
+      if (lastUpdated) {
+        await onSuccess(firstCat, lastUpdated)
+      }
+      notify(`已将 ${targetAssets.length} 项资产添加到第${episodeNumber}集`, 'success')
+      onClose()
+    } catch (err: any) {
+      notify(err?.message || '添加到本集失败', 'error')
+    } finally {
+      setOtherAdding(false)
+    }
+  }
+
   return (
     <>
       <Modal
@@ -765,13 +875,48 @@ export function QuickAddAssetModal({
               ? `新增${categoryLabel}`
               : '新增资产 / 素材')
         }
-        maxWidthClass={mode === 'generate' ? 'max-w-5xl' : 'max-w-2xl'}
+        maxWidthClass={
+          mode === 'generate'
+            ? 'max-w-5xl'
+            : mode === 'from_other_ep'
+              ? 'max-w-3xl'
+              : 'max-w-2xl'
+        }
         footer={
           <div className="flex w-full items-center justify-between gap-2">
             <button type="button" onClick={handleRequestClose} className="studio-btn text-xs">
               {mode === 'generate' && isGenerating ? '后台继续' : '取消'}
             </button>
-            {mode === 'upload' ? (
+            {mode === 'from_other_ep' ? (
+              <div className="flex items-center gap-3">
+                {otherSelectedIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setOtherSelectedIds([])}
+                    className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] underline cursor-pointer"
+                  >
+                    清空已选 ({otherSelectedIds.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleConfirmAddFromOtherEp}
+                  disabled={otherAdding || otherSelectedIds.length === 0}
+                  className="studio-btn-primary text-xs"
+                >
+                  {otherAdding ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> 添加中...
+                    </>
+                  ) : (
+                    <>
+                      <Check className="h-3.5 w-3.5" /> 添加到第{episodeNumber}集
+                      {otherSelectedIds.length > 0 ? ` (${otherSelectedIds.length})` : ''}
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : mode === 'upload' ? (
               <button
                 type="button"
                 onClick={handleConfirmUpload}
@@ -849,7 +994,7 @@ export function QuickAddAssetModal({
               <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">
                 {isReplaceMode ? '替换方式' : '添加方式'}
               </label>
-              <div className="grid grid-cols-2 gap-2">
+              <div className={`grid gap-2 ${canPickFromOtherEp ? 'grid-cols-3' : 'grid-cols-2'}`}>
                 <button
                   type="button"
                   disabled={category === 'audio'}
@@ -878,9 +1023,205 @@ export function QuickAddAssetModal({
                 >
                   <Upload className="h-3.5 w-3.5" /> 自定义上传
                 </button>
+                {canPickFromOtherEp && (
+                  <button
+                    type="button"
+                    onClick={() => setMode('from_other_ep')}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition cursor-pointer ${
+                      mode === 'from_other_ep'
+                        ? 'bg-[var(--accent)] text-white shadow-sm ring-1 ring-[var(--accent)]'
+                        : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                    title="直接从上一集或其他分集里挑选已有资产添加到本集（不重复创建）"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" /> 选取其他集资产
+                  </button>
+                )}
               </div>
             </div>
 
+            {mode === 'from_other_ep' ? (
+              <div className="space-y-3">
+                {/* Episode Selector Strip */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--bg-subtle)]/75 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">来源分集</span>
+                    {episodeNumber && episodeNumber > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setOtherEpFilter(String(episodeNumber - 1))}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                          otherEpFilter === String(episodeNumber - 1)
+                            ? 'bg-[var(--accent)] text-white shadow-sm'
+                            : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        上一集（第{episodeNumber - 1}集）
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setOtherEpFilter('all')}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                        otherEpFilter === 'all'
+                          ? 'bg-[var(--accent)] text-white shadow-sm'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      全部其他集
+                    </button>
+                    {otherEpisodeNumbers.length > 0 && (
+                      <select
+                        className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] focus:outline-none border border-[var(--hairline)]"
+                        value={otherEpFilter}
+                        onChange={(e) => setOtherEpFilter(e.target.value)}
+                      >
+                        <option value="all">按具体集数筛选...</option>
+                        {otherEpisodeNumbers.map((epNo) => (
+                          <option key={epNo} value={String(epNo)}>
+                            第{epNo}集{episodeNumber && epNo === episodeNumber - 1 ? '（上一集）' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    已过滤本集已有资产
+                  </span>
+                </div>
+
+                {/* Partition Filter Tabs + Search */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex flex-wrap gap-1 rounded-xl bg-[var(--bg-subtle)] p-1 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setOtherCatFilter('all')}
+                      className={`rounded-lg px-2.5 py-1 font-medium transition cursor-pointer ${
+                        otherCatFilter === 'all'
+                          ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      全部 {otherCatCounts.all}
+                    </button>
+                    {PARTITIONS.map((p) => (
+                      <button
+                        key={p.key}
+                        type="button"
+                        onClick={() => setOtherCatFilter(p.key)}
+                        className={`rounded-lg px-2 py-1 font-medium transition cursor-pointer ${
+                          otherCatFilter === p.key
+                            ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {p.label} {otherCatCounts[p.key] || 0}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="relative flex-1 min-w-[160px]">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                    <input
+                      type="text"
+                      value={otherSearch}
+                      onChange={(e) => setOtherSearch(e.target.value)}
+                      placeholder="搜索资产名称..."
+                      className="studio-input py-1.5 pl-8 text-xs"
+                    />
+                  </div>
+                </div>
+
+                {/* Multi-select Asset Cards */}
+                {otherFilteredAssets.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--hairline)] py-12 text-center text-xs text-[var(--text-muted)] space-y-1.5">
+                    <FolderPlus className="h-7 w-7 opacity-40" />
+                    <div>
+                      {otherEpFilter !== 'all'
+                        ? `第${otherEpFilter}集暂无未添加到本集的资产，可点击上方「全部其他集」查看`
+                        : '暂无可添加的其他集资产'}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 max-h-[45vh] overflow-y-auto pr-1">
+                    {otherFilteredAssets.map((a) => {
+                      const checked = otherSelectedIds.includes(a.id)
+                      const isAudio = a.category === 'audio'
+                      const catName =
+                        PARTITIONS.find((p) => p.key === a.category)?.label || '资产'
+                      const epTags = [...(a.episode_tags || [])].sort((x, y) => x - y)
+                      return (
+                        <button
+                          key={a.id}
+                          type="button"
+                          onClick={() =>
+                            setOtherSelectedIds((prev) =>
+                              prev.includes(a.id)
+                                ? prev.filter((x) => x !== a.id)
+                                : [...prev, a.id],
+                            )
+                          }
+                          className={`group relative flex flex-col overflow-hidden rounded-2xl border text-left transition cursor-pointer ${
+                            checked
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)]/45 ring-2 ring-[var(--accent)]/40'
+                              : 'border-[var(--hairline)] bg-[var(--bg-subtle)]/50 hover:border-[var(--accent)]/45 hover:bg-[var(--bg-hover)]/45'
+                          }`}
+                        >
+                          <div
+                            className="relative flex h-28 w-full items-center justify-center overflow-hidden"
+                            style={{ backgroundColor: 'var(--bg-media)' }}
+                          >
+                            {isAudio ? (
+                              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--success-soft)] text-[var(--success)]">
+                                <Volume2 className="h-5 w-5" />
+                              </div>
+                            ) : a.image_url ? (
+                              <img
+                                src={a.image_url}
+                                alt={a.name}
+                                className={`h-full w-full ${
+                                  a.category === 'material' ? 'object-contain' : 'object-cover'
+                                }`}
+                              />
+                            ) : (
+                              <span className="text-[11px] text-[var(--text-muted)]">待出图</span>
+                            )}
+                            <div className="absolute left-1.5 top-1.5 flex flex-wrap items-center gap-1">
+                              <span className="rounded-md bg-black/65 px-1.5 py-0.5 text-[9.5px] font-medium text-white">
+                                {catName}
+                              </span>
+                              {epTags.length > 0 && (
+                                <span className="rounded-md bg-black/55 px-1.5 py-0.5 text-[9.5px] text-white/90">
+                                  第{epTags[epTags.length - 1]}集
+                                  {epTags.length > 1 ? `等${epTags.length}集` : ''}
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className={`absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition ${
+                                checked
+                                  ? 'border-[var(--accent)] bg-[var(--accent)] text-white shadow-sm'
+                                  : 'border-white/75 bg-black/45 text-transparent group-hover:border-white'
+                              }`}
+                            >
+                              <Check className="h-3 w-3 stroke-[2.8]" />
+                            </span>
+                          </div>
+                          <div className="px-2.5 py-2">
+                            <div
+                              className="truncate text-[11px] font-medium text-[var(--text-primary)]"
+                              title={a.name}
+                            >
+                              {a.name}
+                            </div>
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
             {/* Step 2: Target Partition (hidden when category is pre-locked or replacing) */}
             {!lockCategory && !isReplaceMode && (
               <div>
@@ -1480,6 +1821,8 @@ export function QuickAddAssetModal({
                   )}
                 </div>
               </div>
+            )}
+              </>
             )}
           </div>
 

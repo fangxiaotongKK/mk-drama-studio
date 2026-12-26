@@ -6,6 +6,7 @@ import {
   Plus,
   Search,
   Trash2,
+  X,
 } from 'lucide-react'
 import React, { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
@@ -49,7 +50,35 @@ export function HomePage() {
   const [videoRatio, setVideoRatio] = useState('9:16')
   const [scriptText, setScriptText] = useState('')
   const [scriptFile, setScriptFile] = useState<File | null>(null)
+  const [scriptDragging, setScriptDragging] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+
+  const handleScriptFileSelect = (f: File | null | undefined) => {
+    if (!f) {
+      setScriptFile(null)
+      return
+    }
+    const ext = (f.name.split('.').pop() || '').toLowerCase()
+    const allowed = ['txt', 'md', 'pdf', 'doc', 'docx']
+    if (!allowed.includes(ext)) {
+      notify('仅支持 TXT / MD / PDF / DOC / DOCX 格式的剧本文件', 'error')
+      return
+    }
+    setScriptFile(f)
+    const stem = f.name.replace(/\.[^.]+$/, '').trim()
+    if (!name.trim() && stem) {
+      setName(stem)
+    }
+    if (ext === 'txt' || ext === 'md') {
+      const reader = new FileReader()
+      reader.onload = () => {
+        const text = String(reader.result || '')
+        if (text.trim()) setScriptText(text)
+      }
+      reader.readAsText(f, 'utf-8')
+    }
+    notify(`已载入剧本文件：${f.name}`, 'success')
+  }
 
   const loadProjects = async () => {
     try {
@@ -211,26 +240,78 @@ export function HomePage() {
               </div>
 
               {/* Tall Spacious Script Input Area Filling Remaining Height */}
-              <div className="card-subtle flex flex-1 flex-col p-4 gap-3">
+              <div
+                onDragEnter={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setScriptDragging(true)
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  e.dataTransfer.dropEffect = 'copy'
+                  if (!scriptDragging) setScriptDragging(true)
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setScriptDragging(false)
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setScriptDragging(false)
+                  const dropped = e.dataTransfer.files?.[0]
+                  if (dropped) handleScriptFileSelect(dropped)
+                }}
+                className={`card-subtle relative flex flex-1 flex-col p-4 gap-3 transition ${
+                  scriptDragging ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]/25' : ''
+                }`}
+              >
+                {scriptDragging && (
+                  <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[var(--accent)] bg-[var(--bg-elevated)]/90 backdrop-blur-[2px]">
+                    <FileUp className="h-7 w-7 text-[var(--accent)]" />
+                    <div className="text-sm font-semibold text-[var(--accent-text)]">
+                      松手即可上传剧本文件（TXT / PDF / DOCX）
+                    </div>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-medium text-[var(--text-secondary)]">
-                    完整剧本导入区 · TXT / PDF / DOCX（{scriptText.length.toLocaleString()} 字）
+                    完整剧本导入区 · 支持拖拽 TXT / PDF / DOCX（{scriptText.length.toLocaleString()} 字）
                   </span>
-                  <label className="studio-btn cursor-pointer text-xs bg-[var(--bg-surface)]">
-                    <FileUp className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    {scriptFile ? scriptFile.name : '上传剧本文件'}
-                    <input
-                      type="file"
-                      accept=".txt,.md,.pdf,.doc,.docx"
-                      className="hidden"
-                      onChange={(e) => setScriptFile(e.target.files?.[0] || null)}
-                    />
-                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <label className="studio-btn cursor-pointer text-xs bg-[var(--bg-surface)]">
+                      <FileUp className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      {scriptFile ? scriptFile.name : '上传剧本文件'}
+                      <input
+                        type="file"
+                        accept=".txt,.md,.pdf,.doc,.docx"
+                        className="hidden"
+                        onChange={(e) => {
+                          handleScriptFileSelect(e.target.files?.[0] || null)
+                          e.target.value = ''
+                        }}
+                      />
+                    </label>
+                    {scriptFile && (
+                      <button
+                        type="button"
+                        onClick={() => setScriptFile(null)}
+                        className="studio-icon-btn p-1.5 hover:text-[var(--danger)]"
+                        title="移除已选剧本文件"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <textarea
                   className="studio-input flex-1 min-h-[300px] resize-none font-mono text-[13px] leading-7"
-                  placeholder="在此直接粘贴多集完整剧本正文（支持按“第1集 / 第2集”自动切分，或创建后点击「Gemini Pro 一键拆解」同步全流程）..."
+                  placeholder="在此直接粘贴多集完整剧本正文，或直接将 TXT / PDF / DOCX 剧本文件拖拽到此处（支持按“第1集 / 第2集”自动切分，或创建后点击「Gemini Pro 一键拆解」同步全流程）..."
                   value={scriptText}
                   onChange={(e) => setScriptText(e.target.value)}
                 />

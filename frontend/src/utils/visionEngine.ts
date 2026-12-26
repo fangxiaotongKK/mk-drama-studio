@@ -45,16 +45,26 @@ declare global {
       matchCharactersLocal: (params: {
         imageDataUrl: string
         detections: DetectedBox[]
-        references: Array<{ name: string; imageUrl?: string; url?: string }>
+        references: Array<{ name: string; imageUrl?: string; url?: string; isGroup?: boolean }>
         spatialPriors?: number[][] | null
         promptText?: string
       }) => Promise<{
         ok: boolean
+        detections?: DetectedBox[]
         matches: Array<{
           personIndex?: number
           name?: string | null
           matchedName?: string | null
           score?: number
+          method?: string
+          faceBox?: {
+            x: number
+            y: number
+            w: number
+            h: number
+            hairCenterX?: number
+            hairTopY?: number
+          } | null
         }>
         elapsedMs?: number
       }>
@@ -94,7 +104,7 @@ export async function ensureVisionEngine(): Promise<NonNullable<Window['MKVision
   if (!loadPromise) {
     loadPromise = (async () => {
       await loadScript('/vision/lib/ort/ort.wasm.min.js')
-      await loadScript('/vision/vision-engine.js')
+      await loadScript('/vision/vision-engine.js?v=20261226b')
       if (!window.MKVisionEngine) {
         throw new Error('本地人物识别引擎初始化失败')
       }

@@ -18,6 +18,7 @@ from ..database import db_session, dumps, loads, now_iso
 from .head_mask_service import auto_mask_small_heads_file
 from .media_service import (
     build_shot_video_label,
+    ensure_asset_baseline_version,
     sanitize_filename,
     sync_asset_references,
     sync_character_voice_config,
@@ -383,11 +384,8 @@ class TaskQueueManager:
         old_image_url = asset["image_url"]
         try:
             with db_session() as conn:
-                ver_row = conn.execute(
-                    "SELECT COALESCE(MAX(version_number), 0) AS max_v FROM asset_versions WHERE asset_id = ?",
-                    (asset_id,),
-                ).fetchone()
-                next_v = int(ver_row["max_v"]) + 1
+                max_v = ensure_asset_baseline_version(conn, asset, fallback_label="原图")
+                next_v = max_v + 1
                 conn.execute("UPDATE asset_versions SET is_selected = 0 WHERE asset_id = ?", (asset_id,))
 
                 ver_prefix = "编辑重绘·" if is_edit_ref else ("洗图·" if is_wash else "")

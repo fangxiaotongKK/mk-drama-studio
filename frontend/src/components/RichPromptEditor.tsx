@@ -16,6 +16,7 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -358,11 +359,13 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
     const mentionPopoverRef = useRef<HTMLDivElement | null>(null)
     const mentionSearchInputRef = useRef<HTMLInputElement | null>(null)
 
-    // Hover lossless preview state (auto-positioned above or below chip, NEVER blocking × button)
+    // Hover lossless preview state (portal-mounted, auto-sized to image's exact aspect ratio)
     const [hoverPreview, setHoverPreview] = useState<{
       asset: Asset
-      top: number
-      left: number
+      anchorTop: number
+      anchorBottom: number
+      anchorLeft: number
+      anchorRight: number
     } | null>(null)
 
     // Inline chip replacement popover (click any @chip -> pick same-category asset -> choose single vs all)
@@ -935,17 +938,23 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
       if (!asset?.image_url) return
 
       const chipRect = chip.getBoundingClientRect()
-      const cRect = containerRef.current.getBoundingClientRect()
-      const previewH = 176
-      const previewW = 192
-      const spaceAbove = chipRect.top - cRect.top
-      const top =
-        spaceAbove >= previewH + 12
-          ? spaceAbove - previewH - 8
-          : chipRect.bottom - cRect.top + 8
-      const left = Math.max(8, Math.min(cRect.width - previewW - 8, chipRect.left - cRect.left))
-
-      setHoverPreview({ asset, left, top })
+      setHoverPreview((prev) => {
+        if (
+          prev &&
+          prev.asset.id === asset.id &&
+          Math.abs(prev.anchorTop - chipRect.top) < 1 &&
+          Math.abs(prev.anchorLeft - chipRect.left) < 1
+        ) {
+          return prev
+        }
+        return {
+          asset,
+          anchorTop: chipRect.top,
+          anchorBottom: chipRect.bottom,
+          anchorLeft: chipRect.left,
+          anchorRight: chipRect.right,
+        }
+      })
     }
 
     const activePopoverAsset = voicePopover ? assetMap.get(voicePopover.assetId) || null : null
@@ -1202,31 +1211,15 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
             </div>
           )}
 
-        {/* Floating Lossless Hover Preview Card (Auto-positioned above/below chip, never obstructing ×) */}
+        {/* Floating Adaptive-Ratio Hover Preview Card (Portal to body, matches exact image aspect ratio) */}
         {hoverPreview && hoverPreview.asset.image_url && !replacePopover && (
-          <div
-            style={{
-              top: hoverPreview.top,
-              left: hoverPreview.left,
-              backgroundColor: 'var(--bg-elevated)',
-              boxShadow: 'var(--shadow-modal)',
-            }}
-            className="pointer-events-none absolute z-40 w-48 overflow-hidden rounded-2xl p-2"
-          >
-            <img
-              src={hoverPreview.asset.image_url}
-              alt={hoverPreview.asset.name}
-              className="h-32 w-full rounded-xl bg-black/20 object-contain"
-            />
-            <div className="mt-1.5 flex items-center justify-between gap-1 px-1 text-[11px]">
-              <span className="truncate font-medium text-[var(--text-primary)]">
-                {hoverPreview.asset.name}
-              </span>
-              <span className="pill-badge shrink-0 text-[10px]">
-                {CAT_LABEL[hoverPreview.asset.category] || '资产'}
-              </span>
-            </div>
-          </div>
+          <ChipHoverPreviewCard
+            asset={hoverPreview.asset}
+            anchorTop={hoverPreview.anchorTop}
+            anchorBottom={hoverPreview.anchorBottom}
+            anchorLeft={hoverPreview.anchorLeft}
+            anchorRight={hoverPreview.anchorRight}
+          />
         )}
 
         {/* Inline @Chip Replacement Picker Popover (Portal to body, never clipped) */}
@@ -1638,6 +1631,103 @@ export const RichPromptEditor = forwardRef<RichPromptEditorHandle, RichPromptEdi
     )
   },
 )
+
+function ChipHoverPreviewCard({
+  asset,
+  anchorTop,
+  anchorBottom,
+  anchorLeft,
+  anchorRight,
+}: {
+  asset: Asset
+  anchorTop: number
+  anchorBottom: number
+  anchorLeft: number
+  anchorRight: number
+}) {
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  const [pos, setPos] = useState<{ top: number; left: number; ready: boolean }>({
+    top: anchorBottom + 8,
+    left: anchorLeft,
+    ready: false,
+  })
+
+  const reposition = useCallback(() => {
+    const el = cardRef.current
+    if (!el) return
+    const cardW = el.offsetWidth
+    const cardH = el.offsetHeight
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const pad = 12
+    const gap = 8
+
+    const spaceBelow = vh - anchorBottom - pad
+    const spaceAbove = anchorTop - pad
+    const spaceRight = vw - anchorRight - pad
+    const spaceLeft = anchorLeft - pad
+
+    let top = anchorBottom + gap
+    let left = Math.max(pad, Math.min(vw - cardW - pad, anchorLeft))
+
+    if (spaceBelow >= cardH + gap) {
+      top = anchorBottom + gap
+    } else if (spaceAbove >= cardH + gap) {
+      top = anchorTop - cardH - gap
+    } else if (spaceRight >= cardW + gap) {
+      left = anchorRight + gap
+      top = Math.max(pad, Math.min(vh - cardH - pad, (anchorTop + anchorBottom) / 2 - cardH / 2))
+    } else if (spaceLeft >= cardW + gap) {
+      left = anchorLeft - cardW - gap
+      top = Math.max(pad, Math.min(vh - cardH - pad, (anchorTop + anchorBottom) / 2 - cardH / 2))
+    } else if (spaceBelow >= spaceAbove) {
+      top = Math.max(pad, Math.min(vh - cardH - pad, anchorBottom + gap))
+    } else {
+      top = Math.max(pad, anchorTop - cardH - gap)
+    }
+
+    setPos({ top, left, ready: true })
+  }, [anchorTop, anchorBottom, anchorLeft, anchorRight])
+
+  useLayoutEffect(() => {
+    reposition()
+  }, [reposition, asset.image_url])
+
+  return createPortal(
+    <div
+      ref={cardRef}
+      style={{
+        top: pos.top,
+        left: pos.left,
+        opacity: pos.ready ? 1 : 0,
+        backgroundColor: 'var(--bg-elevated)',
+        boxShadow: 'var(--shadow-modal)',
+      }}
+      className="pointer-events-none fixed z-[140] w-fit overflow-hidden rounded-2xl border border-[var(--hairline)] p-2 transition-opacity duration-100"
+    >
+      <img
+        src={asset.image_url!}
+        alt={asset.name}
+        onLoad={reposition}
+        style={{
+          width: 'auto',
+          height: 'auto',
+          maxWidth: 'min(520px, 58vw)',
+          maxHeight: 'min(560px, 74vh)',
+          display: 'block',
+        }}
+        className="rounded-xl"
+      />
+      <div className="mt-1.5 flex w-0 min-w-full items-center justify-between gap-1.5 px-1 text-[11px]">
+        <span className="truncate font-medium text-[var(--text-primary)]">{asset.name}</span>
+        <span className="pill-badge shrink-0 text-[10px]">
+          {CAT_LABEL[asset.category] || '资产'}
+        </span>
+      </div>
+    </div>,
+    document.body,
+  )
+}
 
 // Helper to upgrade legacy "@图片N 名字" prompts into inline [[asset:id|name]] chips cleanly
 export function upgradeLegacyPromptTokens(

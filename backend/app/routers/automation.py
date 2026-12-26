@@ -153,7 +153,7 @@ def export_bridge_prompt(project_id: str, body: BridgeExportRequest):
             (project_id,),
         ).fetchall()
         assets = conn.execute(
-            "SELECT * FROM assets WHERE project_id = ? AND parent_id IS NULL ORDER BY category ASC, created_at ASC",
+            "SELECT * FROM assets WHERE project_id = ? AND deleted_at IS NULL AND parent_id IS NULL ORDER BY category ASC, created_at ASC",
             (project_id,),
         ).fetchall()
 
@@ -333,7 +333,7 @@ def import_bridge_json(project_id: str, body: BridgeImportRequest):
         existing_asset_map: dict[tuple[str, str], tuple[str, list[int]]] = {
             (r["category"], r["name"]): (r["id"], loads(r["episode_tags_json"], []))
             for r in conn.execute(
-                "SELECT id, category, name, episode_tags_json FROM assets WHERE project_id = ?",
+                "SELECT id, category, name, episode_tags_json FROM assets WHERE project_id = ? AND deleted_at IS NULL",
                 (project_id,),
             ).fetchall()
         }
@@ -357,7 +357,7 @@ def import_bridge_json(project_id: str, body: BridgeImportRequest):
         char_base_to_parent: dict[str, str] = {}
         char_parent_voice: dict[str, str] = {}
         for r in conn.execute(
-            "SELECT id, name, voice_config_json FROM assets WHERE project_id = ? AND category = 'character' AND parent_id IS NULL",
+            "SELECT id, name, voice_config_json FROM assets WHERE project_id = ? AND deleted_at IS NULL AND category = 'character' AND parent_id IS NULL",
             (project_id,),
         ).fetchall():
             char_base_to_parent[r["name"]] = r["id"]
@@ -498,7 +498,7 @@ def import_bridge_json(project_id: str, body: BridgeImportRequest):
 
         # 4. Storyboard Shots (either nested inside episodes[].shots or top-level shots[])
         all_project_assets = conn.execute(
-            "SELECT id, name, category, image_url FROM assets WHERE project_id = ?",
+            "SELECT id, name, category, image_url FROM assets WHERE project_id = ? AND deleted_at IS NULL",
             (project_id,),
         ).fetchall()
 
@@ -993,7 +993,7 @@ def export_slate_prep(project_id: str, body: SlatePrepRequest):
         if not ep:
             raise HTTPException(status_code=404, detail="分集不存在")
         all_assets = conn.execute(
-            "SELECT * FROM assets WHERE project_id = ? ORDER BY category ASC, created_at ASC",
+            "SELECT * FROM assets WHERE project_id = ? AND deleted_at IS NULL ORDER BY category ASC, created_at ASC",
             (project_id,),
         ).fetchall()
 
@@ -1078,6 +1078,7 @@ def export_slate_prep(project_id: str, body: SlatePrepRequest):
 class OpenEpisodeAssetsFolderRequest(BaseModel):
     episode_id: str
     open_folder: bool = True
+    include_material_ids: list[str] = []
 
 
 def _load_cjk_font(size: int):
@@ -1188,18 +1189,40 @@ def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderReq
         if not ep:
             raise HTTPException(status_code=404, detail="分集不存在")
         all_assets = conn.execute(
-            "SELECT * FROM assets WHERE project_id = ? AND category IN ('scene', 'character', 'prop') ORDER BY category ASC, created_at ASC",
+            "SELECT * FROM assets WHERE project_id = ? AND deleted_at IS NULL AND category IN ('scene', 'character', 'prop') ORDER BY category ASC, created_at ASC",
             (project_id,),
         ).fetchall()
+        selected_materials: list[Any] = []
+        if body.include_material_ids:
+            req_ids = [str(mid).strip() for mid in body.include_material_ids if str(mid).strip()]
+            if req_ids:
+                placeholders = ",".join("?" for _ in req_ids)
+                mat_rows = conn.execute(
+                    f"SELECT * FROM assets WHERE project_id = ? AND id IN ({placeholders})",
+                    [project_id, *req_ids],
+                ).fetchall()
+                mat_by_id = {r["id"]: r for r in mat_rows}
+                for mid in req_ids:
+                    if mid in mat_by_id:
+                        selected_materials.append(mat_by_id[mid])
 
     ep_num = int(ep["episode_number"])
     matched_pairs: list[tuple[Any, Path]] = []
+    seen_asset_ids: set[str] = set()
     for a in all_assets:
         if not _asset_matches_episode(a, ep_num):
             continue
         img_file = _resolve_asset_image_file(a)
         if img_file:
             matched_pairs.append((a, img_file))
+            seen_asset_ids.add(a["id"])
+    for m in selected_materials:
+        if m["id"] in seen_asset_ids:
+            continue
+        img_file = _resolve_asset_image_file(m)
+        if img_file:
+            matched_pairs.append((m, img_file))
+            seen_asset_ids.add(m["id"])
 
     if not matched_pairs:
         raise HTTPException(status_code=400, detail=f"第{ep_num}集暂无已出图的资产，请先在资产库生成或上传本集的场景/人物图。")
@@ -1212,8 +1235,8 @@ def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderReq
 
     exported_files: list[str] = []
     used_names: set[str] = set()
-    # Order: scenes first, then characters, then props
-    cat_order = {"scene": 0, "character": 1, "prop": 2}
+    # Order: scenes first, then characters, then props, then selected captured frames (newest first)
+    cat_order = {"scene": 0, "character": 1, "prop": 2, "material": 3}
     matched_pairs.sort(key=lambda pair: (cat_order.get(pair[0]["category"], 9), pair[0]["created_at"] or ""))
 
     for a, src in matched_pairs:
@@ -1277,7 +1300,7 @@ def import_slate_text(project_id: str, body: SlateImportRequest):
             raise HTTPException(status_code=404, detail="分集不存在")
 
         all_assets = conn.execute(
-            "SELECT * FROM assets WHERE project_id = ? ORDER BY created_at DESC",
+            "SELECT * FROM assets WHERE project_id = ? AND deleted_at IS NULL ORDER BY created_at DESC",
             (project_id,),
         ).fetchall()
 

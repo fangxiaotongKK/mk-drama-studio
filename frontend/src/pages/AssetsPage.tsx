@@ -9,6 +9,8 @@ import {
   Download,
   Eraser,
   Eye,
+  FileSpreadsheet,
+  FolderOpen,
   History,
   ImagePlus,
   Layers,
@@ -17,6 +19,7 @@ import {
   Minus,
   Pencil,
   Plus,
+  RotateCcw,
   ScanFace,
   Search,
   Sparkles,
@@ -240,6 +243,36 @@ export function AssetsPage({
   const [editingEpAsset, setEditingEpAsset] = useState<Asset | null>(null)
   const [editingEpDraft, setEditingEpDraft] = useState<number[]>([])
   const [editingEpSaving, setEditingEpSaving] = useState(false)
+  const [showExcelModal, setShowExcelModal] = useState(false)
+  const [excelLayout, setExcelLayout] = useState<'stacked' | 'single_row'>('stacked')
+  const [excelExportPhase, setExcelExportPhase] = useState<'idle' | 'picking' | 'exporting'>('idle')
+  const excelExporting = excelExportPhase !== 'idle'
+  const [excelExportResult, setExcelExportResult] = useState<{
+    file_path: string
+    filename: string
+    counts: {
+      character_groups: number
+      scene_groups: number
+      prop_groups: number
+      embedded_images: number
+    }
+  } | null>(null)
+  const [excelImporting, setExcelImporting] = useState(false)
+  const [excelImportDragOver, setExcelImportDragOver] = useState(false)
+  const [excelImportResult, setExcelImportResult] = useState<{
+    created: number
+    updated: number
+    images_imported: number
+    per_category: { character: number; scene: number; prop: number }
+  } | null>(null)
+  const excelFileInputRef = useRef<HTMLInputElement | null>(null)
+  const [showTrashModal, setShowTrashModal] = useState(false)
+  const [deletedAssets, setDeletedAssets] = useState<Asset[]>([])
+  const [trashCatFilter, setTrashCatFilter] = useState<'all' | 'character' | 'scene' | 'prop' | 'other'>('all')
+  const [trashBusyId, setTrashBusyId] = useState<string | null>(null)
+  const [clearingTrash, setClearingTrash] = useState(false)
+  const [detailPreviewDragOver, setDetailPreviewDragOver] = useState(false)
+  const detailUploadInputRef = useRef<HTMLInputElement | null>(null)
 
   const activeTaskByAssetId = useMemo(() => {
     const m = new Map<string, (typeof tasks)[number]>()
@@ -284,14 +317,16 @@ export function AssetsPage({
   const loadData = async () => {
     if (!projectId) return
     try {
-      const [proj, eps, asts] = await Promise.all([
+      const [proj, eps, asts, trashed] = await Promise.all([
         api.getProject(projectId),
         api.listEpisodes(projectId),
         api.listAssets(projectId),
+        api.listDeletedAssets(projectId).catch(() => [] as Asset[]),
       ])
       setProject(proj)
       setEpisodes(eps)
       setAssets(asts)
+      setDeletedAssets(trashed)
       setDetailRes((prev) => prev || proj.image_resolution || '2K')
       if (hasLoadedOnceRef.current) {
         onModalAssetsChangedRef.current?.()
@@ -692,6 +727,67 @@ export function AssetsPage({
     }
   }
 
+  const handleExportAssetsExcel = async () => {
+    if (!projectId || excelExportPhase !== 'idle') return
+    const safeName = (project?.name || '短剧项目').replace(/[\\/:*?"<>|]/g, '_').trim() || '短剧项目'
+    const suffix = excelLayout === 'single_row' ? '单行多维表版' : '资产审核总表'
+    const defaultName = `${safeName}_${suffix}.xlsx`
+    try {
+      setExcelExportPhase('picking')
+      const picked = await api.pickSaveFile(
+        '另存为资产审核总表 (.xlsx)',
+        defaultName,
+        '',
+        'Excel 工作簿 (*.xlsx)|*.xlsx|所有文件 (*.*)|*.*',
+      )
+      if (picked.cancelled || !picked.path) return
+      setExcelExportPhase('exporting')
+      const res = await api.exportAssetsExcel(projectId, excelLayout, picked.path)
+      setExcelExportResult({
+        file_path: res.file_path,
+        filename: res.filename,
+        counts: res.counts,
+      })
+      notify(
+        `已无损导出表格（人物 ${res.counts.character_groups} · 场景 ${res.counts.scene_groups} · 道具 ${res.counts.prop_groups} · 原图 ${res.counts.embedded_images} 张）`,
+        'success',
+      )
+    } catch (e: any) {
+      notify(e.message || '导出资产表格失败', 'error')
+    } finally {
+      setExcelExportPhase('idle')
+    }
+  }
+
+  const handleImportAssetsExcel = async (file: File | null | undefined) => {
+    if (!projectId || !file || excelImporting) return
+    if (!file.name.toLowerCase().endsWith('.xlsx')) {
+      notify('请选择 .xlsx 格式的 Excel 表格文件', 'error')
+      return
+    }
+    setExcelImporting(true)
+    setExcelImportResult(null)
+    try {
+      const res = await api.importAssetsExcel(projectId, file)
+      setExcelImportResult({
+        created: res.created,
+        updated: res.updated,
+        images_imported: res.images_imported,
+        per_category: res.per_category,
+      })
+      await loadData()
+      notify(
+        `表格导入完成：新建 ${res.created} 项，更新 ${res.updated} 项，无损导入 ${res.images_imported} 张原图`,
+        'success',
+      )
+    } catch (e: any) {
+      notify(e.message || '导入资产表格失败', 'error')
+    } finally {
+      setExcelImporting(false)
+      if (excelFileInputRef.current) excelFileInputRef.current.value = ''
+    }
+  }
+
   const handleUploadImage = async (assetId: string, file: File) => {
     if (!projectId) return
     try {
@@ -751,16 +847,16 @@ export function AssetsPage({
     const ok = await confirmDelete({
       title: isSub ? `删除子形态「${target.name}」？` : `删除资产「${target.name}」？`,
       message: isSub
-        ? '删除后该子形态及其所有历史出图版本将被永久移除，不可恢复。'
-        : '删除后该资产及其子形态和历史出图版本将被永久移除，不可恢复。',
-      confirmLabel: '确认删除',
+        ? '删除后将移入「回收站」，可随时点击右上角「回收站」一键找回，原图与历史版本均会完整保留。'
+        : '删除后该资产及其子形态将移入「回收站」，可随时点击右上角「回收站」一键找回，原图与历史版本均会完整保留。',
+      confirmLabel: '移入回收站',
     })
     if (!ok) return
     try {
       await api.deleteAsset(projectId, target.id)
       if (selectedAssetId === target.id) {
         if (isModalMode && !target.parent_id) {
-          notify(`已删除资产：${target.name}`, 'info')
+          notify(`已移入回收站：${target.name}（可在资产库右上角「回收站」找回）`, 'info')
           onModalAssetsChangedRef.current?.()
           onModalClose?.()
           return
@@ -768,9 +864,63 @@ export function AssetsPage({
         setSelectedAssetId(target.parent_id || null)
       }
       await loadData()
-      notify(`已删除${isSub ? '子形态' : '资产'}：${target.name}`, 'info')
+      notify(`已移入回收站：${target.name}（可随时在右上角「回收站」找回）`, 'info')
     } catch (e: any) {
       notify(e.message || '删除失败', 'error')
+    }
+  }
+
+  const handleRestoreAsset = async (target: Asset) => {
+    if (!projectId || trashBusyId) return
+    setTrashBusyId(target.id)
+    try {
+      await api.restoreAsset(projectId, target.id)
+      await loadData()
+      notify(`已找回「${target.name}」`, 'success')
+    } catch (e: any) {
+      notify(e.message || '找回资产失败', 'error')
+    } finally {
+      setTrashBusyId(null)
+    }
+  }
+
+  const handlePermanentDeleteAsset = async (target: Asset) => {
+    if (!projectId || trashBusyId) return
+    const ok = await confirmDelete({
+      title: `彻底删除「${target.name}」？`,
+      message: '彻底删除后无法再从回收站找回，请确认是否继续。',
+      confirmLabel: '彻底删除',
+    })
+    if (!ok) return
+    setTrashBusyId(target.id)
+    try {
+      await api.deleteAsset(projectId, target.id, true)
+      await loadData()
+      notify(`已彻底删除：${target.name}`, 'info')
+    } catch (e: any) {
+      notify(e.message || '彻底删除失败', 'error')
+    } finally {
+      setTrashBusyId(null)
+    }
+  }
+
+  const handleClearAssetTrash = async () => {
+    if (!projectId || clearingTrash || deletedAssets.length === 0) return
+    const ok = await confirmDelete({
+      title: `清空回收站（共 ${deletedAssets.length} 项）？`,
+      message: '清空后回收站内所有已删除资产将被永久移除，无法再找回。',
+      confirmLabel: '确认清空',
+    })
+    if (!ok) return
+    setClearingTrash(true)
+    try {
+      const res = await api.clearAssetTrash(projectId)
+      await loadData()
+      notify(`已清空回收站（移除 ${res.removed} 项）`, 'info')
+    } catch (e: any) {
+      notify(e.message || '清空回收站失败', 'error')
+    } finally {
+      setClearingTrash(false)
     }
   }
 
@@ -884,9 +1034,48 @@ export function AssetsPage({
             {/* Center Preview + Bottom Variant & Version Strips */}
             <div className="flex flex-1 flex-col overflow-hidden p-5 gap-4">
               <div
-                className="group relative flex flex-1 items-center justify-center overflow-hidden rounded-2xl"
+                onDragOver={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  if (!detailPreviewDragOver) setDetailPreviewDragOver(true)
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDetailPreviewDragOver(false)
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setDetailPreviewDragOver(false)
+                  const files = Array.from(e.dataTransfer.files || [])
+                  const imgFile = files.find(
+                    (f) =>
+                      f.type.startsWith('image/') ||
+                      /\.(png|jpe?g|webp|bmp|gif)$/i.test(f.name),
+                  )
+                  if (!imgFile) {
+                    if (files.length > 0) notify('请拖入图片文件（PNG / JPG / WebP 等）', 'error')
+                    return
+                  }
+                  handleUploadImage(selectedAsset.id, imgFile)
+                }}
+                className={`group relative flex flex-1 items-center justify-center overflow-hidden rounded-2xl transition ${
+                  detailPreviewDragOver ? 'ring-2 ring-[var(--accent)]' : ''
+                }`}
                 style={{ backgroundColor: 'var(--bg-media)', boxShadow: 'var(--shadow-card)' }}
               >
+                {detailPreviewDragOver && (
+                  <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-[var(--accent)]/15 backdrop-blur-[2px]">
+                    <div
+                      className="inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-xs font-semibold text-[var(--accent-text)] shadow-lg"
+                      style={{ backgroundColor: 'var(--bg-elevated)' }}
+                    >
+                      <Upload className="h-4 w-4" />
+                      {selectedAsset.image_url ? '松手即可替换当前资产图（原图自动保留至历史版本）' : '松手即可上传本地资产图'}
+                    </div>
+                  </div>
+                )}
                 {selectedAsset.image_url ? (
                   <>
                     <img
@@ -895,7 +1084,7 @@ export function AssetsPage({
                       onClick={() =>
                         setLightbox({ src: selectedAsset.image_url!, title: selectedAsset.name })
                       }
-                      title="点击放大查看无损原图（支持滚轮缩放与拖拽）"
+                      title="点击放大查看无损原图（支持滚轮缩放、拖拽图片至此替换或 Ctrl+V 粘贴）"
                       className={`max-h-full max-w-full object-contain transition cursor-zoom-in ${
                         isAssetGenerating(selectedAsset) ? 'opacity-45 scale-[0.99]' : ''
                       }`}
@@ -913,10 +1102,17 @@ export function AssetsPage({
                     )}
                   </>
                 ) : !isAssetGenerating(selectedAsset) ? (
-                  <div className="text-center space-y-2 text-[var(--text-muted)]">
-                    <ImagePlus className="mx-auto h-10 w-10 opacity-40" />
-                    <div className="text-xs">暂无定妆图</div>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => detailUploadInputRef.current?.click()}
+                    className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-transparent px-10 py-8 text-center text-[var(--text-muted)] transition hover:border-[var(--accent)]/50 hover:text-[var(--text-secondary)] cursor-pointer"
+                  >
+                    <ImagePlus className="mx-auto h-10 w-10 opacity-45" />
+                    <div className="text-xs font-medium">暂无定妆图</div>
+                    <div className="text-[11px] opacity-80">
+                      点击选择、拖拽图片到此处，或直接 Ctrl+V 粘贴上传
+                    </div>
+                  </button>
                 ) : null}
 
                 {isAssetGenerating(selectedAsset) && (
@@ -993,16 +1189,18 @@ export function AssetsPage({
                   )}
                   <label
                     className="cursor-pointer rounded-xl bg-black/60 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-md hover:bg-black/75 transition inline-flex items-center gap-1.5"
-                    title="点击选择本地图片，或直接按 Ctrl+V 粘贴剪贴板图片上传"
+                    title="点击选择本地图片，或拖拽图片到画面 / 按 Ctrl+V 粘贴上传"
                   >
                     <Upload className="h-3.5 w-3.5" /> {selectedAsset.image_url ? '替换' : '上传'}
                     <input
+                      ref={detailUploadInputRef}
                       type="file"
                       accept="image/*"
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0]
                         if (f) handleUploadImage(selectedAsset.id, f)
+                        e.target.value = ''
                       }}
                     />
                   </label>
@@ -2949,6 +3147,382 @@ export function AssetsPage({
         </div>
       </Modal>
 
+      {/* Lossless Asset Excel Export & Import Modal */}
+      <Modal
+        open={showExcelModal}
+        onClose={() => {
+          if (!excelExporting && !excelImporting) setShowExcelModal(false)
+        }}
+        title="资产总表 (.xlsx) 原图无损导出 / 导入"
+        maxWidthClass="max-w-xl"
+      >
+        <div className="space-y-5">
+          {/* Export section */}
+          <div className="rounded-2xl border border-[var(--hairline)] bg-[var(--bg-subtle)]/55 p-4 space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-[var(--text-primary)]">
+                  一、导出资产审核总表（原图无损内嵌）
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                  自动分「人物资产 / 场景资产 / 道具资产」3 个工作表，100% 原始无损图片内嵌单元格（音频暂不导出）。
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setExcelLayout('stacked')}
+                className={`rounded-xl border p-3 text-left transition cursor-pointer ${
+                  excelLayout === 'stacked'
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]'
+                    : 'border-[var(--hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    上下标注版（推荐）
+                  </span>
+                  {excelLayout === 'stacked' && (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  每张图正上方标注对应资产名与集数，下方单元格无损内嵌原图，适合 Excel / WPS 审核与无损互导。
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setExcelLayout('single_row')}
+                className={`rounded-xl border p-3 text-left transition cursor-pointer ${
+                  excelLayout === 'single_row'
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]'
+                    : 'border-[var(--hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    单行多维表版
+                  </span>
+                  {excelLayout === 'single_row' && (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  每个角色/场景/道具严格占 1 行，每张图左侧紧跟集数说明列，适合直接导入飞书多维表格。
+                </p>
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div className="text-[11px] text-[var(--text-muted)]">
+                导出时将弹出系统「另存为」窗口自由选择保存目录
+              </div>
+              <button
+                type="button"
+                onClick={handleExportAssetsExcel}
+                disabled={excelExporting}
+                className="studio-btn-primary text-xs shrink-0"
+              >
+                {excelExportPhase === 'picking' ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> 等待选择保存位置...
+                  </>
+                ) : excelExportPhase === 'exporting' ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> 正在打包无损原图...
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-3.5 w-3.5" /> 选择位置并导出 .xlsx
+                  </>
+                )}
+              </button>
+            </div>
+
+            {excelExportResult && (
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-3 py-2.5 text-[11px]">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-medium text-emerald-700 dark:text-emerald-300">
+                    导出成功 · 人物 {excelExportResult.counts.character_groups} 组 · 场景{' '}
+                    {excelExportResult.counts.scene_groups} 组 · 道具{' '}
+                    {excelExportResult.counts.prop_groups} 组 · 无损嵌入{' '}
+                    {excelExportResult.counts.embedded_images} 张原图
+                  </div>
+                  <div
+                    className="truncate text-[10.5px] text-[var(--text-muted)]"
+                    title={excelExportResult.file_path}
+                  >
+                    {excelExportResult.file_path}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const lastSep = Math.max(
+                      excelExportResult.file_path.lastIndexOf('\\'),
+                      excelExportResult.file_path.lastIndexOf('/'),
+                    )
+                    const folder =
+                      lastSep > 0
+                        ? excelExportResult.file_path.slice(0, lastSep)
+                        : excelExportResult.file_path
+                    api.openFolder(folder).catch((err: any) => notify(err.message || '打开文件夹失败', 'error'))
+                  }}
+                  className="studio-btn shrink-0 text-[11px]"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" /> 打开所在文件夹
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Import section */}
+          <div className="rounded-2xl border border-[var(--hairline)] bg-[var(--bg-subtle)]/55 p-4 space-y-3">
+            <div>
+              <div className="text-xs font-semibold text-[var(--text-primary)]">
+                二、导入资产总表（原图无损入库）
+              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                支持本软件导出的 .xlsx（100% 完整还原原图、提示词、简介、主/子形态与集数，可直接传给同事同步资产库），也兼容 Excel 365、WPS 与飞书导出表格；同名资产自动保留历史版本不覆盖原图。
+              </div>
+            </div>
+
+            <input
+              ref={excelFileInputRef}
+              type="file"
+              accept=".xlsx"
+              className="hidden"
+              onChange={(e) => handleImportAssetsExcel(e.target.files?.[0])}
+            />
+
+            <div
+              onClick={() => !excelImporting && excelFileInputRef.current?.click()}
+              onDragOver={(e) => {
+                e.preventDefault()
+                if (!excelImporting) setExcelImportDragOver(true)
+              }}
+              onDragLeave={() => setExcelImportDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault()
+                setExcelImportDragOver(false)
+                if (excelImporting) return
+                const dropped = e.dataTransfer.files?.[0]
+                if (dropped) handleImportAssetsExcel(dropped)
+              }}
+              className={`flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed px-4 py-6 text-center transition cursor-pointer ${
+                excelImportDragOver
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                  : 'border-[var(--hairline)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/60 hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              {excelImporting ? (
+                <>
+                  <Loader2 className="h-6 w-6 animate-spin text-[var(--accent)]" />
+                  <div className="text-xs font-medium text-[var(--text-primary)]">
+                    正在解析表格并无损导入原图...
+                  </div>
+                </>
+              ) : (
+                <>
+                  <Upload className="h-6 w-6 text-[var(--text-muted)]" />
+                  <div className="text-xs font-medium text-[var(--text-primary)]">
+                    点击选择或拖拽 .xlsx 资产表格到此处导入
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    自动识别「人物资产 / 场景资产 / 道具资产」工作表与集数标注
+                  </div>
+                </>
+              )}
+            </div>
+
+            {excelImportResult && (
+              <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-3 py-2.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                导入完成：新建 {excelImportResult.created} 项 · 更新 {excelImportResult.updated} 项 ·
+                共无损导入 {excelImportResult.images_imported} 张原图（人物{' '}
+                {excelImportResult.per_category.character} / 场景{' '}
+                {excelImportResult.per_category.scene} / 道具 {excelImportResult.per_category.prop}）
+              </div>
+            )}
+          </div>
+        </div>
+      </Modal>
+
+      {/* Asset Recycle Bin / Recovery Modal */}
+      <Modal
+        open={showTrashModal}
+        onClose={() => setShowTrashModal(false)}
+        title="资产回收站 · 一键找回"
+        subtitle="误删的角色、场景、道具及其子形态和历史原图都会保存在这里，随时可一键恢复"
+        maxWidthClass="max-w-3xl"
+      >
+        <div className="space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex rounded-xl bg-[var(--bg-subtle)] p-1 gap-1">
+              {(
+                [
+                  { key: 'all', label: '全部' },
+                  { key: 'character', label: '角色' },
+                  { key: 'scene', label: '场景' },
+                  { key: 'prop', label: '道具' },
+                  { key: 'other', label: '其他' },
+                ] as const
+              ).map((item) => {
+                const cnt = deletedAssets.filter((a) =>
+                  item.key === 'all'
+                    ? true
+                    : item.key === 'other'
+                      ? !['character', 'scene', 'prop'].includes(a.category)
+                      : a.category === item.key,
+                ).length
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setTrashCatFilter(item.key)}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
+                      trashCatFilter === item.key
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {item.label} {cnt}
+                  </button>
+                )
+              })}
+            </div>
+
+            {deletedAssets.length > 0 && (
+              <button
+                type="button"
+                disabled={clearingTrash}
+                onClick={handleClearAssetTrash}
+                className="studio-btn text-xs text-rose-600 hover:bg-rose-500/10 cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> {clearingTrash ? '清空中...' : '清空回收站'}
+              </button>
+            )}
+          </div>
+
+          {(() => {
+            const filteredTrash = deletedAssets.filter((a) =>
+              trashCatFilter === 'all'
+                ? true
+                : trashCatFilter === 'other'
+                  ? !['character', 'scene', 'prop'].includes(a.category)
+                  : a.category === trashCatFilter,
+            )
+            if (filteredTrash.length === 0) {
+              return (
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--hairline)] py-14 text-center space-y-2 text-[var(--text-muted)]">
+                  <RotateCcw className="h-8 w-8 opacity-35" />
+                  <div className="text-xs">
+                    {deletedAssets.length === 0 ? '回收站暂无已删除的资产' : '当前分类下没有已删除的资产'}
+                  </div>
+                </div>
+              )
+            }
+            return (
+              <div className="max-h-[54vh] space-y-2 overflow-y-auto pr-1">
+                {filteredTrash.map((item) => {
+                  const catName =
+                    item.category === 'character'
+                      ? '角色'
+                      : item.category === 'scene'
+                        ? '场景'
+                        : item.category === 'prop'
+                          ? '道具'
+                          : item.category === 'material'
+                            ? '截帧'
+                            : item.category === 'audio'
+                              ? '音频'
+                              : '其他'
+                  const delTime = item.deleted_at
+                    ? new Date(item.deleted_at).toLocaleString('zh-CN', {
+                        month: '2-digit',
+                        day: '2-digit',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })
+                    : ''
+                  const busy = trashBusyId === item.id
+                  return (
+                    <div
+                      key={item.id}
+                      className="flex items-center gap-3 rounded-2xl border border-[var(--hairline)] bg-[var(--bg-surface)] p-2.5 transition hover:border-[var(--accent)]/40"
+                    >
+                      <div
+                        className="h-16 w-24 shrink-0 overflow-hidden rounded-xl flex items-center justify-center"
+                        style={{ backgroundColor: 'var(--bg-media)' }}
+                      >
+                        {item.image_url ? (
+                          <img
+                            src={item.image_url}
+                            alt={item.name}
+                            className="h-full w-full object-cover cursor-zoom-in"
+                            onClick={() => setLightbox({ src: item.image_url!, title: item.name })}
+                          />
+                        ) : (
+                          <span className="text-[10px] text-[var(--text-muted)]">无图</span>
+                        )}
+                      </div>
+
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="pill-badge text-[10px]">{catName}</span>
+                          {item.parent_id && (
+                            <span className="pill-badge text-[10px]">子形态</span>
+                          )}
+                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                            {item.name}
+                          </span>
+                        </div>
+                        {(item.description || item.prompt) && (
+                          <div className="truncate text-[11px] text-[var(--text-muted)]">
+                            {item.description || item.prompt}
+                          </div>
+                        )}
+                        <div className="flex items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
+                          {delTime && <span>删除于 {delTime}</span>}
+                          {item.versions?.length > 0 && <span>· {item.versions.length} 个历史版本</span>}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleRestoreAsset(item)}
+                          className="studio-btn-primary text-xs px-3 py-1.5"
+                        >
+                          {busy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RotateCcw className="h-3.5 w-3.5" />
+                          )}
+                          找回
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handlePermanentDeleteAsset(item)}
+                          className="studio-icon-btn p-1.5 text-[var(--text-muted)] hover:text-rose-600"
+                          title="彻底删除（不可恢复）"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )
+          })()}
+        </div>
+      </Modal>
+
       {hoverRefPreview &&
         createPortal(
           <div
@@ -3023,6 +3597,34 @@ export function AssetsPage({
       topRight={
         !selectedAsset && (
           <div className="flex items-center gap-2">
+            <button
+              onClick={async () => {
+                if (projectId) {
+                  api.listDeletedAssets(projectId).then(setDeletedAssets).catch(() => {})
+                }
+                setShowTrashModal(true)
+              }}
+              className="studio-btn text-xs"
+              title="查看误删资产并一键找回"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-[var(--accent)]" /> 回收站
+              {deletedAssets.length > 0 && (
+                <span className="ml-0.5 rounded-full bg-[var(--accent)] px-1.5 py-0.2 text-[10px] font-semibold text-white">
+                  {deletedAssets.length}
+                </span>
+              )}
+            </button>
+            <button
+              onClick={() => {
+                setExcelExportResult(null)
+                setExcelImportResult(null)
+                setShowExcelModal(true)
+              }}
+              className="studio-btn text-xs"
+              title="按资产审核总表格式原图无损导出 / 导入 .xlsx"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" /> 导出 / 导入表格
+            </button>
             <button onClick={handleDownloadZip} className="studio-btn text-xs">
               <Download className="h-3.5 w-3.5" /> 打包下载
             </button>

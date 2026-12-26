@@ -81,10 +81,18 @@ function contrastText(bgHex: string): string {
 }
 
 function cleanCharDisplayName(rawName: string): string {
-  // Strip naming prefixes like "人物_林晚_黑白女仆装_第1集" -> "林晚", "伊森·总裁西装" -> "伊森"
-  const m = rawName.match(/^人物_([^_]+)/)
+  // Strip naming prefixes like "人物_林晚_黑白女仆装_第1集" -> "林晚", "群像_黑衣保镖_第5+6集" -> "黑衣保镖"
+  const m = rawName.match(/^(?:人物|角色|群像)[_\-·\s]+([^_\-·\s]+)/)
   if (m && m[1]) return m[1]
   return rawName.split(/[·_\s]/)[0] || rawName
+}
+
+function isGroupCharacterAsset(rawName: string): boolean {
+  const s = (rawName || '').trim()
+  return (
+    s.startsWith('群像') ||
+    /保镖|群像|黑衣人|随从|侍者|保安|路人|群演|打手|士兵/.test(s)
+  )
 }
 
 function buildSpatialPriorMatrix(
@@ -195,21 +203,37 @@ function suggestTagBox(
   imgH: number,
   color: string,
   matchInfo?: string,
+  faceBox?: { x: number; y: number; w: number; h: number; hairCenterX?: number; hairTopY?: number } | null,
 ): NameTagItem {
   const x1 = box.x * imgW
   const y1 = box.y * imgH
   const bw = Math.max(1, box.w * imgW)
   const bh = Math.max(1, box.h * imgH)
-  const fontH = Math.max(20, Math.round(imgH * 0.028))
-  const padX = Math.max(4, Math.round(fontH * 0.16))
+  // Compact, crisp default tag size (~60% of previous giant size so multi-person wide shots stay clean)
+  const fontH = Math.max(14, Math.round(imgH * 0.017))
+  const padX = Math.max(3, Math.round(fontH * 0.18))
   const padY = Math.max(2, Math.round(fontH * 0.1))
   const textW = measureTagTextPx(text, fontH)
-  const lw = Math.min(textW + padX * 2, imgW * 0.45)
-  const lh = Math.min(fontH + padY * 2, imgH * 0.14)
-  const gap = Math.max(8, Math.round(imgH * 0.01))
-  let lx = x1 + bw / 2 - lw / 2
+  const lw = Math.min(textW + padX * 2, imgW * 0.38)
+  const lh = Math.min(fontH + padY * 2, imgH * 0.1)
+  const gap = Math.max(4, Math.round(imgH * 0.005))
+
+  const headCenterPx =
+    faceBox && typeof faceBox.hairCenterX === 'number'
+      ? faceBox.hairCenterX * imgW
+      : faceBox
+        ? (faceBox.x + faceBox.w * 0.5) * imgW
+        : x1 + bw / 2
+  const headTopPx =
+    faceBox && typeof faceBox.hairTopY === 'number'
+      ? Math.min(y1, faceBox.hairTopY * imgH)
+      : faceBox
+        ? Math.min(y1, (faceBox.y - faceBox.h * 0.25) * imgH)
+        : y1
+
+  let lx = headCenterPx - lw / 2
   // Prefer cleanly above the head; if head touches top edge, place below chin/on chest (never over eyes/face!)
-  let ly = y1 - lh - gap
+  let ly = headTopPx - lh - gap
   if (ly < gap) {
     const chestY = y1 + bh * 0.62
     ly = chestY + lh <= imgH - gap ? chestY : gap
@@ -227,6 +251,46 @@ function suggestTagBox(
     color,
     matchInfo,
   }
+}
+
+function resolveTagOverlaps(items: NameTagItem[]): NameTagItem[] {
+  if (items.length <= 1) return items
+  const res = items.map((t) => ({ ...t }))
+  const padX = 0.004
+  const padY = 0.004
+  // Sort by y ascending so upper/rear tags stagger cleanly upward before lower/front tags
+  const order = res.map((_, i) => i).sort((a, b) => res[a].y - res[b].y || res[a].x - res[b].x)
+  for (let pass = 0; pass < 14; pass++) {
+    let moved = false
+    for (let oi = 0; oi < order.length; oi++) {
+      for (let oj = oi + 1; oj < order.length; oj++) {
+        const a = res[order[oi]]
+        const b = res[order[oj]]
+        const ox = Math.min(a.x + a.w + padX, b.x + b.w + padX) - Math.max(a.x, b.x)
+        const oy = Math.min(a.y + a.h + padY, b.y + b.h + padY) - Math.max(a.y, b.y)
+        if (ox > 0 && oy > 0) {
+          // Prefer lifting the higher (rear) tag upward so it stays above its own head without covering the front person
+          const liftY = a.y - oy
+          if (liftY >= 0.006) {
+            a.y = liftY
+          } else {
+            // Near top edge: gently separate horizontally
+            const shift = Math.min(ox * 0.55, 0.06)
+            if (a.x <= b.x) {
+              a.x = Math.max(0.006, a.x - shift)
+              b.x = Math.min(1 - b.w - 0.006, b.x + shift)
+            } else {
+              b.x = Math.max(0.006, b.x - shift)
+              a.x = Math.min(1 - a.w - 0.006, a.x + shift)
+            }
+          }
+          moved = true
+        }
+      }
+    }
+    if (!moved) break
+  }
+  return res
 }
 
 export function FrameLabelerModal({
@@ -341,27 +405,32 @@ export function FrameLabelerModal({
       setImgDims({ w: imgW, h: imgH })
 
       let finalDets = detRes.detections || []
-      let matches: Array<{ name?: string | null; score?: number; method?: string }> = []
+      let matches: Array<{
+        name?: string | null
+        score?: number
+        method?: string
+        faceBox?: { x: number; y: number; w: number; h: number; hairCenterX?: number; hairTopY?: number } | null
+      }> = []
 
-      // Build STRICT candidate pool matching the battle-tested plugin logic:
-      // Priority 1: Exact characters referenced in current shot prompt (avoids interference from unrelated project chars!)
-      // Priority 2: Current episode characters with real images (only if prompt has fewer chars than detected)
-      // Priority 3: All project characters with images
+      // Build STRICT candidate pool:
+      // Keep ALL distinct outfit images per character (e.g. Ethan clean + disheveled) so vision-engine picks the best outfit match!
+      // Tag crowd assets (e.g. 群像_黑衣保镖) with isGroup: true so multiple matching bodyguards all get labeled cleanly.
       const buildRefPool = (list: Asset[]) => {
-        const out: Array<{ name: string; imageUrl: string }> = []
-        const seenNames = new Set<string>()
+        const out: Array<{ name: string; imageUrl: string; isGroup: boolean }> = []
+        const seenUrls = new Set<string>()
         for (const c of list) {
-          if (!c.image_url) continue
+          if (!c.image_url || seenUrls.has(c.image_url)) continue
           const clean = cleanCharDisplayName(c.name)
-          if (!clean || seenNames.has(clean)) continue
-          seenNames.add(clean)
-          out.push({ name: clean, imageUrl: c.image_url })
+          if (!clean) continue
+          seenUrls.add(c.image_url)
+          out.push({ name: clean, imageUrl: c.image_url, isGroup: isGroupCharacterAsset(c.name) })
         }
         return out
       }
 
       let refs = buildRefPool(promptReferencedChars)
-      if (refs.length < finalDets.length) {
+      const uniqueRefNames = () => new Set(refs.map((r) => r.name)).size
+      if (uniqueRefNames() < finalDets.length || refs.length === 0) {
         const epChars = episodeNumber
           ? characters.filter((c) => c.image_url && c.episode_tags.includes(episodeNumber))
           : characters.filter((c) => c.image_url)
@@ -374,18 +443,19 @@ export function FrameLabelerModal({
         if (refs.length === 0) {
           refs = buildRefPool(sortedFallback)
         } else {
-          const seen = new Set(refs.map((r) => r.name))
+          const seenUrls = new Set(refs.map((r) => r.imageUrl))
           for (const extra of buildRefPool(sortedFallback)) {
-            if (!seen.has(extra.name)) {
+            if (!seenUrls.has(extra.imageUrl)) {
               refs.push(extra)
-              seen.add(extra.name)
+              seenUrls.add(extra.imageUrl)
             }
           }
         }
       }
 
       if (finalDets.length > 0 && refs.length > 0) {
-        setStatusMsg(`检出 ${finalDets.length} 人，正在比对本镜候选角色（${refs.map((r) => r.name).join('、')}）...`)
+        const uniqueDisplayNames = Array.from(new Set(refs.map((r) => r.name)))
+        setStatusMsg(`检出 ${finalDets.length} 人，正在对比资产图（${uniqueDisplayNames.join('、')}）...`)
         try {
           const cleanPromptForSpatial = (shotPrompt || '').replace(
             /\[\[asset:[^|\]]+\|([^\]]+)\]\]/g,
@@ -410,21 +480,24 @@ export function FrameLabelerModal({
         }
       }
 
-      const nextTags: NameTagItem[] = finalDets.map((box, idx) => {
+      // Reuse a consistent color for identical group names (e.g. multiple 黑衣保镖)
+      const nameColorMap = new Map<string, string>()
+      let colorCursor = 0
+      const rawTags: NameTagItem[] = finalDets.map((box, idx) => {
         const m = matches[idx]
         const name = m?.name || `人物${idx + 1}`
         const info = m?.name
           ? `${m.method === 'face' ? '人脸匹配' : '外貌匹配'} ${Math.round((m.score || 0) * 100)}%`
           : '待命名'
-        return suggestTagBox(
-          box,
-          name,
-          imgW,
-          imgH,
-          LABEL_COLORS[idx % LABEL_COLORS.length],
-          info,
-        )
+        let tagColor = nameColorMap.get(name)
+        if (!tagColor) {
+          tagColor = LABEL_COLORS[colorCursor % LABEL_COLORS.length]
+          colorCursor += 1
+          if (m?.name) nameColorMap.set(name, tagColor)
+        }
+        return suggestTagBox(box, name, imgW, imgH, tagColor, info, m?.faceBox || null)
       })
+      const nextTags = resolveTagOverlaps(rawTags)
 
       setTags(nextTags)
       setSelectedId(nextTags[0]?.id || null)
@@ -518,6 +591,35 @@ export function FrameLabelerModal({
   }, [open])
 
   useEffect(() => {
+    if (!open) return
+    const onDeleteKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Delete' && e.key !== 'Backspace') return
+      if (!selectedId || editingId) return
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      e.preventDefault()
+      setTags((prev) => {
+        const idx = prev.findIndex((x) => x.id === selectedId)
+        if (idx < 0) return prev
+        const next = prev.filter((x) => x.id !== selectedId)
+        const nextSel = next[Math.min(idx, next.length - 1)]?.id || null
+        setSelectedId(nextSel)
+        return next
+      })
+    }
+    window.addEventListener('keydown', onDeleteKey)
+    return () => window.removeEventListener('keydown', onDeleteKey)
+  }, [open, selectedId, editingId])
+
+  useEffect(() => {
     if (!open || !onSeekFrame || customImageUrl) return
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
@@ -608,7 +710,7 @@ export function FrameLabelerModal({
   const addManualTagAt = (nx: number, ny: number, labelText?: string) => {
     const idx = tags.length
     const text = labelText || `人物${idx + 1}`
-    const { w, h } = computeTightBoxNorm(text, 0.036, imgDims.w, imgDims.h)
+    const { w, h } = computeTightBoxNorm(text, 0.022, imgDims.w, imgDims.h)
     const item: NameTagItem = {
       id: `tag_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       text,
@@ -789,7 +891,7 @@ export function FrameLabelerModal({
         </>
       }
     >
-      <div className="flex flex-col gap-5 lg:flex-row min-h-[540px]">
+      <div className="flex flex-col gap-4 lg:flex-row lg:h-[68vh] lg:max-h-[720px] min-h-[540px]">
         {/* Left Interactive Annotated Frame Canvas */}
         <div className="flex flex-1 flex-col gap-2.5 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
@@ -956,7 +1058,7 @@ export function FrameLabelerModal({
                     (e.clientY - rect.top) / rect.height,
                   )
                 }}
-                className="relative inline-block max-h-[58vh] select-none overflow-hidden rounded-xl shadow-lg"
+                className="relative inline-block max-h-[60vh] select-none overflow-hidden rounded-xl shadow-lg"
               >
                 <img
                   src={effectiveFrameUrl}
@@ -973,7 +1075,7 @@ export function FrameLabelerModal({
                       }
                     })
                   }}
-                  className="block max-h-[58vh] max-w-full w-auto object-contain"
+                  className="block max-h-[60vh] max-w-full w-auto object-contain"
                 />
 
                 {tags.map((tag) => {
@@ -1099,15 +1201,15 @@ export function FrameLabelerModal({
         </div>
 
         {/* Right Controls: Quick Character Chips, Tag List & Colors */}
-        <div className="flex w-full lg:w-80 shrink-0 flex-col gap-4 overflow-y-auto">
+        <div className="flex w-full lg:w-80 shrink-0 flex-col gap-2.5 min-h-0 overflow-hidden">
           {/* Quick Character Name Chips */}
           {quickNames.length > 0 && (
-            <div className="card-subtle p-3.5 space-y-2">
+            <div className="card-subtle shrink-0 p-2.5 space-y-1.5">
               <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
                 <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
                 点击秒填选中标签名字
               </div>
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex max-h-20 flex-wrap gap-1.5 overflow-y-auto pr-0.5">
                 {quickNames.map((qn) => (
                   <button
                     key={qn}
@@ -1129,14 +1231,14 @@ export function FrameLabelerModal({
           )}
 
           {/* Global Tag Scale */}
-          <div className="card-subtle p-3.5 space-y-2">
+          <div className="card-subtle shrink-0 p-2.5 space-y-1.5">
             <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
               <span>整体标签大小</span>
               <span className="font-mono">{Math.round(globalScale * 100)}%</span>
             </div>
             <input
               type="range"
-              min={0.6}
+              min={0.4}
               max={1.8}
               step={0.05}
               value={globalScale}
@@ -1147,9 +1249,9 @@ export function FrameLabelerModal({
 
           {/* 12-Color Palette for Selected Tag */}
           {selectedTag && (
-            <div className="card-subtle p-3.5 space-y-2">
+            <div className="card-subtle shrink-0 p-2.5 space-y-1.5">
               <div className="text-xs text-[var(--text-secondary)]">标签颜色</div>
-              <div className="grid grid-cols-6 gap-2">
+              <div className="grid grid-cols-6 gap-1.5">
                 {LABEL_COLORS.map((hex) => (
                   <button
                     key={hex}
@@ -1160,21 +1262,24 @@ export function FrameLabelerModal({
                       )
                     }
                     style={{ backgroundColor: hex }}
-                    className="flex h-6 w-full items-center justify-center rounded-lg shadow-sm transition hover:scale-105"
+                    className="flex h-5 w-full items-center justify-center rounded-md shadow-sm transition hover:scale-105"
                   >
-                    {selectedTag.color === hex && <Check className="h-3.5 w-3.5 text-white" />}
+                    {selectedTag.color === hex && <Check className="h-3 w-3 text-white" />}
                   </button>
                 ))}
               </div>
             </div>
           )}
 
-          {/* Detected Persons List */}
-          <div className="card-subtle flex-1 p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[var(--text-primary)]">
-                人物名单 · {tags.length}
-              </span>
+          {/* Detected Persons List — stretches to fill all remaining vertical space */}
+          <div className="card-subtle flex flex-1 flex-col min-h-0 p-3 gap-2">
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  人物名单 · {tags.length}
+                </span>
+                <span className="text-[10px] text-[var(--text-muted)]">Delete 删选中</span>
+              </div>
               <button
                 type="button"
                 onClick={() => addManualTagAt(0.5, 0.4)}
@@ -1184,7 +1289,7 @@ export function FrameLabelerModal({
               </button>
             </div>
 
-            <div className="space-y-1.5 max-h-60 overflow-y-auto">
+            <div className="flex-1 min-h-0 space-y-1.5 overflow-y-auto pr-0.5">
               {tags.map((t) => (
                 <div
                   key={t.id}
