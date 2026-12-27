@@ -37,7 +37,7 @@ const STYLE_PRESETS: Record<string, Array<{ name: string; prompt: string }>> = {
 
 export function HomePage() {
   const navigate = useNavigate()
-  const { notify, confirmDelete, refreshTasks } = useStudio()
+  const { notify, confirmDelete, refreshTasks, dataSyncVersion } = useStudio()
   const [projects, setProjects] = useState<Project[]>([])
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(true)
@@ -92,7 +92,7 @@ export function HomePage() {
 
   useEffect(() => {
     loadProjects()
-  }, [])
+  }, [dataSyncVersion])
 
   const handleStyleTypeChange = (nextType: '漫剧' | '短剧' | '解说剧') => {
     setStyleType(nextType)

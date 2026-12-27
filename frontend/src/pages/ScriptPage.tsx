@@ -27,7 +27,7 @@ function countWordStyle(text: string): number {
 export function ScriptPage() {
   const { projectId } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
-  const { notify, refreshTasks, taskVersion } = useStudio()
+  const { notify, refreshTasks, taskVersion, dataSyncVersion } = useStudio()
 
   const [project, setProject] = useState<Project | null>(null)
   const [episodes, setEpisodes] = useState<Episode[]>([])
@@ -81,7 +81,7 @@ export function ScriptPage() {
 
   useEffect(() => {
     loadData()
-  }, [projectId, taskVersion])
+  }, [projectId, taskVersion, dataSyncVersion])
 
   const currentEp = episodes.find((e) => e.id === selectedEpId) || episodes[0]
 

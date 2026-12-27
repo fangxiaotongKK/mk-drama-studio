@@ -67,7 +67,16 @@ export function ShotWorkbenchPage() {
   const { projectId, episodeId } = useParams<{ projectId: string; episodeId: string }>()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const { notify, confirmDelete, refreshTasks, taskVersion, providers, tasks } = useStudio()
+  const {
+    notify,
+    confirmDelete,
+    refreshTasks,
+    taskVersion,
+    assetSyncVersion,
+    dataSyncVersion,
+    providers,
+    tasks,
+  } = useStudio()
 
   const [project, setProject] = useState<Project | null>(null)
   const [episodes, setEpisodes] = useState<Episode[]>([])
@@ -111,6 +120,7 @@ export function ShotWorkbenchPage() {
   const [replacingAsset, setReplacingAsset] = useState<Asset | null>(null)
   const [editingAssetId, setEditingAssetId] = useState<string | null>(null)
   const [downloadingEpAssets, setDownloadingEpAssets] = useState(false)
+  const [compressingVideo, setCompressingVideo] = useState(false)
   const [voicePreviewAssetId, setVoicePreviewAssetId] = useState<string | null>(null)
   const [voiceBindAsset, setVoiceBindAsset] = useState<Asset | null>(null)
   const [lightbox, setLightbox] = useState<{ src: string; title: string } | null>(null)
@@ -258,7 +268,22 @@ export function ShotWorkbenchPage() {
 
   useEffect(() => {
     loadData()
-  }, [projectId, episodeId, taskVersion])
+  }, [projectId, episodeId, taskVersion, dataSyncVersion])
+
+  // Real-time silent asset & voice sync from other open studio tabs/windows (never overwrites active prompt draft!)
+  useEffect(() => {
+    if (!projectId || assetSyncVersion === 0) return
+    let cancelled = false
+    api
+      .listAssets(projectId)
+      .then((asts) => {
+        if (!cancelled) setAssets(asts)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [projectId, assetSyncVersion])
 
   // Poll schedules gently when there are pending scheduled jobs so UI reflects exact trigger immediately
   const pendingSchedulesCount = useMemo(
@@ -1833,16 +1858,59 @@ export function ShotWorkbenchPage() {
                           </button>
                         )}
                         {currentShot.video_url && (
-                          <a
-                            href={currentShot.video_url}
-                            download={`${
-                              activeVideoVersion?.label ||
-                              `${currentEp?.episode_number || 1}-${currentShot.order_index}`
-                            }.mp4`}
-                            className="font-medium text-[var(--accent-text)] hover:underline"
-                          >
-                            下载当前
-                          </a>
+                          <>
+                            <a
+                              href={currentShot.video_url}
+                              download={`${
+                                activeVideoVersion?.label ||
+                                `${currentEp?.episode_number || 1}-${currentShot.order_index}`
+                              }.mp4`}
+                              className="font-medium text-[var(--accent-text)] hover:underline"
+                              title="下载原始分辨率原片 MP4"
+                            >
+                              下载原片
+                            </a>
+                            <button
+                              type="button"
+                              disabled={compressingVideo}
+                              onClick={async () => {
+                                if (!projectId || !currentShot || compressingVideo) return
+                                setCompressingVideo(true)
+                                try {
+                                  const res = await api.compressShotVideo(
+                                    projectId,
+                                    currentShot.id,
+                                    activeVideoVersion?.id || null,
+                                    480,
+                                  )
+                                  const a = document.createElement('a')
+                                  a.href = res.video_url
+                                  a.download = res.filename
+                                  document.body.appendChild(a)
+                                  a.click()
+                                  a.remove()
+                                  notify(
+                                    `已下载 480P 压缩版「${res.filename}」（${res.original_mb}MB → ${res.compressed_mb}MB，体积缩小 ${res.saved_pct}%）`,
+                                    'success',
+                                  )
+                                } catch (e: any) {
+                                  notify(e.message || '压缩下载失败', 'error')
+                                } finally {
+                                  setCompressingVideo(false)
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400 hover:underline disabled:opacity-50 cursor-pointer"
+                              title="压缩为 480P 轻量 MP4（体积大幅缩小），方便快速上传给 Gemini / AI Studio 参考"
+                            >
+                              {compressingVideo ? (
+                                <>
+                                  <Loader2 className="h-3 w-3 animate-spin" /> 压缩中...
+                                </>
+                              ) : (
+                                '480P压缩下载'
+                              )}
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>

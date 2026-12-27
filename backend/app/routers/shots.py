@@ -14,6 +14,7 @@ from ..services.dialogue_check_service import analyze_shot_dialogue, get_cached_
 from ..services.media_service import (
     build_shot_video_label,
     capture_video_frame,
+    compress_video_for_preview,
     extract_audio_segment,
     extract_video_frame_bytes,
     sanitize_filename,
@@ -993,4 +994,83 @@ async def run_shot_dialogue_check(project_id: str, shot_id: str, body: DialogueC
         "has_video": True,
         "video_url": shot["video_url"],
         "result": result,
+    }
+
+
+class CompressShotVideoBody(BaseModel):
+    version_id: str | None = None
+    short_side: int = 480
+
+
+@router.post("/shots/{shot_id}/compress-video")
+async def compress_shot_video(project_id: str, shot_id: str, body: CompressShotVideoBody):
+    """将单个分镜视频压缩为轻量 480P MP4（自动缓存），方便快速上传给 Gemini / AI Studio 参考。"""
+    with db_session() as conn:
+        shot = conn.execute(
+            "SELECT * FROM shots WHERE id = ? AND project_id = ?",
+            (shot_id, project_id),
+        ).fetchone()
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        ep = conn.execute(
+            "SELECT episode_number FROM episodes WHERE id = ?",
+            (shot["episode_id"],),
+        ).fetchone()
+        ver = None
+        if body.version_id:
+            ver = conn.execute(
+                "SELECT * FROM shot_versions WHERE id = ? AND shot_id = ?",
+                (body.version_id, shot_id),
+            ).fetchone()
+        if not ver:
+            ver = conn.execute(
+                "SELECT * FROM shot_versions WHERE shot_id = ? AND kind = 'video' AND is_selected = 1 ORDER BY version_number DESC LIMIT 1",
+                (shot_id,),
+            ).fetchone()
+
+    vpath: Path | None = None
+    if ver:
+        mp = ver["media_path"]
+        if mp and Path(mp).is_file():
+            vpath = Path(mp)
+        elif ver["media_url"] and str(ver["media_url"]).startswith("/media/"):
+            cand = DATA_DIR / Path(str(ver["media_url"])[len("/media/"):].lstrip("/"))
+            if cand.is_file():
+                vpath = cand
+    if not vpath:
+        vpath = _resolve_shot_video_file(shot)
+    if not vpath or not vpath.is_file():
+        raise HTTPException(status_code=400, detail="当前片段尚未生成视频，无法压缩下载。")
+
+    side = max(240, min(1080, int(body.short_side or 480)))
+    orig_size = vpath.stat().st_size
+    mtime_tag = int(vpath.stat().st_mtime)
+    out_dir = get_project_dir(project_id) / "exports" / "compressed"
+    cached_name = f"{sanitize_filename(vpath.stem)}_{mtime_tag}_{side}p.mp4"
+    out_path = out_dir / cached_name
+
+    cached = out_path.is_file() and out_path.stat().st_size > 1024
+    if not cached:
+        try:
+            await asyncio.to_thread(compress_video_for_preview, vpath, out_path, side)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    comp_size = out_path.stat().st_size
+    ep_num = int(ep["episode_number"]) if ep else 1
+    base_label = (ver["label"] if ver and ver["label"] else f"{ep_num}-{shot['order_index']}").strip()
+    dl_name = f"{sanitize_filename(base_label)}_{side}P.mp4"
+    saved_pct = max(0, round((1.0 - comp_size / max(1, orig_size)) * 100))
+
+    return {
+        "ok": True,
+        "cached": cached,
+        "video_url": to_media_url(out_path),
+        "filename": dl_name,
+        "short_side": side,
+        "original_mb": round(orig_size / (1024 * 1024), 2),
+        "compressed_mb": round(comp_size / (1024 * 1024), 2),
+        "saved_pct": saved_pct,
     }

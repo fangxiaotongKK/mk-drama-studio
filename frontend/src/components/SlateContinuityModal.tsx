@@ -206,9 +206,14 @@ export function SlateContinuityModal({
     try {
       const res = await api.openEpisodeAssetsFolder(projectId, episode.id, matIds)
       const matHint = matIds.length > 0 ? `（含你勾选的 ${matIds.length} 张截帧站位图）` : ''
+      const skippedList = res.skipped || []
+      const skipHint =
+        skippedList.length > 0
+          ? `；另有 ${skippedList.length} 项尚未出图未导出：${skippedList.slice(0, 3).join('、')}${skippedList.length > 3 ? ' 等' : ''}`
+          : ''
       notify(
-        `已生成 ${res.count} 张带顶部 @资产名 标签的轻量看图 JPG${matHint}并打开文件夹，直接全选拖进 Gemini / AI Studio 即可`,
-        'success',
+        `已生成 ${res.count} 张带顶部 @资产名 标签的轻量看图 JPG${matHint}并打开文件夹${skipHint}`,
+        skippedList.length > 0 ? 'info' : 'success',
       )
     } catch (e: any) {
       notify(e.message || '打开本集资产图文件夹失败', 'error')

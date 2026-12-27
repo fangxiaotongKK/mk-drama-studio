@@ -2,6 +2,7 @@ import {
   ArrowUpRight,
   Check,
   Circle,
+  Crop,
   Download,
   Eraser,
   Eye,
@@ -39,7 +40,47 @@ import {
   extractAssetIdsFromPrompt,
 } from './RichPromptEditor'
 
-export type EditorTool = 'pen' | 'arrow' | 'rect' | 'circle' | 'fillRect' | 'eyedropper'
+export type EditorTool = 'pen' | 'arrow' | 'rect' | 'circle' | 'fillRect' | 'eyedropper' | 'crop'
+
+interface CropRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+interface EditorSnapshot {
+  crop: CropRect
+  shapes: EditorShape[]
+}
+
+const FULL_CROP: CropRect = { x: 0, y: 0, w: 1, h: 1 }
+
+function isCroppedRect(c: CropRect): boolean {
+  return c.x > 0.0005 || c.y > 0.0005 || c.w < 0.9995 || c.h < 0.9995
+}
+
+function remapShapesAfterCrop(shapes: EditorShape[], sub: CropRect): EditorShape[] {
+  const sw = Math.max(1e-4, sub.w)
+  const sh = Math.max(1e-4, sub.h)
+  const mapX = (x: number) => (x - sub.x) / sw
+  const mapY = (y: number) => (y - sub.y) / sh
+  return shapes.map((s) => {
+    if (s.type === 'pen' && s.points) {
+      return {
+        ...s,
+        points: s.points.map((p) => ({ x: mapX(p.x), y: mapY(p.y) })),
+      }
+    }
+    return {
+      ...s,
+      x1: mapX(s.x1 ?? 0),
+      y1: mapY(s.y1 ?? 0),
+      x2: mapX(s.x2 ?? 0),
+      y2: mapY(s.y2 ?? 0),
+    }
+  })
+}
 
 interface Point {
   x: number
@@ -238,11 +279,14 @@ export function AssetImageEditorModal({
 }: Props) {
   const [tool, setTool] = useState<EditorTool>('fillRect')
   const [hoverCursor, setHoverCursor] = useState<string>('crosshair')
-  const lastDrawToolRef = useRef<Exclude<EditorTool, 'eyedropper'>>('fillRect')
+  const lastDrawToolRef = useRef<Exclude<EditorTool, 'eyedropper' | 'crop'>>('fillRect')
   const [color, setColor] = useState<string>('#FFFFFF')
   const [strokeWidth, setStrokeWidth] = useState<number>(3)
   const [shapes, setShapes] = useState<EditorShape[]>([])
-  const [history, setHistory] = useState<EditorShape[][]>([[]])
+  const [appliedCrop, setAppliedCrop] = useState<CropRect>(FULL_CROP)
+  const [pendingCrop, setPendingCrop] = useState<CropRect | null>(null)
+  const [ctrlHeld, setCtrlHeld] = useState<boolean>(false)
+  const [history, setHistory] = useState<EditorSnapshot[]>([{ crop: FULL_CROP, shapes: [] }])
   const [historyIdx, setHistoryIdx] = useState<number>(0)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [showGuides, setShowGuides] = useState<boolean>(true)
@@ -251,6 +295,9 @@ export function AssetImageEditorModal({
   const [statusMsg, setStatusMsg] = useState<string>('')
   const [imgLoaded, setImgLoaded] = useState<boolean>(false)
   const [displaySize, setDisplaySize] = useState<{ w: number; h: number }>({ w: 960, h: 540 })
+
+  const hasCrop = isCroppedRect(appliedCrop)
+  const hasEdits = shapes.length > 0 || hasCrop
 
   // AI Redraw / Regenerate panel state
   const canAiRedraw = Boolean(projectId && asset && imageCatalog.length > 0)
@@ -298,40 +345,62 @@ export function AssetImageEditorModal({
 
   // Live drag state (kept in ref for 60fps pointer updates)
   const dragRef = useRef<{
-    mode: 'none' | 'draw' | 'move' | 'resize'
+    mode: 'none' | 'draw' | 'move' | 'resize' | 'crop-draw' | 'crop-move' | 'crop-resize'
     draft?: EditorShape
     targetId?: string
     handle?: HandleKind
     startPt?: Point
     origShape?: EditorShape
+    origCrop?: CropRect
+    lockAspectNorm?: number // normalized h / w ratio in current view coords (1.0 == original image aspect ratio)
     moved?: boolean
   }>({ mode: 'none' })
   const [draftShape, setDraftShape] = useState<EditorShape | null>(null)
 
-  const commitShapes = useCallback((next: EditorShape[]) => {
-    setShapes(next)
-    setHistory((prev) => {
-      const sliced = prev.slice(0, historyIdx + 1)
-      return [...sliced, next]
-    })
-    setHistoryIdx((idx) => idx + 1)
-  }, [historyIdx])
+  const commitState = useCallback(
+    (nextShapes: EditorShape[], nextCrop?: CropRect) => {
+      const targetCrop = nextCrop ?? appliedCrop
+      setShapes(nextShapes)
+      if (nextCrop) setAppliedCrop(nextCrop)
+      setHistory((prev) => {
+        const sliced = prev.slice(0, historyIdx + 1)
+        return [...sliced, { crop: targetCrop, shapes: nextShapes }]
+      })
+      setHistoryIdx((idx) => idx + 1)
+    },
+    [historyIdx, appliedCrop],
+  )
+
+  const commitShapes = useCallback(
+    (next: EditorShape[]) => {
+      commitState(next)
+    },
+    [commitState],
+  )
 
   const undo = useCallback(() => {
     if (historyIdx <= 0) return
     const nextIdx = historyIdx - 1
+    const snap = history[nextIdx]
     setHistoryIdx(nextIdx)
-    setShapes(history[nextIdx])
+    setShapes(snap.shapes)
+    setAppliedCrop(snap.crop)
+    setPendingCrop(null)
+    if (tool === 'crop') setTool(lastDrawToolRef.current || 'fillRect')
     setSelectedId(null)
-  }, [history, historyIdx])
+  }, [history, historyIdx, tool])
 
   const redo = useCallback(() => {
     if (historyIdx >= history.length - 1) return
     const nextIdx = historyIdx + 1
+    const snap = history[nextIdx]
     setHistoryIdx(nextIdx)
-    setShapes(history[nextIdx])
+    setShapes(snap.shapes)
+    setAppliedCrop(snap.crop)
+    setPendingCrop(null)
+    if (tool === 'crop') setTool(lastDrawToolRef.current || 'fillRect')
     setSelectedId(null)
-  }, [history, historyIdx])
+  }, [history, historyIdx, tool])
 
   const initDefaultsRef = useRef({
     defaultModelKey,
@@ -355,7 +424,10 @@ export function AssetImageEditorModal({
     if (!open || !imageUrl) return
     const defs = initDefaultsRef.current
     setShapes([])
-    setHistory([[]])
+    setAppliedCrop(FULL_CROP)
+    setPendingCrop(null)
+    setCtrlHeld(false)
+    setHistory([{ crop: FULL_CROP, shapes: [] }])
     setHistoryIdx(0)
     setSelectedId(null)
     setStatusMsg('')
@@ -403,7 +475,7 @@ export function AssetImageEditorModal({
     setAiModelKey(resolvePreferredCatalogKey(imageCatalog, getLastImageModelKey(), defaultModelKey))
   }, [open, aiModelKey, imageCatalog, defaultModelKey])
 
-  // Compute responsive display size inside container
+  // Compute responsive display size inside container (adapts dynamically to appliedCrop aspect ratio)
   const updateDisplaySize = useCallback(() => {
     const cont = containerRef.current
     const img = imgRef.current
@@ -411,14 +483,14 @@ export function AssetImageEditorModal({
     const pad = 28
     const availW = Math.max(320, cont.clientWidth - pad * 2)
     const availH = Math.max(240, cont.clientHeight - pad * 2)
-    const natW = img.naturalWidth || 1280
-    const natH = img.naturalHeight || 720
+    const natW = Math.max(1, (img.naturalWidth || 1280) * appliedCrop.w)
+    const natH = Math.max(1, (img.naturalHeight || 720) * appliedCrop.h)
     const scale = Math.min(availW / natW, availH / natH)
     setDisplaySize({
       w: Math.max(100, Math.round(natW * scale)),
       h: Math.max(100, Math.round(natH * scale)),
     })
-  }, [])
+  }, [appliedCrop])
 
   useEffect(() => {
     if (!open || !imgLoaded) return
@@ -436,11 +508,17 @@ export function AssetImageEditorModal({
     setStatusMsg('正在本地识别全身正面与侧面小脸…')
     try {
       const off = document.createElement('canvas')
-      off.width = img.naturalWidth || img.width
-      off.height = img.naturalHeight || img.height
+      const natW = img.naturalWidth || img.width
+      const natH = img.naturalHeight || img.height
+      const sx = Math.round(appliedCrop.x * natW)
+      const sy = Math.round(appliedCrop.y * natH)
+      const sw = Math.max(1, Math.round(appliedCrop.w * natW))
+      const sh = Math.max(1, Math.round(appliedCrop.h * natH))
+      off.width = sw
+      off.height = sh
       const octx = off.getContext('2d')
       if (!octx) throw new Error('Canvas 初始化失败')
-      octx.drawImage(img, 0, 0)
+      octx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh)
       const dataUrl = off.toDataURL('image/png')
 
       const engine = await ensureVisionEngine()
@@ -487,7 +565,39 @@ export function AssetImageEditorModal({
     } finally {
       setDetecting(false)
     }
-  }, [shapes, commitShapes, onNotify])
+  }, [shapes, appliedCrop, commitShapes, onNotify])
+
+  const handleApplyCrop = useCallback(() => {
+    if (!pendingCrop) return
+    if (pendingCrop.w < 0.02 || pendingCrop.h < 0.02) {
+      onNotify?.('裁切区域过小，请拉大一些再确认', 'info')
+      return
+    }
+    const nextCrop: CropRect = {
+      x: appliedCrop.x + pendingCrop.x * appliedCrop.w,
+      y: appliedCrop.y + pendingCrop.y * appliedCrop.h,
+      w: pendingCrop.w * appliedCrop.w,
+      h: pendingCrop.h * appliedCrop.h,
+    }
+    const nextShapes = remapShapesAfterCrop(shapes, pendingCrop)
+    commitState(nextShapes, nextCrop)
+    setPendingCrop(null)
+    setTool(lastDrawToolRef.current || 'fillRect')
+    setSelectedId(null)
+    const img = imgRef.current
+    if (img) {
+      const pw = Math.max(1, Math.round(nextCrop.w * (img.naturalWidth || img.width)))
+      const ph = Math.max(1, Math.round(nextCrop.h * (img.naturalHeight || img.height)))
+      setStatusMsg(`已裁切为 ${pw} × ${ph}（可继续编辑或按 Ctrl+Z 撤销）`)
+    } else {
+      setStatusMsg('已完成裁切（可按 Ctrl+Z 撤销）')
+    }
+  }, [pendingCrop, appliedCrop, shapes, commitState, onNotify])
+
+  const handleCancelCrop = useCallback(() => {
+    setPendingCrop(null)
+    setTool(lastDrawToolRef.current || 'fillRect')
+  }, [])
 
   // Auto-run small-head detection if opened via quick shortcut
   useEffect(() => {
@@ -497,10 +607,11 @@ export function AssetImageEditorModal({
     }
   }, [open, imgLoaded, autoMaskOnOpen, handleAutoMaskSmallHeads])
 
-  // Keyboard shortcuts (ignore while typing in inputs / RichPromptEditor)
+  // Keyboard shortcuts & live Ctrl key tracking (ignore while typing in inputs / RichPromptEditor)
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Control') setCtrlHeld(true)
       const target = e.target as HTMLElement | null
       if (
         target &&
@@ -510,6 +621,18 @@ export function AssetImageEditorModal({
           target.isContentEditable)
       ) {
         return
+      }
+      if (tool === 'crop') {
+        if (e.key === 'Enter') {
+          e.preventDefault()
+          handleApplyCrop()
+          return
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          handleCancelCrop()
+          return
+        }
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault()
@@ -527,9 +650,19 @@ export function AssetImageEditorModal({
         else onClose()
       }
     }
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Control') setCtrlHeld(false)
+    }
+    const onBlur = () => setCtrlHeld(false)
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, selectedId, shapes, undo, redo, commitShapes, onClose])
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [open, tool, selectedId, shapes, undo, redo, commitShapes, onClose, handleApplyCrop, handleCancelCrop])
 
   // Support Ctrl+V pasting a clipboard image as an extra local reference in the AI Redraw panel
   useEffect(() => {
@@ -591,14 +724,26 @@ export function AssetImageEditorModal({
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, w, h)
-    ctx.drawImage(img, 0, 0, w, h)
+    const natW = img.naturalWidth || img.width
+    const natH = img.naturalHeight || img.height
+    ctx.drawImage(
+      img,
+      appliedCrop.x * natW,
+      appliedCrop.y * natH,
+      appliedCrop.w * natW,
+      appliedCrop.h * natH,
+      0,
+      0,
+      w,
+      h,
+    )
 
     const allShapes = draftShape ? [...shapes, draftShape] : shapes
     for (const shp of allShapes) {
       renderShapeToCtx(ctx, shp, w, h)
 
       // Subtle dashed guide on white/light fillRects so user can see where mask sits on white background
-      if (showGuides && shp.type === 'fillRect') {
+      if (showGuides && tool !== 'crop' && shp.type === 'fillRect') {
         const b = normalizeBox(shp)
         ctx.save()
         ctx.strokeStyle = shp.id === selectedId ? '#4F46E5' : 'rgba(99, 102, 241, 0.55)'
@@ -619,8 +764,8 @@ export function AssetImageEditorModal({
       }
     }
 
-    // Draw selection bounding box & handles
-    if (selectedId && showGuides) {
+    // Draw selection bounding box & handles (hidden while actively cropping)
+    if (selectedId && showGuides && tool !== 'crop') {
       const sel = shapes.find((s) => s.id === selectedId)
       if (sel) {
         ctx.save()
@@ -645,7 +790,81 @@ export function AssetImageEditorModal({
         ctx.restore()
       }
     }
-  }, [open, imgLoaded, displaySize, shapes, draftShape, selectedId, showGuides, getHandlesPx])
+
+    // Draw interactive Crop overlay (dimmed exterior + rule-of-thirds + 8 handles + live pixel badge)
+    if (tool === 'crop' && pendingCrop) {
+      const cx = pendingCrop.x * w
+      const cy = pendingCrop.y * h
+      const cw = pendingCrop.w * w
+      const ch = pendingCrop.h * h
+
+      ctx.save()
+      // Dim exterior using 4 rects (never covers interior pixels)
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.56)'
+      ctx.fillRect(0, 0, w, cy)
+      ctx.fillRect(0, cy + ch, w, Math.max(0, h - cy - ch))
+      ctx.fillRect(0, cy, cx, ch)
+      ctx.fillRect(cx + cw, cy, Math.max(0, w - cx - cw), ch)
+
+      // Rule of thirds subtle grid
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)'
+      ctx.lineWidth = 1
+      ctx.beginPath()
+      ctx.moveTo(cx + cw / 3, cy)
+      ctx.lineTo(cx + cw / 3, cy + ch)
+      ctx.moveTo(cx + (cw * 2) / 3, cy)
+      ctx.lineTo(cx + (cw * 2) / 3, cy + ch)
+      ctx.moveTo(cx, cy + ch / 3)
+      ctx.lineTo(cx + cw, cy + ch / 3)
+      ctx.moveTo(cx, cy + (ch * 2) / 3)
+      ctx.lineTo(cx + cw, cy + (ch * 2) / 3)
+      ctx.stroke()
+
+      // Crisp outer border
+      ctx.strokeStyle = ctrlHeld ? '#60A5FA' : '#FFFFFF'
+      ctx.lineWidth = 2
+      ctx.strokeRect(cx, cy, cw, ch)
+
+      // 8 crop handles (4 corners + 4 mid-edges)
+      const cropHandles = [
+        { x: cx, y: cy },
+        { x: cx + cw / 2, y: cy },
+        { x: cx + cw, y: cy },
+        { x: cx + cw, y: cy + ch / 2 },
+        { x: cx + cw, y: cy + ch },
+        { x: cx + cw / 2, y: cy + ch },
+        { x: cx, y: cy + ch },
+        { x: cx, y: cy + ch / 2 },
+      ]
+      for (const hd of cropHandles) {
+        ctx.fillStyle = '#FFFFFF'
+        ctx.strokeStyle = ctrlHeld ? '#2563EB' : '#4F46E5'
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        ctx.rect(hd.x - 5, hd.y - 5, 10, 10)
+        ctx.fill()
+        ctx.stroke()
+      }
+
+      // Live pixel dimensions pill badge
+      const outW = Math.max(1, Math.round(pendingCrop.w * appliedCrop.w * natW))
+      const outH = Math.max(1, Math.round(pendingCrop.h * appliedCrop.h * natH))
+      const badgeText = ctrlHeld ? `同比例 · ${outW} × ${outH}` : `${outW} × ${outH}`
+      ctx.font = '600 11px system-ui, -apple-system, sans-serif'
+      const textW = ctx.measureText(badgeText).width
+      const pillW = textW + 14
+      const pillH = 22
+      const pillX = Math.max(4, Math.min(w - pillW - 4, cx + 6))
+      const pillY = cy >= pillH + 6 ? cy - pillH - 6 : cy + 6
+      ctx.fillStyle = ctrlHeld ? 'rgba(37, 99, 235, 0.92)' : 'rgba(15, 23, 42, 0.82)'
+      ctx.beginPath()
+      ctx.roundRect(pillX, pillY, pillW, pillH, 6)
+      ctx.fill()
+      ctx.fillStyle = '#FFFFFF'
+      ctx.fillText(badgeText, pillX + 7, pillY + 15)
+      ctx.restore()
+    }
+  }, [open, imgLoaded, displaySize, shapes, draftShape, selectedId, showGuides, getHandlesPx, appliedCrop, tool, pendingCrop, ctrlHeld])
 
   // Convert pointer event to normalized coordinates
   const getNormPoint = (e: React.PointerEvent<HTMLCanvasElement>): Point => {
@@ -741,22 +960,94 @@ export function AssetImageEditorModal({
     return null
   }
 
+  // Hit-test 8 crop handles in pixel space
+  const hitTestCropHandle = (pt: Point): HandleKind | null => {
+    if (tool !== 'crop' || !pendingCrop) return null
+    const { w, h } = displaySize
+    const px = pt.x * w
+    const py = pt.y * h
+    const x1 = pendingCrop.x * w
+    const y1 = pendingCrop.y * h
+    const x2 = (pendingCrop.x + pendingCrop.w) * w
+    const y2 = (pendingCrop.y + pendingCrop.h) * h
+    const mx = (x1 + x2) / 2
+    const my = (y1 + y2) / 2
+    const handles: Array<{ kind: HandleKind; x: number; y: number }> = [
+      { kind: 'nw', x: x1, y: y1 },
+      { kind: 'n', x: mx, y: y1 },
+      { kind: 'ne', x: x2, y: y1 },
+      { kind: 'e', x: x2, y: my },
+      { kind: 'se', x: x2, y: y2 },
+      { kind: 's', x: mx, y: y2 },
+      { kind: 'sw', x: x1, y: y2 },
+      { kind: 'w', x: x1, y: my },
+    ]
+    const hit = handles.find((hd) => Math.hypot(hd.x - px, hd.y - py) <= 11)
+    return hit ? hit.kind : null
+  }
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!imgLoaded) return
     e.currentTarget.setPointerCapture(e.pointerId)
     const pt = getNormPoint(e)
 
+    if (tool === 'crop') {
+      const ch = hitTestCropHandle(pt)
+      if (ch && pendingCrop) {
+        const lockAspectNorm = pendingCrop.w > 1e-4 ? pendingCrop.h / pendingCrop.w : 1
+        dragRef.current = {
+          mode: 'crop-resize',
+          handle: ch,
+          startPt: pt,
+          origCrop: { ...pendingCrop },
+          lockAspectNorm,
+          moved: false,
+        }
+        return
+      }
+      if (
+        pendingCrop &&
+        pt.x >= pendingCrop.x &&
+        pt.x <= pendingCrop.x + pendingCrop.w &&
+        pt.y >= pendingCrop.y &&
+        pt.y <= pendingCrop.y + pendingCrop.h
+      ) {
+        dragRef.current = {
+          mode: 'crop-move',
+          startPt: pt,
+          origCrop: { ...pendingCrop },
+          moved: false,
+        }
+        return
+      }
+      // Start drawing a brand-new crop box from scratch (Ctrl locks to original image aspect ratio k = 1.0)
+      dragRef.current = {
+        mode: 'crop-draw',
+        startPt: pt,
+        lockAspectNorm: 1,
+        moved: false,
+      }
+      setPendingCrop({ x: pt.x, y: pt.y, w: 0.001, h: 0.001 })
+      return
+    }
+
     if (tool === 'eyedropper') {
       const img = imgRef.current
       if (!img) return
+      const natW = img.naturalWidth || img.width
+      const natH = img.naturalHeight || img.height
+      const sx = Math.round(appliedCrop.x * natW)
+      const sy = Math.round(appliedCrop.y * natH)
+      const sw = Math.max(1, Math.round(appliedCrop.w * natW))
+      const sh = Math.max(1, Math.round(appliedCrop.h * natH))
       const off = document.createElement('canvas')
-      off.width = img.naturalWidth
-      off.height = img.naturalHeight
+      off.width = sw
+      off.height = sh
       const octx = off.getContext('2d')
       if (!octx) return
-      octx.drawImage(img, 0, 0)
-      const px = Math.min(off.width - 1, Math.max(0, Math.round(pt.x * off.width)))
-      const py = Math.min(off.height - 1, Math.max(0, Math.round(pt.y * off.height)))
+      octx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh)
+      const px = Math.min(sw - 1, Math.max(0, Math.round(pt.x * sw)))
+      const py = Math.min(sh - 1, Math.max(0, Math.round(pt.y * sh)))
       const [r, g, b] = octx.getImageData(px, py, 1, 1).data
       const hex = `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('').toUpperCase()}`
       setColor(hex)
@@ -832,7 +1123,27 @@ export function AssetImageEditorModal({
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const d = dragRef.current
     const pt = getNormPoint(e)
+    const isCtrl = e.ctrlKey || ctrlHeld
+    if (e.ctrlKey !== ctrlHeld) setCtrlHeld(e.ctrlKey)
+
     if (d.mode === 'none') {
+      if (tool === 'crop') {
+        const ch = hitTestCropHandle(pt)
+        if (ch) {
+          const c = getHandleCursor(ch)
+          if (hoverCursor !== c) setHoverCursor(c)
+          return
+        }
+        const insideCrop =
+          Boolean(pendingCrop) &&
+          pt.x >= pendingCrop!.x &&
+          pt.x <= pendingCrop!.x + pendingCrop!.w &&
+          pt.y >= pendingCrop!.y &&
+          pt.y <= pendingCrop!.y + pendingCrop!.h
+        const nextC = insideCrop ? 'move' : 'crosshair'
+        if (hoverCursor !== nextC) setHoverCursor(nextC)
+        return
+      }
       if (tool === 'eyedropper') {
         if (hoverCursor !== 'crosshair') setHoverCursor('crosshair')
         return
@@ -846,6 +1157,124 @@ export function AssetImageEditorModal({
       const hit = hitTestShape(pt)
       const nextCursor = hit ? 'move' : 'crosshair'
       if (hoverCursor !== nextCursor) setHoverCursor(nextCursor)
+      return
+    }
+
+    if (d.mode === 'crop-move' && d.startPt && d.origCrop) {
+      const dx = pt.x - d.startPt.x
+      const dy = pt.y - d.startPt.y
+      const nx = Math.max(0, Math.min(1 - d.origCrop.w, d.origCrop.x + dx))
+      const ny = Math.max(0, Math.min(1 - d.origCrop.h, d.origCrop.y + dy))
+      setPendingCrop({ x: nx, y: ny, w: d.origCrop.w, h: d.origCrop.h })
+      return
+    }
+
+    if (d.mode === 'crop-draw' && d.startPt) {
+      d.moved = true
+      const ax = d.startPt.x
+      const ay = d.startPt.y
+      if (isCtrl) {
+        const k = d.lockAspectNorm || 1
+        const sx = pt.x >= ax ? 1 : -1
+        const sy = pt.y >= ay ? 1 : -1
+        const rawW = Math.abs(pt.x - ax)
+        const rawH = Math.abs(pt.y - ay)
+        const maxW = sx > 0 ? 1 - ax : ax
+        const maxH = sy > 0 ? 1 - ay : ay
+        const candW = Math.max(rawW, rawH / k)
+        const cw = Math.max(0.01, Math.min(candW, maxW, maxH / k))
+        const ch = cw * k
+        setPendingCrop({
+          x: sx > 0 ? ax : ax - cw,
+          y: sy > 0 ? ay : ay - ch,
+          w: cw,
+          h: ch,
+        })
+      } else {
+        const x1 = Math.min(ax, pt.x)
+        const y1 = Math.min(ay, pt.y)
+        const x2 = Math.max(ax, pt.x)
+        const y2 = Math.max(ay, pt.y)
+        setPendingCrop({ x: x1, y: y1, w: Math.max(0.01, x2 - x1), h: Math.max(0.01, y2 - y1) })
+      }
+      return
+    }
+
+    if (d.mode === 'crop-resize' && d.handle && d.origCrop) {
+      d.moved = true
+      const orig = d.origCrop
+      const hd = d.handle
+      const minSize = 0.02
+      if (isCtrl) {
+        const k = d.lockAspectNorm || 1
+        // Corner handles: anchor opposite corner and preserve exact ratio k = h / w
+        if (hd === 'nw' || hd === 'ne' || hd === 'se' || hd === 'sw') {
+          const sx = hd.includes('e') ? 1 : -1
+          const sy = hd.includes('s') ? 1 : -1
+          const ax = sx > 0 ? orig.x : orig.x + orig.w
+          const ay = sy > 0 ? orig.y : orig.y + orig.h
+          const rawW = Math.max(minSize, sx * (pt.x - ax))
+          const rawH = Math.max(minSize, sy * (pt.y - ay))
+          const maxW = sx > 0 ? 1 - ax : ax
+          const maxH = sy > 0 ? 1 - ay : ay
+          const candW = (rawW + rawH / k) / 2
+          const cw = Math.max(minSize, Math.min(candW, maxW, maxH / k))
+          const ch = cw * k
+          setPendingCrop({
+            x: sx > 0 ? ax : ax - cw,
+            y: sy > 0 ? ay : ay - ch,
+            w: cw,
+            h: ch,
+          })
+          return
+        }
+        // Horizontal edge handles (e / w): anchor opposite edge, scale height symmetrically around vertical center
+        if (hd === 'e' || hd === 'w') {
+          const sx = hd === 'e' ? 1 : -1
+          const ax = sx > 0 ? orig.x : orig.x + orig.w
+          const cy = orig.y + orig.h / 2
+          const rawW = Math.max(minSize, sx * (pt.x - ax))
+          const maxW = sx > 0 ? 1 - ax : ax
+          const maxH = 2 * Math.min(cy, 1 - cy)
+          const cw = Math.max(minSize, Math.min(rawW, maxW, maxH / k))
+          const ch = cw * k
+          setPendingCrop({
+            x: sx > 0 ? ax : ax - cw,
+            y: Math.max(0, Math.min(1 - ch, cy - ch / 2)),
+            w: cw,
+            h: ch,
+          })
+          return
+        }
+        // Vertical edge handles (n / s): anchor opposite edge, scale width symmetrically around horizontal center
+        if (hd === 'n' || hd === 's') {
+          const sy = hd === 's' ? 1 : -1
+          const ay = sy > 0 ? orig.y : orig.y + orig.h
+          const cx = orig.x + orig.w / 2
+          const rawH = Math.max(minSize, sy * (pt.y - ay))
+          const maxH = sy > 0 ? 1 - ay : ay
+          const maxW = 2 * Math.min(cx, 1 - cx)
+          const ch = Math.max(minSize, Math.min(rawH, maxH, maxW * k))
+          const cw = ch / k
+          setPendingCrop({
+            x: Math.max(0, Math.min(1 - cw, cx - cw / 2)),
+            y: sy > 0 ? ay : ay - ch,
+            w: cw,
+            h: ch,
+          })
+          return
+        }
+      }
+      // Free-form crop resize
+      let x1 = orig.x
+      let y1 = orig.y
+      let x2 = orig.x + orig.w
+      let y2 = orig.y + orig.h
+      if (hd.includes('w')) x1 = Math.min(x2 - minSize, Math.max(0, pt.x))
+      if (hd.includes('e')) x2 = Math.max(x1 + minSize, Math.min(1, pt.x))
+      if (hd.includes('n')) y1 = Math.min(y2 - minSize, Math.max(0, pt.y))
+      if (hd.includes('s')) y2 = Math.max(y1 + minSize, Math.min(1, pt.y))
+      setPendingCrop({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 })
       return
     }
 
@@ -916,7 +1345,9 @@ export function AssetImageEditorModal({
     const d = dragRef.current
     if (d.mode === 'none') return
 
-    if (d.mode === 'draw' && d.draft) {
+    if (d.mode === 'crop-draw' && pendingCrop && (pendingCrop.w < 0.02 || pendingCrop.h < 0.02)) {
+      setPendingCrop({ x: 0.06, y: 0.06, w: 0.88, h: 0.88 })
+    } else if (d.mode === 'draw' && d.draft) {
       const shp = d.draft
       const isValid =
         shp.type === 'pen'
@@ -936,18 +1367,24 @@ export function AssetImageEditorModal({
     dragRef.current = { mode: 'none' }
   }
 
-  // Export lossless full-resolution PNG blob (NO guides or handles!)
+  // Export lossless full-resolution PNG blob (respects appliedCrop; NO guides or handles!)
   const exportLosslessBlob = async (): Promise<Blob> => {
     const img = imgRef.current
     if (!img) throw new Error('原图未加载完成')
+    const natW = img.naturalWidth || img.width
+    const natH = img.naturalHeight || img.height
+    const sx = Math.round(appliedCrop.x * natW)
+    const sy = Math.round(appliedCrop.y * natH)
+    const sw = Math.max(1, Math.round(appliedCrop.w * natW))
+    const sh = Math.max(1, Math.round(appliedCrop.h * natH))
     const out = document.createElement('canvas')
-    out.width = img.naturalWidth || img.width
-    out.height = img.naturalHeight || img.height
+    out.width = sw
+    out.height = sh
     const ctx = out.getContext('2d')
     if (!ctx) throw new Error('导出画布创建失败')
-    ctx.drawImage(img, 0, 0, out.width, out.height)
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh)
     for (const shp of shapes) {
-      renderShapeToCtx(ctx, shp, out.width, out.height)
+      renderShapeToCtx(ctx, shp, sw, sh)
     }
     return await new Promise<Blob>((resolve, reject) => {
       out.toBlob((blob) => {
@@ -958,15 +1395,15 @@ export function AssetImageEditorModal({
   }
 
   const handleSaveNewVersion = async () => {
-    if (shapes.length === 0) {
-      onNotify?.('当前没有任何编辑或遮盖内容', 'info')
+    if (!hasEdits) {
+      onNotify?.('当前没有任何裁切、编辑或遮盖内容', 'info')
       return
     }
     setSaving(true)
     try {
       const blob = await exportLosslessBlob()
       const hasAutoHead = shapes.some((s) => s.isAutoHeadMask)
-      const label = hasAutoHead ? '一键去小头' : '编辑修图'
+      const label = hasAutoHead ? '一键去小头' : hasCrop && shapes.length === 0 ? '裁切修图' : '编辑修图'
       const file = new File([blob], `${assetName}_${label}.png`, { type: 'image/png' })
       await onSave(file, label)
       onClose()
@@ -1036,7 +1473,7 @@ export function AssetImageEditorModal({
     try {
       const refIds: string[] = []
       if (useCanvasRef) {
-        if (shapes.length > 0) {
+        if (hasEdits) {
           setStatusMsg('正在合成编辑后的参考图…')
           const blob = await exportLosslessBlob()
           const file = new File([blob], `${assetName}_编辑参考.png`, { type: 'image/png' })
@@ -1070,7 +1507,7 @@ export function AssetImageEditorModal({
       await onRegenerateSubmitted?.()
       onNotify?.(
         `已提交「${assetName}」AI 重绘任务（${
-          useCanvasRef ? (shapes.length > 0 ? '已引用编辑后的标注图' : '已引用当前资产图') : '未引用画布图'
+          useCanvasRef ? (hasEdits ? '已引用编辑后的标注/裁切图' : '已引用当前资产图') : '未引用画布图'
         }），生成后将自动存为新版本`,
         'success',
       )
@@ -1093,6 +1530,20 @@ export function AssetImageEditorModal({
   }
 
   const handleToolSelect = (nextTool: EditorTool) => {
+    if (nextTool === 'crop') {
+      if (tool === 'crop') {
+        handleCancelCrop()
+        return
+      }
+      setTool('crop')
+      setSelectedId(null)
+      setPendingCrop({ x: 0.06, y: 0.06, w: 0.88, h: 0.88 })
+      setStatusMsg('拖动裁切框角点或边缘调整范围，按住 Ctrl 键同比例裁切；按 Enter 或点击「确认裁切」生效')
+      return
+    }
+    if (tool === 'crop') {
+      setPendingCrop(null)
+    }
     setTool(nextTool)
     if (nextTool !== 'eyedropper') {
       lastDrawToolRef.current = nextTool
@@ -1107,6 +1558,7 @@ export function AssetImageEditorModal({
     { id: 'rect', label: '矩形框', icon: <Square className="h-3.5 w-3.5" /> },
     { id: 'circle', label: '圆框', icon: <Circle className="h-3.5 w-3.5" /> },
     { id: 'fillRect', label: '色块', icon: <SquareCheck className="h-3.5 w-3.5" /> },
+    { id: 'crop', label: '裁切', icon: <Crop className="h-3.5 w-3.5" /> },
     { id: 'eyedropper', label: '取色', icon: <Pipette className="h-3.5 w-3.5" /> },
   ]
 
@@ -1178,14 +1630,16 @@ export function AssetImageEditorModal({
             <button
               type="button"
               onClick={() => {
-                if (shapes.length === 0) return
-                commitShapes([])
+                if (!hasEdits) return
+                commitState([], FULL_CROP)
+                setPendingCrop(null)
+                if (tool === 'crop') setTool(lastDrawToolRef.current || 'fillRect')
                 setSelectedId(null)
-                setStatusMsg('已清空全部标注与遮盖')
+                setStatusMsg('已恢复原图并清空全部标注与裁切')
               }}
-              disabled={shapes.length === 0}
+              disabled={!hasEdits}
               className="studio-btn px-2.5 py-1.5 text-xs disabled:opacity-35"
-              title="清空全部"
+              title="清空全部标注并恢复未裁切原图"
             >
               <Eraser className="h-3.5 w-3.5" /> 清空
             </button>
@@ -1201,7 +1655,7 @@ export function AssetImageEditorModal({
             <button
               type="button"
               onClick={handleSaveNewVersion}
-              disabled={saving || shapes.length === 0}
+              disabled={saving || !hasEdits}
               className="studio-btn-primary text-xs"
             >
               {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
@@ -1263,78 +1717,132 @@ export function AssetImageEditorModal({
             })}
           </div>
 
-          {/* Colors + Stroke Width + Delete Selected */}
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] text-[var(--text-muted)]">颜色</span>
-              {COLOR_PRESETS.map((c) => {
-                const isActive = color.toUpperCase() === c.hex
-                return (
-                  <button
-                    key={c.hex}
-                    type="button"
-                    onClick={() => handleSelectColor(c.hex)}
-                    title={c.label}
-                    className={`h-6 w-6 rounded-full transition ${
-                      isActive ? 'ring-2 ring-[var(--accent)] ring-offset-2 scale-110' : 'hover:scale-105'
-                    }`}
-                    style={{
-                      backgroundColor: c.hex,
-                      border: c.hex === '#FFFFFF' ? '1px solid rgba(148,163,184,0.65)' : '1px solid rgba(0,0,0,0.08)',
-                    }}
-                  />
-                )
-              })}
-              <label
-                className="relative flex h-6 w-6 cursor-pointer items-center justify-center overflow-hidden rounded-full border border-[var(--hairline)]"
-                title="自定义颜色"
-                style={{
-                  background:
-                    'conic-gradient(from 0deg, #ef4444, #f59e0b, #10b981, #3b82f6, #8b5cf6, #ef4444)',
-                }}
+          {/* Crop Actions OR Colors + Stroke Width + Delete Selected */}
+          {tool === 'crop' ? (
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                  ctrlHeld
+                    ? 'bg-[var(--accent)] text-white shadow-sm'
+                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                }`}
               >
-                <input
-                  type="color"
-                  value={color}
-                  onChange={(e) => handleSelectColor(e.target.value)}
-                  className="absolute inset-0 cursor-pointer opacity-0"
-                />
-              </label>
-            </div>
-
-            {tool !== 'fillRect' && tool !== 'eyedropper' && (
-              <div className="flex items-center gap-1">
-                <span className="text-[11px] text-[var(--text-muted)]">粗细</span>
-                {STROKE_PRESETS.map((sp) => (
-                  <button
-                    key={sp.val}
-                    type="button"
-                    onClick={() => setStrokeWidth(sp.val)}
-                    className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
-                      strokeWidth === sp.val
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-                    }`}
-                  >
-                    {sp.label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {selectedId && (
+                {ctrlHeld ? '同比例锁定中 (Ctrl)' : '按住 Ctrl 键同比例裁切'}
+              </span>
+              {pendingCrop && imgRef.current && (
+                <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                  {Math.max(
+                    1,
+                    Math.round(pendingCrop.w * appliedCrop.w * (imgRef.current.naturalWidth || imgRef.current.width)),
+                  )}{' '}
+                  ×{' '}
+                  {Math.max(
+                    1,
+                    Math.round(pendingCrop.h * appliedCrop.h * (imgRef.current.naturalHeight || imgRef.current.height)),
+                  )}
+                </span>
+              )}
+              {hasCrop && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    commitState(shapes, FULL_CROP)
+                    setPendingCrop({ x: 0.06, y: 0.06, w: 0.88, h: 0.88 })
+                    setStatusMsg('已重置为完整原图')
+                  }}
+                  className="studio-btn px-2.5 py-1 text-xs"
+                >
+                  还原全图
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => {
-                  commitShapes(shapes.filter((s) => s.id !== selectedId))
-                  setSelectedId(null)
-                }}
-                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-[var(--danger)] hover:bg-[var(--danger-soft)] transition"
+                onClick={handleCancelCrop}
+                className="studio-btn px-2.5 py-1 text-xs"
               >
-                <Trash2 className="h-3.5 w-3.5" /> 删除选中
+                取消 (Esc)
               </button>
-            )}
-          </div>
+              <button
+                type="button"
+                onClick={handleApplyCrop}
+                className="studio-btn-primary px-3 py-1 text-xs"
+              >
+                <Check className="h-3.5 w-3.5" /> 确认裁切 (Enter)
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-[var(--text-muted)]">颜色</span>
+                {COLOR_PRESETS.map((c) => {
+                  const isActive = color.toUpperCase() === c.hex
+                  return (
+                    <button
+                      key={c.hex}
+                      type="button"
+                      onClick={() => handleSelectColor(c.hex)}
+                      title={c.label}
+                      className={`h-6 w-6 rounded-full transition ${
+                        isActive ? 'ring-2 ring-[var(--accent)] ring-offset-2 scale-110' : 'hover:scale-105'
+                      }`}
+                      style={{
+                        backgroundColor: c.hex,
+                        border: c.hex === '#FFFFFF' ? '1px solid rgba(148,163,184,0.65)' : '1px solid rgba(0,0,0,0.08)',
+                      }}
+                    />
+                  )
+                })}
+                <label
+                  className="relative flex h-6 w-6 cursor-pointer items-center justify-center overflow-hidden rounded-full border border-[var(--hairline)]"
+                  title="自定义颜色"
+                  style={{
+                    background:
+                      'conic-gradient(from 0deg, #ef4444, #f59e0b, #10b981, #3b82f6, #8b5cf6, #ef4444)',
+                  }}
+                >
+                  <input
+                    type="color"
+                    value={color}
+                    onChange={(e) => handleSelectColor(e.target.value)}
+                    className="absolute inset-0 cursor-pointer opacity-0"
+                  />
+                </label>
+              </div>
+
+              {tool !== 'fillRect' && tool !== 'eyedropper' && (
+                <div className="flex items-center gap-1">
+                  <span className="text-[11px] text-[var(--text-muted)]">粗细</span>
+                  {STROKE_PRESETS.map((sp) => (
+                    <button
+                      key={sp.val}
+                      type="button"
+                      onClick={() => setStrokeWidth(sp.val)}
+                      className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                        strokeWidth === sp.val
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      {sp.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {selectedId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    commitShapes(shapes.filter((s) => s.id !== selectedId))
+                    setSelectedId(null)
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-[var(--danger)] hover:bg-[var(--danger-soft)] transition"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> 删除选中
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Main Split: Interactive Canvas Workspace + Optional AI Redraw Sidebar */}
@@ -1396,10 +1904,12 @@ export function AssetImageEditorModal({
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-1.5">
                         {useCanvasRef ? (
-                          shapes.length > 0 ? (
+                          hasEdits ? (
                             <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-text)]">
                               <ImageIcon className="h-3 w-3" />
-                              含 {shapes.length} 处编辑标注 · 自动合成传入
+                              {hasCrop ? '已裁切' : ''}
+                              {hasCrop && shapes.length > 0 ? ' + ' : ''}
+                              {shapes.length > 0 ? `含 ${shapes.length} 处标注` : ''} · 自动合成传入
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
@@ -1576,7 +2086,7 @@ export function AssetImageEditorModal({
                   ) : (
                     <>
                       <Sparkles className="h-3.5 w-3.5" />
-                      {useCanvasRef && shapes.length > 0
+                      {useCanvasRef && hasEdits
                         ? '使用编辑图 AI 重绘生图'
                         : useCanvasRef
                           ? '引用资产图 AI 重绘生图'
@@ -1596,7 +2106,7 @@ export function AssetImageEditorModal({
               '提示：画完任意标注会自动选中，可直接拖动位置、拖拽角点缩放或按 Delete 删除；在空白处拖动即可继续绘制'}
           </div>
           <div className="shrink-0 pl-4">
-            共 {shapes.length} 处编辑 · 保存后保留原历史版本
+            {hasCrop ? '已裁切 · ' : ''}共 {shapes.length} 处标注 · 保存后保留原历史版本
           </div>
         </div>
       </div>

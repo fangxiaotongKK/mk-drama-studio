@@ -213,7 +213,13 @@ export function ImageLightboxModal({ open, src, title, onClose }: ImageLightboxM
     setContextMenu({ x: Math.max(12, x), y: Math.max(12, y) })
   }
 
-  const downloadFilename = `${(title || 'image').replace(/[\\/:*?"<>|]/g, '_')}.png`
+  const urlCleanPath = (src || '').split('?')[0].split('#')[0]
+  const extMatch = urlCleanPath.match(/\.(png|jpe?g|webp|gif|bmp)$/i)
+  const realExt = extMatch ? `.${extMatch[1].toLowerCase().replace('jpeg', 'jpg')}` : '.png'
+  const cleanBaseTitle = (title || 'image')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\.(png|jpe?g|webp|gif|bmp)$/i, '')
+  const downloadFilename = `${cleanBaseTitle || 'image'}${realExt}`
 
   return (
     <div

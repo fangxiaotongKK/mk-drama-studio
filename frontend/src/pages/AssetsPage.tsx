@@ -152,7 +152,16 @@ export function AssetsPage({
   const projectId = modalProjectId || routeProjectId
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const { notify, confirmDelete, refreshTasks, taskVersion, providers, tasks } = useStudio()
+  const {
+    notify,
+    confirmDelete,
+    refreshTasks,
+    taskVersion,
+    assetSyncVersion,
+    dataSyncVersion,
+    providers,
+    tasks,
+  } = useStudio()
 
   const [project, setProject] = useState<Project | null>(null)
   const [episodes, setEpisodes] = useState<Episode[]>([])
@@ -353,7 +362,7 @@ export function AssetsPage({
 
   useEffect(() => {
     loadData()
-  }, [projectId, taskVersion])
+  }, [projectId, taskVersion, assetSyncVersion, dataSyncVersion])
 
   const selectedAsset = useMemo(
     () => assets.find((a) => a.id === selectedAssetId) || null,
@@ -1214,16 +1223,24 @@ export function AssetsPage({
                       <Eraser className="h-3.5 w-3.5" /> 清除
                     </button>
                   )}
-                  {selectedAsset.image_url && (
-                    <a
-                      href={selectedAsset.image_url}
-                      download={`${selectedAsset.name}.png`}
-                      className="rounded-xl bg-black/60 p-2 text-white backdrop-blur-md hover:bg-black/75 transition"
-                      title="下载原图"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                    </a>
-                  )}
+                  {selectedAsset.image_url && (() => {
+                    const cleanUrl = selectedAsset.image_url.split('?')[0].split('#')[0]
+                    const mExt = cleanUrl.match(/\.(png|jpe?g|webp|gif|bmp)$/i)
+                    const ext = mExt ? `.${mExt[1].toLowerCase().replace('jpeg', 'jpg')}` : '.png'
+                    const base = selectedAsset.name
+                      .replace(/[\\/:*?"<>|]/g, '_')
+                      .replace(/\.(png|jpe?g|webp|gif|bmp)$/i, '')
+                    return (
+                      <a
+                        href={selectedAsset.image_url}
+                        download={`${base || 'asset'}${ext}`}
+                        className="rounded-xl bg-black/60 p-2 text-white backdrop-blur-md hover:bg-black/75 transition"
+                        title="下载原图"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </a>
+                    )
+                  })()}
                 </div>
               </div>
 

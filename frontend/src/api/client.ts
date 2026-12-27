@@ -10,6 +10,7 @@ import type {
   Shot,
   StudioTask,
 } from '../types'
+import { broadcastStudioMutation } from '../utils/crossTabSync'
 
 async function req<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, options)
@@ -23,7 +24,9 @@ async function req<T>(url: string, options?: RequestInit): Promise<T> {
     }
     throw new Error(msg)
   }
-  return res.json()
+  const data = await res.json()
+  broadcastStudioMutation(url, options?.method)
+  return data
 }
 
 function jsonReq<T>(url: string, method: string, body?: unknown): Promise<T> {
@@ -148,6 +151,7 @@ export const api = {
       count: number
       folder_path: string
       files: string[]
+      skipped?: string[]
       opened: boolean
     }>(`/api/projects/${projectId}/bridge/open-episode-assets-folder`, 'POST', {
       episode_id: episodeId,
@@ -533,6 +537,25 @@ export const api = {
       video_url?: string | null
       result: DialogueCheckResult
     }>(`/api/projects/${projectId}/shots/${shotId}/dialogue-check`, 'POST', { force }),
+  compressShotVideo: (
+    projectId: string,
+    shotId: string,
+    versionId?: string | null,
+    shortSide = 480,
+  ) =>
+    jsonReq<{
+      ok: boolean
+      cached: boolean
+      video_url: string
+      filename: string
+      short_side: number
+      original_mb: number
+      compressed_mb: number
+      saved_pct: number
+    }>(`/api/projects/${projectId}/shots/${shotId}/compress-video`, 'POST', {
+      version_id: versionId || null,
+      short_side: shortSide,
+    }),
   listShotSchedules: (projectId: string, episodeId: string) =>
     req<ScheduledVideoJob[]>(`/api/projects/${projectId}/episodes/${episodeId}/schedules`),
   createShotSchedule: (

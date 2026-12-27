@@ -2,6 +2,7 @@ import { AlertTriangle, Bell, CheckCircle2, X, XCircle } from 'lucide-react'
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { ModelProvider, StudioTask } from '../types'
+import { subscribeStudioSync } from '../utils/crossTabSync'
 import {
   isSoundAlertEnabled,
   playTaskAlertSound,
@@ -49,6 +50,8 @@ interface StudioContextValue {
   notify: (text: string, type?: 'info' | 'success' | 'error') => void
   confirmDelete: (options: ConfirmDeleteOptions) => Promise<boolean>
   taskVersion: number
+  assetSyncVersion: number
+  dataSyncVersion: number
 }
 
 function formatPopupElapsed(startIso?: string | null, endIso?: string | null): string {
@@ -79,6 +82,8 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const [completionPopups, setCompletionPopups] = useState<CompletionPopupItem[]>([])
   const [taskVersion, setTaskVersion] = useState(0)
+  const [assetSyncVersion, setAssetSyncVersion] = useState(0)
+  const [dataSyncVersion, setDataSyncVersion] = useState(0)
   const [confirmState, setConfirmState] = useState<ConfirmDeleteOptions | null>(null)
   const confirmResolverRef = useRef<((ok: boolean) => void) | null>(null)
   const prevTaskStatusRef = useRef<Map<string, string>>(new Map())
@@ -298,6 +303,66 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(interval)
   }, [activeTaskCount, refreshTasks])
 
+  // Real-time cross-tab sync (BroadcastChannel + localStorage fallback) & cross-browser focus sync
+  useEffect(() => {
+    let assetTimer: number | null = null
+    let dataTimer: number | null = null
+    const bumpAssets = () => {
+      if (assetTimer) window.clearTimeout(assetTimer)
+      assetTimer = window.setTimeout(() => {
+        assetTimer = null
+        setAssetSyncVersion((v) => v + 1)
+      }, 120)
+    }
+    const bumpData = () => {
+      if (dataTimer) window.clearTimeout(dataTimer)
+      dataTimer = window.setTimeout(() => {
+        dataTimer = null
+        setDataSyncVersion((v) => v + 1)
+      }, 140)
+    }
+
+    const unsub = subscribeStudioSync((evt) => {
+      if (evt.scope === 'providers') {
+        refreshProviders()
+        return
+      }
+      if (evt.scope === 'assets') {
+        bumpAssets()
+      } else if (evt.scope === 'all') {
+        bumpAssets()
+        bumpData()
+      } else {
+        bumpData()
+      }
+    })
+
+    // Cross-browser fallback (e.g. Chrome + Edge side by side): silently refresh assets/voices when returning to window
+    let blurredAt = 0
+    const onBlur = () => {
+      blurredAt = Date.now()
+    }
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return
+      if (blurredAt > 0 && Date.now() - blurredAt >= 1200) {
+        blurredAt = 0
+        bumpAssets()
+      }
+    }
+    window.addEventListener('blur', onBlur)
+    window.addEventListener('focus', onFocusOrVisible)
+    document.addEventListener('visibilitychange', onFocusOrVisible)
+
+    return () => {
+      unsub()
+      if (assetTimer) window.clearTimeout(assetTimer)
+      if (dataTimer) window.clearTimeout(dataTimer)
+      window.removeEventListener('blur', onBlur)
+      window.removeEventListener('focus', onFocusOrVisible)
+      document.removeEventListener('visibilitychange', onFocusOrVisible)
+    }
+  }, [refreshProviders])
+
   const contextValue = useMemo<StudioContextValue>(
     () => ({
       theme,
@@ -314,6 +379,8 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       notify,
       confirmDelete,
       taskVersion,
+      assetSyncVersion,
+      dataSyncVersion,
     }),
     [
       theme,
@@ -329,6 +396,8 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       notify,
       confirmDelete,
       taskVersion,
+      assetSyncVersion,
+      dataSyncVersion,
     ],
   )
 

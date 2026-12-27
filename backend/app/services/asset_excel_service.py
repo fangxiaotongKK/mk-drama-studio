@@ -19,6 +19,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -269,7 +270,7 @@ def export_assets_excel(
         """
         SELECT * FROM assets
         WHERE project_id = ? AND deleted_at IS NULL AND category IN ('character', 'scene', 'prop')
-        ORDER BY created_at ASC
+        ORDER BY parent_id IS NOT NULL ASC, created_at ASC, rowid ASC
         """,
         (project_id,),
     ).fetchall()
@@ -683,11 +684,9 @@ def export_assets_excel(
     ]
     for ci, h in enumerate(meta_headers):
         ws_meta.write(0, ci, h)
-    ordered_meta_rows = sorted(
-        rows,
-        key=lambda r: (0 if not r["parent_id"] else 1, r["created_at"] or "", r["id"]),
-    )
-    for mi, r in enumerate(ordered_meta_rows, start=1):
+    # Preserve exact Assets Library visual order (already ordered by parent_id IS NOT NULL ASC, created_at ASC, rowid ASC)
+    # Do NOT sort by random asset_id!
+    for mi, r in enumerate(rows, start=1):
         coord = asset_cell_coords.get(r["id"])
         ws_meta.write(mi, 0, r["id"] or "")
         ws_meta.write(mi, 1, r["category"] or "")
@@ -1018,6 +1017,14 @@ def import_assets_excel(
     images_imported = 0
     per_category = {"character": 0, "scene": 0, "prop": 0}
     ts = now_iso()
+    base_dt = datetime.now(timezone.utc)
+    import_seq = 0
+
+    def _next_item_ts() -> str:
+        nonlocal import_seq
+        import_seq += 1
+        dt = base_dt + timedelta(milliseconds=import_seq)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
     assets_dir = get_project_dir(project_id) / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
     consumed_img_coords: set[tuple[str, int, int]] = set()
@@ -1175,6 +1182,7 @@ def import_assets_excel(
                         else None
                     )
                     status_val = "ready" if (media_url and out_file_str) else "pending"
+                    item_ts = _next_item_ts()
                     conn.execute(
                         """
                         INSERT INTO assets (id, project_id, category, parent_id, name, role_type, description, prompt,
@@ -1195,8 +1203,8 @@ def import_assets_excel(
                             out_file_str,
                             dumps(inherited_voice) if inherited_voice else "{}",
                             status_val,
-                            ts,
-                            ts,
+                            item_ts,
+                            item_ts,
                         ),
                     )
                     if media_url and out_file_str:
@@ -1206,7 +1214,7 @@ def import_assets_excel(
                                                         resolution, quality, is_selected, created_at)
                             VALUES (?, ?, 1, 'V001-表格无损导入', ?, ?, ?, '表格导入', '无损原图', 1, ?)
                             """,
-                            (f"av_{uuid.uuid4().hex[:10]}", aid, media_url, out_file_str, item["prompt"] or "", ts),
+                            (f"av_{uuid.uuid4().hex[:10]}", aid, media_url, out_file_str, item["prompt"] or "", item_ts),
                         )
                     new_row = conn.execute("SELECT * FROM assets WHERE id = ?", (aid,)).fetchone()
                     claimed_existing_ids.add(aid)
@@ -1379,6 +1387,7 @@ def import_assets_excel(
                         if (find_inherited_voice_fn and cat == "character")
                         else None
                     )
+                    item_ts = _next_item_ts()
                     conn.execute(
                         """
                         INSERT INTO assets (id, project_id, category, parent_id, name, role_type, description, prompt,
@@ -1395,8 +1404,8 @@ def import_assets_excel(
                             media_url,
                             str(out_file),
                             dumps(inherited_voice) if inherited_voice else "{}",
-                            ts,
-                            ts,
+                            item_ts,
+                            item_ts,
                         ),
                     )
                     conn.execute(
@@ -1405,7 +1414,7 @@ def import_assets_excel(
                                                     resolution, quality, is_selected, created_at)
                         VALUES (?, ?, 1, 'V001-表格无损导入', ?, ?, '', '表格导入', '无损原图', 1, ?)
                         """,
-                        (f"av_{uuid.uuid4().hex[:10]}", aid, media_url, str(out_file), ts),
+                        (f"av_{uuid.uuid4().hex[:10]}", aid, media_url, str(out_file), item_ts),
                     )
                     new_row = conn.execute("SELECT * FROM assets WHERE id = ?", (aid,)).fetchone()
                     claimed_existing_ids.add(aid)

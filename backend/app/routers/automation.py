@@ -10,6 +10,8 @@ import math
 import os
 import re
 import shutil
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,7 @@ from ..services.task_runner import task_manager
 from .shots import _serialize_shot
 
 router = APIRouter(prefix="/api/projects/{project_id}", tags=["automation"])
+_episode_assets_export_lock = threading.Lock()
 
 
 class BridgeExportRequest(BaseModel):
@@ -1069,7 +1072,7 @@ def export_slate_prep(project_id: str, body: SlatePrepRequest):
             "prop": len(ep_props),
         },
         "ready_image_count": sum(
-            1 for a in (ep_chars + ep_scenes + ep_props) if a["image_path"] and Path(a["image_path"]).is_file()
+            1 for a in (ep_chars + ep_scenes + ep_props) if _resolve_asset_image_file(a) is not None
         ),
         "char_count": len(prompt),
     }
@@ -1189,7 +1192,7 @@ def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderReq
         if not ep:
             raise HTTPException(status_code=404, detail="分集不存在")
         all_assets = conn.execute(
-            "SELECT * FROM assets WHERE project_id = ? AND deleted_at IS NULL AND category IN ('scene', 'character', 'prop') ORDER BY category ASC, created_at ASC",
+            "SELECT * FROM assets WHERE project_id = ? AND deleted_at IS NULL AND category IN ('scene', 'character', 'prop', 'undefined') ORDER BY category ASC, created_at ASC",
             (project_id,),
         ).fetchall()
         selected_materials: list[Any] = []
@@ -1198,7 +1201,7 @@ def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderReq
             if req_ids:
                 placeholders = ",".join("?" for _ in req_ids)
                 mat_rows = conn.execute(
-                    f"SELECT * FROM assets WHERE project_id = ? AND id IN ({placeholders})",
+                    f"SELECT * FROM assets WHERE project_id = ? AND deleted_at IS NULL AND id IN ({placeholders})",
                     [project_id, *req_ids],
                 ).fetchall()
                 mat_by_id = {r["id"]: r for r in mat_rows}
@@ -1208,6 +1211,7 @@ def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderReq
 
     ep_num = int(ep["episode_number"])
     matched_pairs: list[tuple[Any, Path]] = []
+    skipped_assets: list[str] = []
     seen_asset_ids: set[str] = set()
     for a in all_assets:
         if not _asset_matches_episode(a, ep_num):
@@ -1216,6 +1220,8 @@ def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderReq
         if img_file:
             matched_pairs.append((a, img_file))
             seen_asset_ids.add(a["id"])
+        elif a["category"] in ("scene", "character", "prop"):
+            skipped_assets.append((a["name"] or a["id"]).strip())
     for m in selected_materials:
         if m["id"] in seen_asset_ids:
             continue
@@ -1223,41 +1229,92 @@ def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderReq
         if img_file:
             matched_pairs.append((m, img_file))
             seen_asset_ids.add(m["id"])
+        else:
+            skipped_assets.append((m["name"] or m["id"]).strip())
 
     if not matched_pairs:
         raise HTTPException(status_code=400, detail=f"第{ep_num}集暂无已出图的资产，请先在资产库生成或上传本集的场景/人物图。")
 
     proj_slug = sanitize_filename(proj["name"] or project_id)[:24]
     out_dir = EXPORTS_DIR / f"{proj_slug}_第{ep_num}集_AI看图带标版"
-    if out_dir.exists():
-        shutil.rmtree(out_dir, ignore_errors=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def _atomic_place(tmp_file: Path, target_file: Path) -> Path:
+        """Replace target_file safely even when Windows Explorer briefly locks it for thumbnails."""
+        for attempt in range(4):
+            try:
+                os.replace(str(tmp_file), str(target_file))
+                return target_file
+            except PermissionError:
+                if attempt < 3:
+                    time.sleep(0.08 * (attempt + 1))
+                else:
+                    alt = target_file.with_name(f"{target_file.stem}_新{target_file.suffix}")
+                    try:
+                        os.replace(str(tmp_file), str(alt))
+                        return alt
+                    except Exception:
+                        shutil.copy2(tmp_file, alt)
+                        tmp_file.unlink(missing_ok=True)
+                        return alt
+        return target_file
 
     exported_files: list[str] = []
-    used_names: set[str] = set()
-    # Order: scenes first, then characters, then props, then selected captured frames (newest first)
-    cat_order = {"scene": 0, "character": 1, "prop": 2, "material": 3}
-    matched_pairs.sort(key=lambda pair: (cat_order.get(pair[0]["category"], 9), pair[0]["created_at"] or ""))
+    with _episode_assets_export_lock:
+        # NEVER rmtree(out_dir) on Windows: if Explorer already has out_dir open,
+        # rmtree puts the folder in NTFS DELETE_PENDING state and causes partial/missing writes!
+        out_dir.mkdir(parents=True, exist_ok=True)
 
-    for a, src in matched_pairs:
-        raw_name = (a["name"] or a["id"]).strip()
-        stem = sanitize_filename(raw_name)
-        fname = f"{stem}.jpg"
-        idx = 2
-        while fname.lower() in used_names:
-            fname = f"{stem}_{idx}.jpg"
-            idx += 1
-        used_names.add(fname.lower())
-        dest = out_dir / fname
-        label_text = f"@{raw_name}"
-        ok = _render_ai_vision_labeled_jpg(src, label_text, dest, max_side=1280)
-        if not ok:
-            fallback_ext = src.suffix.lower() or ".png"
-            fallback_name = f"{stem}{fallback_ext}"
-            shutil.copy2(src, out_dir / fallback_name)
-            exported_files.append(fallback_name)
-        else:
-            exported_files.append(fname)
+        used_names: set[str] = set()
+        # Order: scenes first, then characters, then props, then undefined, then selected captured frames
+        cat_order = {"scene": 0, "character": 1, "prop": 2, "undefined": 3, "material": 4}
+        matched_pairs.sort(key=lambda pair: (cat_order.get(pair[0]["category"], 9), pair[0]["created_at"] or ""))
+
+        for a, src in matched_pairs:
+            raw_name = (a["name"] or a["id"]).strip()
+            stem = sanitize_filename(raw_name)[:90]
+            fname = f"{stem}.jpg"
+            idx = 2
+            while fname.lower() in used_names:
+                fname = f"{stem}_{idx}.jpg"
+                idx += 1
+            used_names.add(fname.lower())
+            dest = out_dir / fname
+            label_text = f"@{raw_name}"
+            tmp_jpg = out_dir / f".tmp_{uuid.uuid4().hex[:8]}.jpg"
+            ok = _render_ai_vision_labeled_jpg(src, label_text, tmp_jpg, max_side=1280)
+            if ok and tmp_jpg.is_file() and tmp_jpg.stat().st_size > 0:
+                final_dest = _atomic_place(tmp_jpg, dest)
+                exported_files.append(final_dest.name)
+            else:
+                tmp_jpg.unlink(missing_ok=True)
+                fallback_ext = src.suffix.lower() or ".png"
+                fallback_name = f"{stem}{fallback_ext}"
+                fb_idx = 2
+                while fallback_name.lower() in used_names and fallback_name.lower() != fname.lower():
+                    fallback_name = f"{stem}_{fb_idx}{fallback_ext}"
+                    fb_idx += 1
+                used_names.add(fallback_name.lower())
+                tmp_fb = out_dir / f".tmp_{uuid.uuid4().hex[:8]}{fallback_ext}"
+                try:
+                    shutil.copy2(src, tmp_fb)
+                    final_dest = _atomic_place(tmp_fb, out_dir / fallback_name)
+                    exported_files.append(final_dest.name)
+                except Exception:
+                    tmp_fb.unlink(missing_ok=True)
+                    skipped_assets.append(f"{raw_name}(写入失败)")
+
+        # Clean up ONLY stale exported image files & temp files inside out_dir (keep folder handle intact!)
+        expected_lower = {fn.lower() for fn in exported_files}
+        image_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+        for existing in list(out_dir.iterdir()):
+            if not existing.is_file():
+                continue
+            low = existing.name.lower()
+            if low.startswith(".tmp_") or (existing.suffix.lower() in image_exts and low not in expected_lower):
+                try:
+                    existing.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     opened = False
     if body.open_folder and os.name == "nt":
@@ -1272,6 +1329,7 @@ def open_episode_assets_folder(project_id: str, body: OpenEpisodeAssetsFolderReq
         "count": len(exported_files),
         "folder_path": str(out_dir),
         "files": exported_files,
+        "skipped": skipped_assets,
         "opened": opened,
     }
 

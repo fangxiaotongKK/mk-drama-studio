@@ -237,10 +237,90 @@ def clear_asset_image_references(
             conn.execute(f"UPDATE shots SET {', '.join(updates)} WHERE id = ?", params)
 
 
+def detect_real_image_ext(content: bytes) -> str | None:
+    """Sniff actual image binary magic bytes so saved files never lie about their format (prevents CSP/PS errors)."""
+    if not content or len(content) < 12:
+        return None
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return ".webp"
+    if content[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if content[:2] == b"BM":
+        return ".bmp"
+    return None
+
+
+def normalize_image_file_format(file_path: Path) -> Path:
+    """
+    Ensure an image file on disk has a truthful extension matching its binary header.
+    - JPEG bytes saved under .png -> renamed cleanly to .jpg (zero quality loss)
+    - WebP bytes -> converted losslessly to .png (Clip Studio Paint / older Photoshop compatibility)
+    - PNG bytes -> kept as .png
+    """
+    if not file_path.is_file():
+        return file_path
+    try:
+        raw = file_path.read_bytes()
+    except Exception:
+        return file_path
+    real_ext = detect_real_image_ext(raw)
+    if not real_ext:
+        return file_path
+    cur_ext = file_path.suffix.lower()
+    if real_ext == ".webp":
+        try:
+            from PIL import Image
+            import io
+
+            with Image.open(io.BytesIO(raw)) as im:
+                target = file_path.with_suffix(".png")
+                im.save(target, format="PNG")
+            if target != file_path and file_path.exists():
+                file_path.unlink(missing_ok=True)
+            return target
+        except Exception:
+            return file_path
+    if real_ext == ".jpg" and cur_ext not in (".jpg", ".jpeg"):
+        target = file_path.with_suffix(".jpg")
+        try:
+            file_path.replace(target)
+            return target
+        except Exception:
+            return file_path
+    if real_ext == ".png" and cur_ext != ".png":
+        target = file_path.with_suffix(".png")
+        try:
+            file_path.replace(target)
+            return target
+        except Exception:
+            return file_path
+    return file_path
+
+
 def save_uploaded_file(project_id: str, subdir: str, filename: str, content: bytes) -> tuple[Path, str]:
     pdir = get_project_dir(project_id) / subdir
     pdir.mkdir(parents=True, exist_ok=True)
     ext = Path(filename).suffix or ".bin"
+    if subdir in ("assets", "frames"):
+        real_ext = detect_real_image_ext(content)
+        if real_ext == ".webp":
+            try:
+                from PIL import Image
+                import io
+
+                with Image.open(io.BytesIO(content)) as im:
+                    buf = io.BytesIO()
+                    im.save(buf, format="PNG")
+                    content = buf.getvalue()
+                ext = ".png"
+            except Exception:
+                ext = ".webp"
+        elif real_ext in (".png", ".jpg", ".gif", ".bmp"):
+            ext = real_ext
     out_path = pdir / f"{uuid.uuid4().hex[:10]}_{sanitize_filename(Path(filename).stem)}{ext}"
     out_path.write_bytes(content)
     return out_path, to_media_url(out_path)
@@ -618,3 +698,61 @@ def package_episode_export(
         "clip_count": len(exported_files),
         "files": exported_files,
     }
+
+
+def compress_video_for_preview(video_path: Path, out_path: Path, short_side: int = 480) -> Path:
+    """
+    Transcode a video clip to a compact 480P H.264 MP4 (faststart, clear dialogue audio)
+    tailored for fast uploading to Gemini / AI Studio without upload timeouts.
+    """
+    if not video_path.is_file():
+        raise ValueError("视频文件不存在")
+    side = max(240, min(1080, int(short_side or 480)))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f".tmp_{uuid.uuid4().hex[:8]}_{out_path.name}")
+    vf = (
+        f"scale='if(gt(iw,ih),-2,trunc(min(iw,{side})/2)*2)':"
+        f"'if(gt(iw,ih),trunc(min(ih,{side})/2)*2,-2)'"
+    )
+    cmd = [
+        FFMPEG_BIN,
+        "-y",
+        "-i",
+        str(video_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-vf",
+        vf,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "28",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "64k",
+        "-ac",
+        "1",
+        str(tmp_path),
+    ]
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        **subprocess_no_window_kwargs(),
+    )
+    if res.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size < 1024:
+        tmp_path.unlink(missing_ok=True)
+        err_tail = (res.stderr or "").strip()[-320:]
+        raise RuntimeError(f"视频压缩失败：{err_tail or 'FFmpeg 转码异常'}")
+    tmp_path.replace(out_path)
+    return out_path

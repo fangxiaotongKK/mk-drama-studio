@@ -133,7 +133,7 @@ def list_assets(
         if only_deleted:
             sql += " ORDER BY deleted_at DESC, updated_at DESC"
         else:
-            sql += " ORDER BY parent_id IS NOT NULL ASC, created_at ASC"
+            sql += " ORDER BY parent_id IS NOT NULL ASC, created_at ASC, rowid ASC"
         rows = conn.execute(sql, params).fetchall()
         items = [_serialize_asset(conn, r) for r in rows]
     if episode is not None:

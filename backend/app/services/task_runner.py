@@ -19,6 +19,7 @@ from .head_mask_service import auto_mask_small_heads_file
 from .media_service import (
     build_shot_video_label,
     ensure_asset_baseline_version,
+    normalize_image_file_format,
     sanitize_filename,
     sync_asset_references,
     sync_character_voice_config,
@@ -374,6 +375,7 @@ class TaskQueueManager:
                 conn.execute("UPDATE assets SET status = ?, updated_at = ? WHERE id = ?", (fallback_st, now_iso(), asset_id))
             raise
 
+        out_path = normalize_image_file_format(out_path)
         raw_media_url = to_media_url(out_path)
         final_path = out_path
         final_media_url = raw_media_url
@@ -573,6 +575,7 @@ class TaskQueueManager:
                 target_resolution=payload.get("resolution", "4K"),
             )
         )
+        out_path = normalize_image_file_format(out_path)
         media_url = to_media_url(out_path)
         ts = now_iso()
         with db_session() as conn:

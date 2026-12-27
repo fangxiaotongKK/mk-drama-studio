@@ -22,7 +22,7 @@ import type { Episode, Project, Shot } from '../types'
 export function EpisodesPage() {
   const { projectId } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
-  const { notify, confirmDelete, taskVersion } = useStudio()
+  const { notify, confirmDelete, taskVersion, assetSyncVersion, dataSyncVersion } = useStudio()
 
   const [project, setProject] = useState<Project | null>(null)
   const [episodes, setEpisodes] = useState<Episode[]>([])
@@ -54,7 +54,7 @@ export function EpisodesPage() {
 
   useEffect(() => {
     loadData()
-  }, [projectId, taskVersion])
+  }, [projectId, taskVersion, assetSyncVersion, dataSyncVersion])
 
   const handleCreateEpisode = async (e?: React.FormEvent) => {
     e?.preventDefault()
