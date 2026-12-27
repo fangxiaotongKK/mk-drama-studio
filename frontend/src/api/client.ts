@@ -317,12 +317,17 @@ export const api = {
       body: fd,
     })
   },
-  downloadAssetsZip: (projectId: string, assetIds?: string[]) =>
-    jsonReq<{ zip_url: string; count: number }>(
-      `/api/projects/${projectId}/assets/download-zip`,
-      'POST',
-      assetIds,
-    ),
+  downloadAssetsZip: (projectId: string, assetIds?: string[], targetPath?: string | null) =>
+    jsonReq<{
+      file_path?: string | null
+      filename: string
+      zip_url?: string | null
+      count: number
+      voice_count?: number
+    }>(`/api/projects/${projectId}/assets/download-zip`, 'POST', {
+      asset_ids: assetIds ?? null,
+      target_path: targetPath || null,
+    }),
   exportAssetsExcel: (
     projectId: string,
     layout: 'stacked' | 'single_row' = 'stacked',

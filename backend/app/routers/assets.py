@@ -1,9 +1,10 @@
+import os
 import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from ..adapters import get_llm_adapter
@@ -752,30 +753,155 @@ async def rewrite_asset_prompt(project_id: str, asset_id: str, prompt: str = For
     return {"prompt": rewritten}
 
 
+class DownloadAssetsZipBody(BaseModel):
+    asset_ids: list[str] | None = None
+    target_path: str | None = None
+
+
 @router.post("/download-zip")
-def download_assets_zip(project_id: str, asset_ids: list[str] | None = None):
+def download_assets_zip(
+    project_id: str,
+    body: DownloadAssetsZipBody | list[str] | None = Body(default=None),
+):
+    asset_ids: list[str] | None = None
+    target_path_str: str | None = None
+    if isinstance(body, list):
+        asset_ids = [str(x).strip() for x in body if str(x).strip()] or None
+    elif isinstance(body, DownloadAssetsZipBody):
+        if body.asset_ids:
+            asset_ids = [str(x).strip() for x in body.asset_ids if str(x).strip()] or None
+        target_path_str = (body.target_path or "").strip() or None
+
     with db_session() as conn:
+        proj = conn.execute("SELECT name FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        project_title = (proj["name"] or "短剧项目").strip()
         if asset_ids:
             placeholders = ",".join("?" for _ in asset_ids)
             rows = conn.execute(
-                f"SELECT name, category, image_path FROM assets WHERE project_id = ? AND deleted_at IS NULL AND id IN ({placeholders})",
+                f"""
+                SELECT id, parent_id, name, category, image_path, image_url, voice_config_json
+                FROM assets
+                WHERE project_id = ? AND deleted_at IS NULL AND id IN ({placeholders})
+                ORDER BY parent_id IS NOT NULL ASC, created_at ASC, rowid ASC
+                """,
                 [project_id, *asset_ids],
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT name, category, image_path FROM assets WHERE project_id = ? AND deleted_at IS NULL AND image_path IS NOT NULL AND category NOT IN ('material', '__draft__')",
+                """
+                SELECT id, parent_id, name, category, image_path, image_url, voice_config_json
+                FROM assets
+                WHERE project_id = ? AND deleted_at IS NULL AND category NOT IN ('material', '__draft__')
+                ORDER BY parent_id IS NOT NULL ASC, created_at ASC, rowid ASC
+                """,
                 (project_id,),
             ).fetchall()
-    out_dir = get_project_dir(project_id) / "exports"
-    zip_path = out_dir / f"assets_{uuid.uuid4().hex[:8]}.zip"
+
+    safe_proj = sanitize_filename(project_title) or "短剧项目"
+    default_bundle = f"{safe_proj}_资产库"
+    default_filename = f"{default_bundle}.zip"
+
+    custom_dest: Path | None = None
+    if target_path_str:
+        custom_dest = Path(target_path_str)
+        if custom_dest.suffix.lower() != ".zip":
+            custom_dest = custom_dest.with_suffix(".zip")
+        custom_dest.parent.mkdir(parents=True, exist_ok=True)
+        final_path = custom_dest
+        bundle_name = sanitize_filename(custom_dest.stem) or default_bundle
+    else:
+        out_dir = get_project_dir(project_id) / "exports"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        final_path = out_dir / default_filename
+        bundle_name = default_bundle
+
+    cat_folder = {
+        "character": "角色",
+        "scene": "场景",
+        "prop": "道具",
+        "audio": "音频",
+        "undefined": "未定义",
+    }
+
+    used_arcnames: set[str] = set()
+
+    def unique_arcname(folder: str, stem: str, ext: str) -> str:
+        clean_stem = sanitize_filename(stem) or "asset"
+        clean_ext = ext if ext.startswith(".") else (f".{ext}" if ext else "")
+        cand = f"{bundle_name}/{folder}/{clean_stem}{clean_ext}"
+        if cand not in used_arcnames:
+            used_arcnames.add(cand)
+            return cand
+        idx = 2
+        while True:
+            cand_n = f"{bundle_name}/{folder}/{clean_stem}_{idx}{clean_ext}"
+            if cand_n not in used_arcnames:
+                used_arcnames.add(cand_n)
+                return cand_n
+            idx += 1
+
+    tmp_path = final_path.with_name(f".{final_path.name}.{uuid.uuid4().hex[:6]}.tmp")
     count = 0
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for idx, r in enumerate(rows, start=1):
-            p = Path(r["image_path"]) if r["image_path"] else None
-            if p and p.exists():
-                zf.write(p, arcname=f"{r['category']}/{idx:02d}_{sanitize_filename(r['name'])}{p.suffix}")
-                count += 1
-    return {"zip_url": to_media_url(zip_path), "count": count}
+    voice_count = 0
+    seen_voice_files: set[str] = set()
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for r in rows:
+                cat = r["category"]
+                if cat == "audio":
+                    vc = loads(r["voice_config_json"], {})
+                    audio_file = _resolve_media_file(
+                        vc.get("sample_audio_path") if isinstance(vc, dict) else None,
+                        vc.get("sample_audio_url") if isinstance(vc, dict) else None,
+                    )
+                    if audio_file:
+                        arc = unique_arcname("音频", r["name"] or audio_file.stem, audio_file.suffix or ".mp3")
+                        zf.write(audio_file, arcname=arc)
+                        voice_count += 1
+                        count += 1
+                    continue
+
+                img_file = _resolve_media_file(r["image_path"], r["image_url"])
+                if img_file:
+                    folder = cat_folder.get(cat, "其他")
+                    arc = unique_arcname(folder, r["name"] or img_file.stem, img_file.suffix or ".png")
+                    zf.write(img_file, arcname=arc)
+                    count += 1
+
+                if cat == "character":
+                    vc = loads(r["voice_config_json"], {})
+                    audio_file = _resolve_media_file(
+                        vc.get("sample_audio_path") if isinstance(vc, dict) else None,
+                        vc.get("sample_audio_url") if isinstance(vc, dict) else None,
+                    )
+                    if audio_file:
+                        dedup_key = str(audio_file.resolve()).lower()
+                        if dedup_key not in seen_voice_files:
+                            seen_voice_files.add(dedup_key)
+                            char_base = _extract_character_base_name(r["name"])
+                            arc = unique_arcname("音频", f"{char_base}_音色参考", audio_file.suffix or ".wav")
+                            zf.write(audio_file, arcname=arc)
+                            voice_count += 1
+                            count += 1
+
+        if count == 0:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="暂无可打包的已生成资产图或音色文件")
+
+        os.replace(tmp_path, final_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return {
+        "file_path": str(final_path),
+        "filename": final_path.name,
+        "zip_url": None if custom_dest else to_media_url(final_path),
+        "count": count,
+        "voice_count": voice_count,
+    }
 
 
 class DownloadEpisodeAssetsZipBody(BaseModel):

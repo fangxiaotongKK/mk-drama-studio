@@ -255,6 +255,7 @@ export function AssetsPage({
   const [showExcelModal, setShowExcelModal] = useState(false)
   const [excelLayout, setExcelLayout] = useState<'stacked' | 'single_row'>('stacked')
   const [excelExportPhase, setExcelExportPhase] = useState<'idle' | 'picking' | 'exporting'>('idle')
+  const [zipExportPhase, setZipExportPhase] = useState<'idle' | 'picking' | 'packing'>('idle')
   const excelExporting = excelExportPhase !== 'idle'
   const [excelExportResult, setExcelExportResult] = useState<{
     file_path: string
@@ -722,17 +723,38 @@ export function AssetsPage({
   }
 
   const handleDownloadZip = async () => {
-    if (!projectId) return
+    if (!projectId || zipExportPhase !== 'idle') return
+    const hasAnyVoice = assets.some((a) => Boolean(a.voice_config?.sample_audio_url))
+    if (totalReady === 0 && !hasAnyVoice) {
+      notify('暂无可打包的已生成资产图或音色文件', 'error')
+      return
+    }
+    const safeName = (project?.name || '短剧项目').replace(/[\\/:*?"<>|]/g, '_').trim() || '短剧项目'
+    const defaultName = `${safeName}_资产库.zip`
     try {
-      const res = await api.downloadAssetsZip(projectId)
+      setZipExportPhase('picking')
+      const picked = await api.pickSaveFile(
+        '另存为资产库压缩包 (.zip)',
+        defaultName,
+        '',
+        'ZIP 压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*',
+      )
+      if (picked.cancelled || !picked.path) return
+      setZipExportPhase('packing')
+      const res = await api.downloadAssetsZip(projectId, undefined, picked.path)
       if (res.count === 0) {
         notify('暂无可打包资产图', 'error')
         return
       }
-      window.open(res.zip_url, '_blank')
-      notify(`已打包 ${res.count} 张资产图`, 'success')
+      const voicePart = res.voice_count ? `，含 ${res.voice_count} 个音色` : ''
+      notify(
+        `已保存「${res.filename}」（共 ${res.count} 个文件${voicePart}）到：${res.file_path || picked.path}`,
+        'success',
+      )
     } catch (e: any) {
-      notify(e.message, 'error')
+      notify(e.message || '打包下载资产库失败', 'error')
+    } finally {
+      setZipExportPhase('idle')
     }
   }
 
@@ -3642,8 +3664,22 @@ export function AssetsPage({
             >
               <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" /> 导出 / 导入表格
             </button>
-            <button onClick={handleDownloadZip} className="studio-btn text-xs">
-              <Download className="h-3.5 w-3.5" /> 打包下载
+            <button
+              onClick={handleDownloadZip}
+              disabled={zipExportPhase !== 'idle'}
+              className="studio-btn text-xs disabled:opacity-60"
+              title="选择保存位置，打包导出整套资产库压缩包"
+            >
+              {zipExportPhase !== 'idle' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {zipExportPhase === 'picking'
+                ? '选择位置中...'
+                : zipExportPhase === 'packing'
+                  ? '打包中...'
+                  : '打包下载'}
             </button>
             <button
               onClick={openBatchModal}
