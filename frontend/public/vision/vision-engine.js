@@ -88,15 +88,9 @@ function applyNms(boxes, iouThreshold) {
   return kept;
 }
 
-async function detectPersonsLocal(imageDataUrl, scoreThreshold = 0.28) {
-  const t0 = performance.now();
-  const [session, img] = await Promise.all([
-    getOrtSession(),
-    loadImageFromDataUrl(imageDataUrl)
-  ]);
-
-  const imgW = img.naturalWidth || img.width;
-  const imgH = img.naturalHeight || img.height;
+async function runYoloOnCanvas(session, srcCanvas, scoreThreshold) {
+  const imgW = srcCanvas.width;
+  const imgH = srcCanvas.height;
 
   // Letterbox 预处理 (640x640, 灰边 RGB 114)
   const scale = Math.min(MODEL_INPUT_SIZE / imgW, MODEL_INPUT_SIZE / imgH);
@@ -111,7 +105,7 @@ async function detectPersonsLocal(imageDataUrl, scoreThreshold = 0.28) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.fillStyle = 'rgb(114, 114, 114)';
   ctx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
-  ctx.drawImage(img, 0, 0, imgW, imgH, padX, padY, newW, newH);
+  ctx.drawImage(srcCanvas, 0, 0, imgW, imgH, padX, padY, newW, newH);
 
   const rgba = ctx.getImageData(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE).data;
   const area = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
@@ -201,7 +195,10 @@ async function detectPersonsLocal(imageDataUrl, scoreThreshold = 0.28) {
     }
   }
 
-  const nmsBoxes = applyNms(candidates, NMS_IOU_THRESHOLD);
+  return candidates;
+}
+
+function suppressNestedGhosts(nmsBoxes) {
   // 过滤同一人物被拆出来的“嵌套子框/残影框”（例如坐姿拿文件人物的手臂/躯干局部框被包在大框内）
   const finalBoxes = [];
   for (const box of nmsBoxes) {
@@ -216,14 +213,102 @@ async function detectPersonsLocal(imageDataUrl, scoreThreshold = 0.28) {
       const interH = Math.max(0, iy2 - iy1);
       const containment = (interW * interH) / areaB;
       const horizOverlap = interW / Math.max(1e-6, box.w);
-      // 若低分框 80% 以上被高分框包裹、水平几乎重合，且框顶相近或置信度不高 -> 属于同一人的局部残影框，剔除！
-      if (containment >= 0.80 && horizOverlap >= 0.78 && (Math.abs(box.y - kept.y) < 0.08 || box.score < 0.55)) {
+      // 若低分框 78% 以上被高分框包裹、水平几乎重合，且框顶相近或置信度不高 -> 属于同一人的局部残影框，剔除！
+      if (containment >= 0.78 && horizOverlap >= 0.75 && (Math.abs(box.y - kept.y) < 0.09 || box.score < 0.58)) {
         isNestedGhost = true;
         break;
       }
     }
     if (!isNestedGhost) finalBoxes.push(box);
   }
+  return finalBoxes;
+}
+
+async function detectPersonsLocal(imageDataUrl, scoreThreshold = 0.28, opts = {}) {
+  const t0 = performance.now();
+  const [session, img] = await Promise.all([
+    getOrtSession(),
+    loadImageFromDataUrl(imageDataUrl)
+  ]);
+
+  const imgW = img.naturalWidth || img.width;
+  const imgH = img.naturalHeight || img.height;
+  const fullCanvas = document.createElement('canvas');
+  fullCanvas.width = imgW;
+  fullCanvas.height = imgH;
+  fullCanvas.getContext('2d').drawImage(img, 0, 0, imgW, imgH);
+
+  let allCandidates = await runYoloOnCanvas(session, fullCanvas, scoreThreshold);
+
+  // 多尺度高精度复检（专为 9:16 竖屏/高分多人全景设计）：
+  // 将前景人物聚集区按原画高分辨率裁出后二次跑 YOLOv8n，让中远景人物像素放大 2~3 倍，显著减少漏人/重框！
+  if (opts && opts.multiScale && Math.max(imgW, imgH) >= 800) {
+    const pass1Boxes = suppressNestedGhosts(applyNms(allCandidates, NMS_IOU_THRESHOLD));
+    const heights = pass1Boxes.map((b) => b.h).sort((a, b) => a - b);
+    const medH = heights.length > 0 ? heights[Math.floor(heights.length * 0.5)] : 0;
+
+    if (pass1Boxes.length >= 1 && medH < 0.52) {
+      // 以高置信度主前景人物构建聚焦裁剪框（剔除极小远处噪点框，避免撑大裁剪区）
+      const maxH = heights[heights.length - 1] || 0;
+      const clusterBoxes = pass1Boxes.filter((b) => b.score >= 0.30 && b.h >= maxH * 0.42);
+      const srcForCluster = clusterBoxes.length > 0 ? clusterBoxes : pass1Boxes;
+      let ux1 = 1, uy1 = 1, ux2 = 0, uy2 = 0;
+      for (const b of srcForCluster) {
+        if (b.x < ux1) ux1 = b.x;
+        if (b.y < uy1) uy1 = b.y;
+        if (b.x + b.w > ux2) ux2 = b.x + b.w;
+        if (b.y + b.h > uy2) uy2 = b.y + b.h;
+      }
+      const uw = Math.max(0.18, ux2 - ux1);
+      const uh = Math.max(0.18, uy2 - uy1);
+      const padW = Math.max(0.08, uw * 0.22);
+      const padH = Math.max(0.06, uh * 0.20);
+      const cx1 = Math.max(0, ux1 - padW);
+      const cy1 = Math.max(0, uy1 - padH);
+      const cx2 = Math.min(1, ux2 + padW);
+      const cy2 = Math.min(1, uy2 + padH);
+      const cwN = cx2 - cx1;
+      const chN = cy2 - cy1;
+
+      // 仅当裁剪区能带来明显放大倍数（最大边 <= 0.82）时执行二次高精检测
+      if (cwN >= 0.20 && chN >= 0.20 && Math.max(cwN, chN) <= 0.85) {
+        const sx = Math.floor(cx1 * imgW);
+        const sy = Math.floor(cy1 * imgH);
+        const sw = Math.max(32, Math.min(imgW - sx, Math.ceil(cwN * imgW)));
+        const sh = Math.max(32, Math.min(imgH - sy, Math.ceil(chN * imgH)));
+        const cropCanvas = document.createElement('canvas');
+        cropCanvas.width = sw;
+        cropCanvas.height = sh;
+        cropCanvas.getContext('2d').drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+        try {
+          const zoomCands = await runYoloOnCanvas(session, cropCanvas, Math.max(scoreThreshold, 0.30));
+          for (const zb of zoomCands) {
+            // 排除紧贴裁剪边缘被半截切断的边缘噪点
+            const gx1 = (sx + zb.x * sw) / imgW;
+            const gy1 = (sy + zb.y * sh) / imgH;
+            const gw = (zb.w * sw) / imgW;
+            const gh = (zb.h * sh) / imgH;
+            if (gw >= 0.015 && gh >= 0.025) {
+              // 放大检测的框更精准，给予微弱置信度优先（+0.02），让精确框胜出
+              allCandidates.push({
+                x: Math.max(0, Math.min(1, gx1)),
+                y: Math.max(0, Math.min(1, gy1)),
+                w: Math.min(1 - Math.max(0, gx1), gw),
+                h: Math.min(1 - Math.max(0, gy1), gh),
+                score: Math.min(0.99, zb.score + 0.02)
+              });
+            }
+          }
+        } catch (e) {
+          console.warn('[Nova截帧助手] 多尺度局部复检降级:', e?.message || e);
+        }
+      }
+    }
+  }
+
+  const nmsBoxes = applyNms(allCandidates, NMS_IOU_THRESHOLD);
+  const finalBoxes = suppressNestedGhosts(nmsBoxes);
   // 按从左到右自然排序
   finalBoxes.sort((a, b) => (a.x + a.w / 2) - (b.x + b.w / 2));
 
@@ -958,53 +1043,57 @@ function extractHeadHairAndCollarProfile(srcCanvas, faceBox, isReference = false
   const lowerSideHair = combineSides(lowL, lowR);
 
   // 3. 测量下巴正下方领口与内搭衬衫区（严格剔除脖颈皮肤，保留纯白衬衫 vs 浅灰蓝衬衫 vs 卡其衬衫差异！）
-  const colX0 = Math.max(0, Math.floor(toLocalX(fx + fw * 0.14)));
-  const colX1 = Math.min(outW, Math.ceil(toLocalX(fx + fw * 0.86)));
-  const colY0 = Math.max(0, Math.floor(toLocalY(fy + fh * 1.26)));
-  const colY1 = Math.min(outH, Math.ceil(toLocalY(fy + fh * 2.08)));
-
-  const colBins = new Float32Array(28);
-  let colCnt = 0;
-  let colLumSum = 0;
-  for (let y = colY0; y < colY1; y++) {
-    for (let x = colX0; x < colX1; x++) {
-      const p = (y * outW + x) * 4;
-      const r = rgba[p], g = rgba[p + 1], b = rgba[p + 2];
-      if (isSkinPixelRgb(r, g, b)) continue;
-      // 仅当参考图领口外侧极端出现纯白底且几乎无颜色时才留心，领口中心内部保留白色衬衫！
-      const rf = r / 255, gf = g / 255, bf = b / 255;
-      const max = Math.max(rf, gf, bf);
-      const min = Math.min(rf, gf, bf);
-      const d = max - min;
-      const sat = max > 1e-4 ? d / max : 0;
-      const lum = 0.299 * rf + 0.587 * gf + 0.114 * bf;
-      colLumSum += lum;
-
-      if (sat < 0.12) {
-        const lumBin = Math.min(7, Math.floor(max * 8));
-        colBins[lumBin] += 1;
-      } else {
-        let hue = 0;
-        if (max === rf) hue = ((gf - bf) / d) % 6;
-        else if (max === gf) hue = (bf - rf) / d + 2;
-        else hue = (rf - gf) / d + 4;
-        if (hue < 0) hue += 6;
-        const hBin = Math.min(9, Math.floor((hue / 6) * 10));
-        const vBin = max < 0.52 ? 0 : 1;
-        colBins[8 + hBin * 2 + vBin] += 1;
-      }
-      colCnt++;
-    }
-  }
-
+  // 注意：宽幅三视图左侧大头特写正下方紧挨着 45° 小头特写，严禁在参考图特写下方误采小头头发！
+  // 宽幅参考图的领口/内搭特征将直接从右侧正面站立全身像的 collar 区精确提取。
   let collarHist = null;
   let collarLum = null;
-  if (colCnt >= 16) {
-    for (let i = 0; i < colBins.length; i++) {
-      colBins[i] = Math.sqrt(colBins[i] / colCnt);
+  const skipRefCollar = isReference && sw > sh * 1.15 && (fx + fw * 0.5) < sw * 0.48;
+  if (!skipRefCollar) {
+    const colX0 = Math.max(0, Math.floor(toLocalX(fx + fw * 0.14)));
+    const colX1 = Math.min(outW, Math.ceil(toLocalX(fx + fw * 0.86)));
+    const colY0 = Math.max(0, Math.floor(toLocalY(fy + fh * 1.26)));
+    const colY1 = Math.min(outH, Math.ceil(toLocalY(fy + fh * 2.08)));
+
+    const colBins = new Float32Array(28);
+    let colCnt = 0;
+    let colLumSum = 0;
+    for (let y = colY0; y < colY1; y++) {
+      for (let x = colX0; x < colX1; x++) {
+        const p = (y * outW + x) * 4;
+        const r = rgba[p], g = rgba[p + 1], b = rgba[p + 2];
+        if (isSkinPixelRgb(r, g, b)) continue;
+        const rf = r / 255, gf = g / 255, bf = b / 255;
+        const max = Math.max(rf, gf, bf);
+        const min = Math.min(rf, gf, bf);
+        const d = max - min;
+        const sat = max > 1e-4 ? d / max : 0;
+        const lum = 0.299 * rf + 0.587 * gf + 0.114 * bf;
+        colLumSum += lum;
+
+        if (sat < 0.12) {
+          const lumBin = Math.min(7, Math.floor(max * 8));
+          colBins[lumBin] += 1;
+        } else {
+          let hue = 0;
+          if (max === rf) hue = ((gf - bf) / d) % 6;
+          else if (max === gf) hue = (bf - rf) / d + 2;
+          else hue = (rf - gf) / d + 4;
+          if (hue < 0) hue += 6;
+          const hBin = Math.min(9, Math.floor((hue / 6) * 10));
+          const vBin = max < 0.52 ? 0 : 1;
+          colBins[8 + hBin * 2 + vBin] += 1;
+        }
+        colCnt++;
+      }
     }
-    collarHist = colBins;
-    collarLum = colLumSum / colCnt;
+
+    if (colCnt >= 16) {
+      for (let i = 0; i < colBins.length; i++) {
+        colBins[i] = Math.sqrt(colBins[i] / colCnt);
+      }
+      collarHist = colBins;
+      collarLum = colLumSum / colCnt;
+    }
   }
 
   return {
@@ -1050,7 +1139,61 @@ function compareHeadHairAndCollar(a, b) {
  * 提取区域外观综合特征（高斯平滑 HSV 颜色直方图 + 深色面料占比 darkFrac + 整体明暗度 + 暖冷色调 + 款式明暗反差）
  * 专为抗逆光/曝光差异设计：即便浅灰西装在逆光背阴下变暗，其“低深色占比 + 相邻亮度桶平滑 + 相对明暗”仍能 100% 锁定对应浅色套装！
  */
-function computeZoneDescriptor(rgba, w, h, x0, y0, x1, y1, { ignoreWhiteBg = true, ignoreSkin = false } = {}) {
+/**
+ * 从四边泛洪识别外部纯白棚拍背景，生成前景/背景掩码（1 = 外部纯白背景，0 = 人物本体）
+ * 彻底解决「把白大褂、白衬衫、米白风衣误当纯白背景删除」的问题！
+ */
+function buildOuterWhiteBgMask(rgba, w, h) {
+  const total = w * h;
+  const mask = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+
+  const isStudioWhite = (idx) => {
+    const p = idx * 4;
+    const r = rgba[p], g = rgba[p + 1], b = rgba[p + 2];
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    // 严格匹配棚拍纯白底 (#FFFFFF ~ #F8F8F8)，避免渗入带面料阴影纹理的白大褂/白风衣
+    return r >= 248 && g >= 248 && b >= 248 && (maxC - minC) <= 8;
+  };
+
+  const trySeed = (x, y) => {
+    const idx = y * w + x;
+    if (mask[idx] === 0 && isStudioWhite(idx)) {
+      mask[idx] = 1;
+      queue[tail++] = idx;
+    }
+  };
+
+  for (let x = 0; x < w; x++) {
+    trySeed(x, 0);
+    trySeed(x, h - 1);
+  }
+  for (let y = 1; y < h - 1; y++) {
+    trySeed(0, y);
+    trySeed(w - 1, y);
+  }
+
+  while (head < tail) {
+    const idx = queue[head++];
+    const x = idx % w;
+    const y = (idx - x) / w;
+    if (x > 0) trySeed(x - 1, y);
+    if (x + 1 < w) trySeed(x + 1, y);
+    if (y > 0) trySeed(x, y - 1);
+    if (y + 1 < h) trySeed(x, y + 1);
+  }
+
+  return mask;
+}
+
+/**
+ * 提取区域外观综合特征（高斯平滑 HSV 颜色直方图 + 深色面料占比 darkFrac + 整体明暗度 + 暖冷色调 + 款式明暗反差）
+ * 专为抗逆光/曝光差异设计：即便浅灰西装在逆光背阴下变暗，其“低深色占比 + 相邻亮度桶平滑 + 相对明暗”仍能 100% 锁定对应浅色套装！
+ */
+function computeZoneDescriptor(rgba, w, h, x0, y0, x1, y1, { ignoreWhiteBg = true, ignoreSkin = false, bgMask = null } = {}) {
   const bins = new Float32Array(28); // 0..7 灰度亮度桶(高斯平滑), 8..27 10色相×2明度桶
   const chromaBins = new Float32Array(12); // 12色相纯彩色直方图（精准区分明黄/酒红/藏青/绿等高辨识度服装色）
   let count = 0;
@@ -1065,16 +1208,18 @@ function computeZoneDescriptor(rgba, w, h, x0, y0, x1, y1, { ignoreWhiteBg = tru
   const iy0 = Math.max(0, Math.floor(y0 * h));
   const iy1 = Math.min(h, Math.ceil(y1 * h));
 
+  const effBgMask = bgMask || (ignoreWhiteBg ? buildOuterWhiteBgMask(rgba, w, h) : null);
+
   for (let y = iy0; y < iy1; y++) {
     for (let x = ix0; x < ix1; x++) {
-      const p = (y * w + x) * 4;
+      const pixIdx = y * w + x;
+      if (effBgMask && effBgMask[pixIdx] === 1) continue;
+      const p = pixIdx * 4;
       const r = rgba[p];
       const g = rgba[p + 1];
       const b = rgba[p + 2];
       const maxC = Math.max(r, g, b);
       const minC = Math.min(r, g, b);
-      // 仅剔除三视图纯白棚拍底色（保留米白/象牙白/浅卡其风衣！）
-      if (ignoreWhiteBg && r > 246 && g > 246 && b > 246 && (maxC - minC) <= 10) continue;
       if (ignoreSkin && isSkinPixelRgb(r, g, b)) continue;
 
       const rf = r / 255, gf = g / 255, bf = b / 255;
@@ -1222,10 +1367,12 @@ function sampleRegionDescriptor(img, regionBox, opts) {
 }
 
 /**
- * 提取人物三段式外观特征（发色 + 上衣颜色/款式反差 + 下装颜色）：
- * 当已知真实人脸框 faceBoxNorm 时，头发与上衣严格以人脸为锚点定位（彻底杜绝半身特写把人脸/背景墙当衣服，或人群拥挤采到旁人西装！）
+ * 提取人物四段式外观特征（发色 + 领口/内搭颜色 + 外套/上衣颜色 + 下装颜色）：
+ * - 当 isHeadlessBody = true（三视图右侧无头正面全身）：自动修正采样区间（顶部即衣领，不再把裤腰当上衣！），
+ *   并在画布外围加 1px 白边做边缘泛洪抠底，100% 保留白大褂/白风衣/白衬衫！
+ * - 当已知真实人脸框 faceBoxNorm 时，头发、领口内搭、外套严格以人脸为锚点对齐！
  */
-function extractBodyAppearance(img, box, ignoreWhiteBg = true, faceBoxNorm = null, facingDir = 0) {
+function extractBodyAppearance(img, box, ignoreWhiteBg = true, faceBoxNorm = null, facingDir = 0, isHeadlessBody = false) {
   const imgW = img.naturalWidth || img.width;
   const imgH = img.naturalHeight || img.height;
   const sx = Math.max(0, Math.floor(box.x * imgW));
@@ -1233,17 +1380,36 @@ function extractBodyAppearance(img, box, ignoreWhiteBg = true, faceBoxNorm = nul
   const sw = Math.max(4, Math.min(imgW - sx, Math.ceil(box.w * imgW)));
   const sh = Math.max(4, Math.min(imgH - sy, Math.ceil(box.h * imgH)));
 
-  const cw = 48;
-  const ch = 96;
+  // 为参考图四周留 1px 纯白外框，保证边缘泛洪一定连通到人物外部的棚拍纯白底
+  const pad = ignoreWhiteBg ? 1 : 0;
+  const cw = 56;
+  const ch = 112;
   const canvas = document.createElement('canvas');
-  canvas.width = cw;
-  canvas.height = ch;
+  canvas.width = cw + pad * 2;
+  canvas.height = ch + pad * 2;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, cw, ch);
-  const rgba = ctx.getImageData(0, 0, cw, ch).data;
+  if (pad > 0) {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  ctx.drawImage(img, sx, sy, sw, sh, pad, pad, cw, ch);
+  const fullW = canvas.width;
+  const fullH = canvas.height;
+  const rgba = ctx.getImageData(0, 0, fullW, fullH).data;
+  const bodyBgMask = ignoreWhiteBg ? buildOuterWhiteBgMask(rgba, fullW, fullH) : null;
 
   let hair = null;
+  let collar = null;
   let upper = null;
+  let lower = null;
+
+  if (isHeadlessBody) {
+    // 6视图无头全身像：y=0 即衣领/肩膀，y=0.02~0.24 为 V 领洗手衣/衬衫领带，y=0.06~0.44 为外套/白大褂/上衣，y=0.46~0.86 为裤/裙
+    collar = computeZoneDescriptor(rgba, fullW, fullH, 0.30, 0.02, 0.70, 0.24, { ignoreWhiteBg, ignoreSkin: true, bgMask: bodyBgMask });
+    upper = computeZoneDescriptor(rgba, fullW, fullH, 0.14, 0.06, 0.86, 0.44, { ignoreWhiteBg, ignoreSkin: true, bgMask: bodyBgMask });
+    lower = computeZoneDescriptor(rgba, fullW, fullH, 0.18, 0.46, 0.82, 0.86, { ignoreWhiteBg, ignoreSkin: true, bgMask: bodyBgMask });
+    return { hair, collar, upper, lower };
+  }
 
   if (faceBoxNorm && faceBoxNorm.w > 0.015 && faceBoxNorm.h > 0.015) {
     const fx = faceBoxNorm.x;
@@ -1251,7 +1417,7 @@ function extractBodyAppearance(img, box, ignoreWhiteBg = true, faceBoxNorm = nul
     const fw = faceBoxNorm.w;
     const fh = faceBoxNorm.h;
 
-    // 1. 头发区：严格锚定在额头上方发冠（若已测出完整头发中心 hairCenterX，则对准整颗头发）
+    // 1. 头发区：严格锚定在额头上方发冠
     const hairCx = typeof faceBoxNorm.hairCenterX === 'number' ? faceBoxNorm.hairCenterX : (fx + fw * 0.5);
     hair = sampleRegionDescriptor(img, {
       x: Math.max(0, hairCx - fw * 0.38),
@@ -1260,49 +1426,66 @@ function extractBodyAppearance(img, box, ignoreWhiteBg = true, faceBoxNorm = nul
       h: fh * 0.42
     }, { ignoreWhiteBg, ignoreSkin: true });
 
-    // 2. 上衣/外套区：按侧脸朝向非对称收口并约束在检测框内部核心区，
-    //    彻底防止侧脸人物（如朝右看公示栏的苏晚）在面朝方向外扩时把前方亮米色背景墙采成浅色上衣！
-    const bx1 = box.x + box.w * 0.12;
-    const bx2 = box.x + box.w * 0.88;
+    const bx1 = box.x + box.w * 0.10;
+    const bx2 = box.x + box.w * 0.90;
     const by2 = box.y + box.h;
     const torsoCx = typeof faceBoxNorm.hairCenterX === 'number' ? faceBoxNorm.hairCenterX : (fx + fw * 0.5);
-    const leftSpan = facingDir === 1 ? fw * 0.85 : (facingDir === -1 ? fw * 0.42 : fw * 0.78);
-    const rightSpan = facingDir === -1 ? fw * 0.85 : (facingDir === 1 ? fw * 0.42 : fw * 0.78);
+
+    // 2. 领口/内搭区（精准锁定白大褂里的洗手衣 V 领、西装里的衬衫领带！）
+    const colX1 = Math.max(bx1, torsoCx - fw * 0.42);
+    const colX2 = Math.min(bx2, torsoCx + fw * 0.42);
+    const colY1 = Math.min(by2 - 0.02, fy + fh * 1.12);
+    const colY2 = Math.min(by2, fy + fh * 2.25);
+    if (colX2 - colX1 > 0.012 && colY2 - colY1 > 0.018) {
+      collar = sampleRegionDescriptor(img, {
+        x: colX1,
+        y: colY1,
+        w: colX2 - colX1,
+        h: colY2 - colY1
+      }, { ignoreWhiteBg, ignoreSkin: true });
+    }
+
+    // 3. 上衣/外套区：按侧脸朝向非对称收口并约束在检测框内部核心区
+    const leftSpan = facingDir === 1 ? fw * 0.90 : (facingDir === -1 ? fw * 0.45 : fw * 0.85);
+    const rightSpan = facingDir === -1 ? fw * 0.90 : (facingDir === 1 ? fw * 0.45 : fw * 0.85);
     const ux1 = Math.max(bx1, torsoCx - leftSpan);
     const ux2 = Math.min(bx2, torsoCx + rightSpan);
-    const uy1 = Math.min(by2 - 0.02, fy + fh * 1.32);
-    const uy2 = Math.min(by2, fy + fh * 3.15);
+    const uy1 = Math.min(by2 - 0.02, fy + fh * 1.25);
+    const uy2 = Math.min(by2, fy + fh * 3.20);
     if (ux2 - ux1 > 0.018 && uy2 - uy1 > 0.03) {
       upper = sampleRegionDescriptor(img, {
         x: ux1,
         y: uy1,
         w: ux2 - ux1,
         h: uy2 - uy1
-      }, { ignoreWhiteBg, ignoreSkin: false });
+      }, { ignoreWhiteBg, ignoreSkin: true });
     }
   }
 
   if (!hair) {
-    hair = computeZoneDescriptor(rgba, cw, ch, 0.28, 0.02, 0.72, 0.16, { ignoreWhiteBg, ignoreSkin: true });
+    hair = computeZoneDescriptor(rgba, fullW, fullH, 0.28, 0.02, 0.72, 0.16, { ignoreWhiteBg, ignoreSkin: true, bgMask: bodyBgMask });
+  }
+  if (!collar) {
+    collar = computeZoneDescriptor(rgba, fullW, fullH, 0.34, 0.17, 0.66, 0.32, { ignoreWhiteBg, ignoreSkin: true, bgMask: bodyBgMask });
   }
   if (!upper) {
-    upper = computeZoneDescriptor(rgba, cw, ch, 0.22, 0.22, 0.78, 0.54, { ignoreWhiteBg, ignoreSkin: false });
+    upper = computeZoneDescriptor(rgba, fullW, fullH, 0.20, 0.20, 0.80, 0.52, { ignoreWhiteBg, ignoreSkin: true, bgMask: bodyBgMask });
   }
-  const lower = computeZoneDescriptor(rgba, cw, ch, 0.24, 0.58, 0.76, 0.88, { ignoreWhiteBg, ignoreSkin: false });
+  lower = computeZoneDescriptor(rgba, fullW, fullH, 0.22, 0.55, 0.78, 0.88, { ignoreWhiteBg, ignoreSkin: true, bgMask: bodyBgMask });
 
-  return { hair, upper, lower };
+  return { hair, collar, upper, lower };
 }
 
 function compareBodyAppearance(a, b, isCloseUp = false, relA = null, relB = null) {
   if (!a || !b) return 0;
   let score = 0;
   let wSum = 0;
-  // 全身/中全景显著提高下装（裤子/裙子）权重：裤子不受白衬衫内搭与手臂遮挡干扰，对浅灰裤 vs 黑裤区分力极强！
+  // 四区加权：领口内搭（洗手衣/衬衫）+ 外套主色 + 下装裤裙 + 发色
   const weights = isCloseUp
-    ? { hair: 0.24, upper: 0.76, lower: 0.0 }
-    : { hair: 0.14, upper: 0.50, lower: 0.36 };
+    ? { hair: 0.20, collar: 0.28, upper: 0.52, lower: 0.0 }
+    : { hair: 0.13, collar: 0.22, upper: 0.37, lower: 0.28 };
 
-  for (const k of ['hair', 'upper', 'lower']) {
+  for (const k of ['hair', 'collar', 'upper', 'lower']) {
     const wt = weights[k];
     if (wt > 0 && a[k] && b[k]) {
       const rA = relA && typeof relA[k] === 'number' ? relA[k] : null;
@@ -1512,9 +1695,9 @@ function findFrontStandingBodyBoxOnRefSheet(fullCanvas) {
  * 传入已拉取好的 preloadedImg（网络并发下载，ONNX 推理严格串行，避免 Session already started）
  */
 async function getOrBuildReferenceProfile(ref, preloadedImg = null) {
-  if (!ref?.imageUrl) return { name: ref?.name || '', faceEmb: null, headExtra: null, bodyHist: null };
+  if (!ref?.imageUrl) return { name: ref?.name || '', faceEmb: null, faceEmbs: [], headExtra: null, bodyHist: null, inShotPrompt: Boolean(ref?.inShotPrompt) };
   if (refProfileCache.has(ref.imageUrl)) {
-    return { name: ref.name, ...refProfileCache.get(ref.imageUrl) };
+    return { name: ref.name, inShotPrompt: Boolean(ref.inShotPrompt), ...refProfileCache.get(ref.imageUrl) };
   }
 
   try {
@@ -1523,21 +1706,35 @@ async function getOrBuildReferenceProfile(ref, preloadedImg = null) {
     const imgH = img.naturalHeight || img.height;
     const isWideSheet = imgW > imgH * 1.15;
 
-    // 1. 先直接跑一次 YuNet 抓正脸特写（三视图直接秒出，省掉 1 次多余的 YOLOv8n 推理，提速一倍！）
+    // 1. 一次性提取参考图上的多角度人脸向量库（6视图自动提取：正脸大特写 + 左45° + 右45° 全部3张！）
     let faceEmb = null;
+    const faceEmbs = [];
     let faceScore = 0;
     let headExtra = null;
     let portraitHairDesc = null;
     let bestFaceNormCx = -1;
+    let detectedFaces = [];
     const fullCanvas = imageToCanvas(img);
     try {
-      const faces = await detectFacesOnCanvas(fullCanvas, 0.45);
-      if (faces.length > 0) {
-        faces.sort((a, b) => (b.w * b.h * b.score) - (a.w * a.h * a.score));
-        const best = faces[0];
+      detectedFaces = await detectFacesOnCanvas(fullCanvas, 0.42);
+      if (detectedFaces.length > 0) {
+        detectedFaces.sort((a, b) => (b.w * b.h * b.score) - (a.w * a.h * a.score));
+        const best = detectedFaces[0];
         bestFaceNormCx = (best.x + best.w * 0.5) / Math.max(1, imgW);
-        faceEmb = await extractFaceEmbeddingFromCanvas(fullCanvas, best.landmarks);
-        if (faceEmb) faceScore = best.score;
+
+        // 优先提取左侧特写区最多 3 张不同角度的人脸模板（大幅提升截帧中侧脸/半侧脸识别率！）
+        const facePool = isWideSheet
+          ? detectedFaces.filter((f) => (f.x + f.w * 0.5) < imgW * 0.52)
+          : detectedFaces;
+        const chosenFaces = (facePool.length > 0 ? facePool : detectedFaces).slice(0, 3);
+        for (const f of chosenFaces) {
+          const emb = await extractFaceEmbeddingFromCanvas(fullCanvas, f.landmarks);
+          if (emb) faceEmbs.push(emb);
+        }
+        if (faceEmbs.length > 0) {
+          faceEmb = faceEmbs[0];
+          faceScore = best.score;
+        }
         headExtra = extractHeadHairAndCollarProfile(fullCanvas, best, true);
         // 三视图右侧正面站立全身通常没有头部，直接从左侧正脸大头特写的额头上方采样真实发色！
         const fxN = best.x / Math.max(1, imgW);
@@ -1556,12 +1753,24 @@ async function getOrBuildReferenceProfile(ref, preloadedImg = null) {
     }
 
     // 2. 提取全身衣着特征：
-    //    - 标准三视图（宽图且左侧已有特写大头）：直接像素级精扫右侧正面站立全身区，免跑 YOLOv8n！
+    //    - 标准三视图（宽图且左侧已有特写大头）：直接像素级精扫右侧正面站立全身区，自动判断是否无头裁剪！
     //    - 纯全身照或未找到大头照：跑 YOLOv8n 找主人物框，并补裁头部放大重跑 YuNet
     let bodyBox = { x: 0.15, y: 0.05, w: 0.7, h: 0.9 };
+    let isHeadlessBody = false;
     const isCrowdRef = Boolean(ref.isGroup) || /群像|保镖|黑衣人|随从|侍者|保安|路人|群演|打手|士兵/.test(ref.name || '');
-    if (!isCrowdRef && isWideSheet && faceEmb && bestFaceNormCx >= 0 && bestFaceNormCx < 0.45) {
+    if (!isCrowdRef && isWideSheet && faceEmb && bestFaceNormCx >= 0 && bestFaceNormCx < 0.48) {
       bodyBox = findFrontStandingBodyBoxOnRefSheet(fullCanvas);
+      // 检查右侧正面站立区顶部 28% 是否检出人脸；若无人脸则是典型“无头全身三视图”
+      const bx1Px = bodyBox.x * imgW;
+      const bx2Px = (bodyBox.x + bodyBox.w) * imgW;
+      const by1Px = bodyBox.y * imgH;
+      const byHeadPx = (bodyBox.y + bodyBox.h * 0.30) * imgH;
+      const hasFaceOnStandingBody = detectedFaces.some((f) => {
+        const fcx = f.x + f.w * 0.5;
+        const fcy = f.y + f.h * 0.5;
+        return fcx >= bx1Px && fcx <= bx2Px && fcy >= by1Px && fcy <= byHeadPx;
+      });
+      isHeadlessBody = !hasFaceOnStandingBody;
     } else {
       const refDataUrl = fullCanvas.toDataURL('image/jpeg', 0.88);
       const detRes = await detectPersonsLocal(refDataUrl, 0.25);
@@ -1570,6 +1779,7 @@ async function getOrBuildReferenceProfile(ref, preloadedImg = null) {
       if (!faceEmb && pBoxes.length > 0) {
         const fallbackFace = await extractBestFaceFromImage(img, pBoxes);
         faceEmb = fallbackFace.faceEmb;
+        if (faceEmb) faceEmbs.push(faceEmb);
         faceScore = fallbackFace.faceScore;
         if (!headExtra) headExtra = fallbackFace.headExtra;
       }
@@ -1592,23 +1802,24 @@ async function getOrBuildReferenceProfile(ref, preloadedImg = null) {
       }
     }
 
-    const bodyHist = extractBodyAppearance(img, bodyBox, true);
+    const bodyHist = extractBodyAppearance(img, bodyBox, true, null, 0, isHeadlessBody);
     if (portraitHairDesc && !isCrowdRef) {
       bodyHist.hair = portraitHairDesc;
     }
     // 群像角色不锁定某一张具体脸（如不同保镖戴墨镜或长相不同），专注衣着/剪影匹配
     const profile = {
       faceEmb: isCrowdRef ? null : faceEmb,
+      faceEmbs: isCrowdRef ? [] : faceEmbs,
       faceScore: isCrowdRef ? 0 : faceScore,
       headExtra: isCrowdRef ? null : headExtra,
       bodyHist,
       isGroup: isCrowdRef
     };
     refProfileCache.set(ref.imageUrl, profile);
-    return { name: ref.name, ...profile };
+    return { name: ref.name, inShotPrompt: Boolean(ref.inShotPrompt), ...profile };
   } catch (err) {
     console.warn(`[Nova截帧助手] 参考图特征提取失败 (${ref.name}):`, err.message);
-    return { name: ref.name, faceEmb: null, faceScore: 0, headExtra: null, bodyHist: null };
+    return { name: ref.name, faceEmb: null, faceEmbs: [], faceScore: 0, headExtra: null, bodyHist: null, inShotPrompt: Boolean(ref?.inShotPrompt) };
   }
 }
 
@@ -1692,26 +1903,27 @@ function solveOptimalAssignment(scoreMatrix) {
 }
 
 /**
- * 过滤远景微小路人（例如大厦门口极远处的微小虚化路人，高度不足前景主人物一半且处于高处背景平面），
- * 彻底防止远景路人抢走前景主角名字！
+ * 过滤远景微小路人（例如大厦门口极远处的微小虚化路人，高度不足前景主人物一半且脚底明显在远处背景平面），
+ * 以画面最大的前 3 位前景人物为尺度基准，彻底防止远景路人抢走前景主角名字！
  */
 function filterDistantBackgroundPersons(items) {
-  if (!Array.isArray(items) || items.length < 3) return items;
-  const heights = items.map((it) => it.box.h).sort((a, b) => a - b);
+  if (!Array.isArray(items) || items.length < 2) return items;
+  const descHeights = items.map((it) => it.box.h).sort((a, b) => b - a);
+  const topK = Math.min(3, descHeights.length);
+  const fgRefH = descHeights.slice(0, topK).reduce((s, v) => s + v, 0) / topK;
   const bottoms = items.map((it) => it.box.y + it.box.h).sort((a, b) => a - b);
-  const refH = heights[Math.min(heights.length - 1, Math.floor(heights.length * 0.72))];
-  const refBottom = bottoms[Math.min(bottoms.length - 1, Math.floor(bottoms.length * 0.62))];
-  if (refH < 0.08) return items;
+  const fgFeetY = bottoms[Math.min(bottoms.length - 1, Math.floor(bottoms.length * 0.72))];
+  if (fgRefH < 0.08) return items;
 
   const kept = items.filter((it) => {
     const b = it.box;
-    const hasClearFace = Boolean(it.face && Math.min(it.face.w, it.face.h) >= 24 && it.face.score >= 0.65);
+    const hasClearFace = Boolean(it.face && Math.min(it.face.w, it.face.h) >= 26 && it.face.score >= 0.68);
     if (hasClearFace) return true;
-    const tooTiny = b.h < refH * 0.48;
-    const farBehind = (b.y + b.h) < (refBottom - refH * 0.28);
+    const tooTiny = b.h < fgRefH * 0.50;
+    const farBehind = (b.y + b.h) < (fgFeetY - fgRefH * 0.30);
     if (tooTiny && farBehind) return false;
-    // 极小背景噪点框（不到主体高度 34%）直接过滤
-    if (b.h < refH * 0.34 && (b.score || 0) < 0.75) return false;
+    // 极小背景噪点框（不到主体高度 38%）直接过滤
+    if (b.h < fgRefH * 0.38 && (b.score || 0) < 0.78) return false;
     return true;
   });
   return kept.length > 0 ? kept : items;
@@ -2053,37 +2265,48 @@ async function matchCharactersLocal({ imageDataUrl, detections, references, spat
   const refRelLums = computeGroupRelLums(refProfiles);
 
   function scorePersonAgainstRef(pf, pRel, rp, rRel, prior) {
-    const hasFacePair = Boolean(pf.faceEmb && rp.faceEmb && pf.faceQuality > 0);
-    const rawFaceSim = hasFacePair ? dotProduct(pf.faceEmb, rp.faceEmb) : 0;
-    const faceSim = Math.max(0, rawFaceSim);
+    const refEmbs = (Array.isArray(rp.faceEmbs) && rp.faceEmbs.length > 0)
+      ? rp.faceEmbs
+      : (rp.faceEmb ? [rp.faceEmb] : []);
+    const hasFacePair = Boolean(pf.faceEmb && refEmbs.length > 0 && pf.faceQuality > 0);
+    let faceSim = 0;
+    if (hasFacePair) {
+      // 多角度人脸模板库（正面 + 左45° + 右45°）：取最高匹配角度并轻度融合次高角度，大幅提升侧脸识别稳定性
+      const sims = refEmbs.map((emb) => Math.max(0, dotProduct(pf.faceEmb, emb))).sort((a, b) => b - a);
+      faceSim = sims.length >= 2 ? (0.82 * sims[0] + 0.18 * sims[1]) : sims[0];
+    }
     const clothSim = compareBodyAppearance(pf.bodyHist, rp.bodyHist, pf.isCloseUp, pRel, rRel);
     const headExtraSim = compareHeadHairAndCollar(pf.headExtra, rp.headExtra);
 
     let total = 0;
     if (hasFacePair) {
       // 动态权衡：
-      // - 清晰正脸（faceQuality ~ 0.90）：人脸 58% + 发型领口 21% + 衣服颜色/样式 21%
-      // - 中景正脸（faceQuality ~ 0.55）：人脸 46% + 发型领口 24% + 衣服颜色/样式 30%
-      // - 极度侧脸或背景虚化脸（faceQuality ~ 0.15~0.28）：人脸降到 23~32%，衣服颜色/下装/深色占比占绝对主导！
-      const wFace = 0.20 + 0.42 * pf.faceQuality; // 0.23 ~ 0.62
-      const rest = Math.max(0.20, 1 - wFace);
+      // - 清晰正脸（faceQuality ~ 0.90）：人脸 58% + 发型领口 14% + 四区衣着(含领口内搭) 28%
+      // - 中景正脸（faceQuality ~ 0.55）：人脸 42% + 发型领口 16% + 四区衣着 42%
+      // - 极度侧脸或远景小脸/虚化脸（faceQuality ~ 0.15~0.28）：人脸降到 22~30%，四区衣着占主导！
+      const wFace = 0.18 + 0.42 * pf.faceQuality; // 0.21 ~ 0.60
+      const rest = Math.max(0.24, 1 - wFace);
       if (headExtraSim !== null) {
         const wPrior = prior !== null ? rest * 0.14 : 0;
         const visualRest = rest - wPrior;
-        // 极度侧脸（如 90° 全侧脸贴窗框）脑后背景容易干扰发型检测，把更多权重交给稳健的全身衣着+下装！
-        const headRatio = (pf.frontality < 0.45 && !pf.isCloseUp) ? 0.26 : 0.42;
+        const headRatio = (pf.frontality < 0.45 && !pf.isCloseUp) ? 0.20 : 0.30;
         const wHead = visualRest * headRatio;
         const wCloth = visualRest * (1 - headRatio);
         total = wFace * faceSim + wHead * headExtraSim + wCloth * clothSim + wPrior * (prior || 0);
       } else {
-        const wPrior = prior !== null ? rest * 0.18 : 0;
+        const wPrior = prior !== null ? rest * 0.16 : 0;
         const wCloth = rest - wPrior;
         total = wFace * faceSim + wCloth * clothSim + wPrior * (prior || 0);
       }
     } else {
-      // 侧背影/远景未检出人脸：全身衣着（含下装+深色占比+相对明暗）为主
-      const visualSim = headExtraSim !== null ? (0.76 * clothSim + 0.24 * headExtraSim) : clothSim;
-      total = prior !== null ? (0.74 * visualSim + 0.26 * prior) : visualSim;
+      // 侧背影/远景未检出人脸：四区全身衣着（领口内搭+外套+下装+发色）为主
+      const visualSim = headExtraSim !== null ? (0.80 * clothSim + 0.20 * headExtraSim) : clothSim;
+      total = prior !== null ? (0.76 * visualSim + 0.24 * prior) : visualSim;
+    }
+
+    // 本镜头提示词明确提及的角色给予适度相关性加成（不压过清晰视觉证据，但可打破同穿搭平局）
+    if (rp.inShotPrompt) {
+      total = Math.min(1.0, total + 0.045);
     }
 
     return { total, faceSim, clothSim, hasFacePair };
@@ -2142,7 +2365,9 @@ async function matchCharactersLocal({ imageDataUrl, detections, references, spat
     }
     const grp = charGroups[gIdx];
     const det = bestDetailMatrix[pIdx][gIdx];
-    if (det.total < 0.28) {
+    const hasReliableFace = det.hasFacePair && pf.faceQuality >= 0.28 && det.faceSim >= 0.18;
+    // 严格拒识门槛：既无人脸确认、穿搭相似度又低 -> 宁可留待命名，绝不把路人强行套成主角！
+    if (det.total < 0.33 || (!hasReliableFace && det.clothSim < 0.38 && det.total < 0.42)) {
       return { name: null, score: 0, faceSim: 0, clothSim: 0, method: 'none', faceBox: pf?.faceBoxNorm || null };
     }
     return {
@@ -2151,7 +2376,7 @@ async function matchCharactersLocal({ imageDataUrl, detections, references, spat
       faceSim: Math.round(det.faceSim * 100) / 100,
       clothSim: Math.round(det.clothSim * 100) / 100,
       faceQuality: Math.round((pf.faceQuality || 0) * 100) / 100,
-      method: det.hasFacePair && pf.faceQuality >= 0.30 && det.faceSim >= 0.18 ? 'face' : 'appearance',
+      method: hasReliableFace ? 'face' : 'appearance',
       faceBox: pf.faceBoxNorm || null
     };
   });

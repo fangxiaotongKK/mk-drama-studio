@@ -218,6 +218,21 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 triggered_at TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS canvases (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'global',
+                project_id TEXT,
+                episode_id TEXT,
+                viewport_json TEXT NOT NULL DEFAULT '{"x":0,"y":0,"zoom":1}',
+                nodes_json TEXT NOT NULL DEFAULT '[]',
+                edges_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_canvases_scope ON canvases(scope, project_id, episode_id);
             """
         )
         # Lightweight forward-compatible column migrations for existing studio.db

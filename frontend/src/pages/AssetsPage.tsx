@@ -14,6 +14,7 @@ import {
   History,
   ImagePlus,
   Layers,
+  LayoutGrid,
   Loader2,
   Mic,
   Minus,
@@ -36,7 +37,9 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { AppLayout } from '../components/AppLayout'
 import { AssetImageEditorModal } from '../components/AssetImageEditorModal'
+import { CanvasImportToAssetModal } from '../components/CanvasImportToAssetModal'
 import { ImageLightboxModal } from '../components/ImageLightboxModal'
+import { InfiniteCanvasStudio } from '../components/InfiniteCanvasStudio'
 import { Modal } from '../components/OverlayPrimitives'
 import { QuickAddAssetModal } from '../components/QuickAddAssetModal'
 import { VoiceBindModal } from '../components/VoiceBindModal'
@@ -46,13 +49,19 @@ import {
   type RichPromptEditorHandle,
 } from '../components/RichPromptEditor'
 import { useStudio } from '../context/StudioContext'
-import type { Asset, AssetVersion, CatalogModelItem, Episode, Project } from '../types'
+import type { Asset, AssetVersion, CanvasNode, CatalogModelItem, Episode, Project } from '../types'
 import {
   buildCharacterCardStyleMap,
   getCharacterBaseName,
   renderAssetDisplayName,
   syncNameWithEpisodes,
 } from '../utils/assetDisplay'
+import {
+  endAssetDrag,
+  isCanvasNodeDragEvent,
+  readCanvasNodeDragPayload,
+  startAssetDrag,
+} from '../utils/canvasDrag'
 import { extractClipboardImageFiles } from '../utils/clipboardImage'
 import {
   getLastImageModelKey,
@@ -256,6 +265,18 @@ export function AssetsPage({
   const [excelLayout, setExcelLayout] = useState<'stacked' | 'single_row'>('stacked')
   const [excelExportPhase, setExcelExportPhase] = useState<'idle' | 'picking' | 'exporting'>('idle')
   const [zipExportPhase, setZipExportPhase] = useState<'idle' | 'picking' | 'packing'>('idle')
+  const [showSplitCanvas, setShowSplitCanvas] = useState(false)
+  const [canvasMaximized, setCanvasMaximized] = useState(false)
+  const [splitLeftPct, setSplitLeftPct] = useState(50)
+  const splitContainerRef = useRef<HTMLDivElement | null>(null)
+  const [canvasDropTargetId, setCanvasDropTargetId] = useState<string | null>(null)
+  const [canvasGridDropOver, setCanvasGridDropOver] = useState(false)
+  const [pendingCanvasImport, setPendingCanvasImport] = useState<{
+    mediaUrl: string
+    mediaPath?: string | null
+    name: string
+    prompt?: string | null
+  } | null>(null)
   const excelExporting = excelExportPhase !== 'idle'
   const [excelExportResult, setExcelExportResult] = useState<{
     file_path: string
@@ -981,6 +1002,44 @@ export function AssetsPage({
     }
   }
 
+  const handleCanvasDropReplaceAsset = async (
+    targetAsset: Asset,
+    payload: { mediaUrl: string; mediaPath?: string | null; prompt?: string | null },
+  ) => {
+    if (!projectId) return
+    try {
+      await api.importCanvasMediaToAsset({
+        project_id: projectId,
+        media_url: payload.mediaUrl,
+        media_path: payload.mediaPath || undefined,
+        mode: 'replace',
+        target_asset_id: targetAsset.id,
+        prompt: payload.prompt || undefined,
+      })
+      await loadData()
+      notify(`已从画布无损替换「${targetAsset.name}」原图（旧图已保留至历史版本）`, 'success')
+    } catch (e: any) {
+      notify(e?.message || '从画布无损替换资产图失败', 'error')
+    }
+  }
+
+  const startSplitResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    const cont = splitContainerRef.current
+    if (!cont) return
+    const rect = cont.getBoundingClientRect()
+    const onMove = (ev: PointerEvent) => {
+      const pct = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100
+      setSplitLeftPct(Math.max(26, Math.min(74, Math.round(pct))))
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
   const detailFamily = useMemo(() => {
     if (!selectedAsset) return []
     const rootId = selectedAsset.parent_id || selectedAsset.id
@@ -1112,6 +1171,21 @@ export function AssetsPage({
                     <img
                       src={selectedAsset.image_url}
                       alt={selectedAsset.name}
+                      draggable
+                      onDragStart={(e) =>
+                        startAssetDrag(e, {
+                          kind: 'image',
+                          assetId: selectedAsset.id,
+                          projectId,
+                          category: selectedAsset.category,
+                          name: selectedAsset.name,
+                          mediaUrl: selectedAsset.image_url!,
+                          hasVoice: Boolean(selectedAsset.voice_config?.sample_audio_url),
+                          voiceName: selectedAsset.voice_config?.name,
+                          sampleAudioUrl: selectedAsset.voice_config?.sample_audio_url,
+                        })
+                      }
+                      onDragEnd={endAssetDrag}
                       onClick={() =>
                         setLightbox({ src: selectedAsset.image_url!, title: selectedAsset.name })
                       }
@@ -2027,7 +2101,37 @@ export function AssetsPage({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto px-7 py-6">
+          <div
+            onDragOver={(e) => {
+              if (!isCanvasNodeDragEvent(e)) return
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'copy'
+              if (!canvasGridDropOver) setCanvasGridDropOver(true)
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setCanvasGridDropOver(false)
+              }
+            }}
+            onDrop={(e) => {
+              if (!isCanvasNodeDragEvent(e)) return
+              e.preventDefault()
+              setCanvasGridDropOver(false)
+              setCanvasDropTargetId(null)
+              const payload = readCanvasNodeDragPayload(e)
+              if (payload && payload.kind === 'image') {
+                setPendingCanvasImport({
+                  mediaUrl: payload.mediaUrl,
+                  mediaPath: payload.mediaPath,
+                  name: payload.name,
+                  prompt: payload.prompt,
+                })
+              }
+            }}
+            className={`flex-1 overflow-y-auto px-7 py-6 transition ${
+              canvasGridDropOver ? 'ring-2 ring-inset ring-[var(--accent)] bg-[var(--accent)]/5' : ''
+            }`}
+          >
             {initialLoading && assets.length === 0 ? (
               <div className="card-surface flex flex-col items-center justify-center py-24 text-center space-y-3">
                 <Loader2 className="h-7 w-7 animate-spin text-[var(--accent)]" />
@@ -2042,11 +2146,18 @@ export function AssetsPage({
                 </button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+              <div
+                className={`grid grid-cols-1 gap-4 ${
+                  showSplitCanvas
+                    ? 'xl:grid-cols-2'
+                    : 'md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4'
+                }`}
+              >
                 {filteredRoots.map((asset) => {
                   const variants = getVariants(asset.id)
                   const expanded = expandedParents[asset.id] ?? true
                   const generating = isAssetGenerating(asset)
+                  const isCanvasDropHere = canvasDropTargetId === asset.id
                   const cardTintStyle =
                     asset.category === 'character'
                       ? characterCardStyleMap.get(getCharacterBaseName(asset.name))
@@ -2055,10 +2166,59 @@ export function AssetsPage({
                     <div
                       key={asset.id}
                       style={cardTintStyle}
-                      className="card-surface flex flex-col overflow-hidden"
+                      onDragOver={(e) => {
+                        if (!isCanvasNodeDragEvent(e)) return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        e.dataTransfer.dropEffect = 'copy'
+                        setCanvasGridDropOver(false)
+                        if (canvasDropTargetId !== asset.id) setCanvasDropTargetId(asset.id)
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          if (canvasDropTargetId === asset.id) setCanvasDropTargetId(null)
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (!isCanvasNodeDragEvent(e)) return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setCanvasDropTargetId(null)
+                        setCanvasGridDropOver(false)
+                        const payload = readCanvasNodeDragPayload(e)
+                        if (payload && payload.kind === 'image') {
+                          handleCanvasDropReplaceAsset(asset, payload)
+                        }
+                      }}
+                      className={`card-surface relative flex flex-col overflow-hidden transition ${
+                        isCanvasDropHere ? 'ring-2 ring-[var(--accent)] scale-[1.01]' : ''
+                      }`}
                     >
+                      {isCanvasDropHere && (
+                        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[var(--accent)]/15 backdrop-blur-[1px]">
+                          <span className="rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white shadow-lg">
+                            松手无损替换「{asset.name.slice(0, 14)}」原图
+                          </span>
+                        </div>
+                      )}
                       <div className="flex gap-3.5 p-4">
                         <div
+                          draggable={Boolean(asset.image_url)}
+                          onDragStart={(e) => {
+                            if (!asset.image_url) return
+                            startAssetDrag(e, {
+                              kind: 'image',
+                              assetId: asset.id,
+                              projectId,
+                              category: asset.category,
+                              name: asset.name,
+                              mediaUrl: asset.image_url,
+                              hasVoice: Boolean(asset.voice_config?.sample_audio_url),
+                              voiceName: asset.voice_config?.name,
+                              sampleAudioUrl: asset.voice_config?.sample_audio_url,
+                            })
+                          }}
+                          onDragEnd={endAssetDrag}
                           onClick={() => {
                             if (asset.image_url) {
                               setLightbox({ src: asset.image_url, title: asset.name })
@@ -2070,7 +2230,11 @@ export function AssetsPage({
                             asset.image_url ? 'cursor-zoom-in' : 'cursor-pointer'
                           }`}
                           style={{ backgroundColor: 'var(--bg-media)' }}
-                          title={asset.image_url ? '点击放大查看原图' : '进入详情生图'}
+                          title={
+                            asset.image_url
+                              ? '点击放大查看原图；可直接拖拽到右侧画布（无损原图）'
+                              : '进入详情生图'
+                          }
                         >
                           {asset.image_url ? (
                             <>
@@ -2290,7 +2454,48 @@ export function AssetsPage({
                             {variants.map((v) => (
                               <div
                                 key={v.id}
-                                className="row-item flex items-center justify-between px-2 py-1.5"
+                                draggable={Boolean(v.image_url)}
+                                onDragStart={(e) => {
+                                  if (!v.image_url) return
+                                  e.stopPropagation()
+                                  startAssetDrag(e, {
+                                    kind: 'image',
+                                    assetId: v.id,
+                                    projectId,
+                                    category: v.category,
+                                    name: v.name,
+                                    mediaUrl: v.image_url,
+                                    hasVoice: Boolean(v.voice_config?.sample_audio_url),
+                                    voiceName: v.voice_config?.name,
+                                    sampleAudioUrl: v.voice_config?.sample_audio_url,
+                                  })
+                                }}
+                                onDragEnd={endAssetDrag}
+                                onDragOver={(e) => {
+                                  if (!isCanvasNodeDragEvent(e)) return
+                                  e.preventDefault()
+                                  e.stopPropagation()
+                                  e.dataTransfer.dropEffect = 'copy'
+                                  setCanvasDropTargetId(v.id)
+                                }}
+                                onDragLeave={(e) => {
+                                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                    if (canvasDropTargetId === v.id) setCanvasDropTargetId(null)
+                                  }
+                                }}
+                                onDrop={(e) => {
+                                  if (!isCanvasNodeDragEvent(e)) return
+                                  e.preventDefault()
+                                  e.stopPropagation()
+                                  setCanvasDropTargetId(null)
+                                  const payload = readCanvasNodeDragPayload(e)
+                                  if (payload && payload.kind === 'image') {
+                                    handleCanvasDropReplaceAsset(v, payload)
+                                  }
+                                }}
+                                className={`row-item flex items-center justify-between px-2 py-1.5 transition ${
+                                  canvasDropTargetId === v.id ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]' : ''
+                                }`}
                               >
                                 <div className="flex items-center gap-2 min-w-0 flex-1">
                                   <button
@@ -3634,65 +3839,141 @@ export function AssetsPage({
         setProject(p)
       }}
       topRight={
-        !selectedAsset && (
-          <div className="flex items-center gap-2">
-            <button
-              onClick={async () => {
-                if (projectId) {
-                  api.listDeletedAssets(projectId).then(setDeletedAssets).catch(() => {})
-                }
-                setShowTrashModal(true)
-              }}
-              className="studio-btn text-xs"
-              title="查看误删资产并一键找回"
-            >
-              <RotateCcw className="h-3.5 w-3.5 text-[var(--accent)]" /> 回收站
-              {deletedAssets.length > 0 && (
-                <span className="ml-0.5 rounded-full bg-[var(--accent)] px-1.5 py-0.2 text-[10px] font-semibold text-white">
-                  {deletedAssets.length}
-                </span>
-              )}
-            </button>
-            <button
-              onClick={() => {
-                setExcelExportResult(null)
-                setExcelImportResult(null)
-                setShowExcelModal(true)
-              }}
-              className="studio-btn text-xs"
-              title="按资产审核总表格式原图无损导出 / 导入 .xlsx"
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" /> 导出 / 导入表格
-            </button>
-            <button
-              onClick={handleDownloadZip}
-              disabled={zipExportPhase !== 'idle'}
-              className="studio-btn text-xs disabled:opacity-60"
-              title="选择保存位置，打包导出整套资产库压缩包"
-            >
-              {zipExportPhase !== 'idle' ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Download className="h-3.5 w-3.5" />
-              )}
-              {zipExportPhase === 'picking'
-                ? '选择位置中...'
-                : zipExportPhase === 'packing'
-                  ? '打包中...'
-                  : '打包下载'}
-            </button>
-            <button
-              onClick={openBatchModal}
-              disabled={batchEligibleAssets.length === 0}
-              className="studio-btn-primary text-xs"
-            >
-              <Sparkles className="h-3.5 w-3.5" /> 批量生图 ({pendingCount})
-            </button>
-          </div>
-        )
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setShowSplitCanvas((v) => !v)
+              setCanvasMaximized(false)
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+              showSplitCanvas
+                ? 'bg-[var(--accent)] text-white shadow-sm'
+                : 'studio-btn'
+            }`}
+            title="开启/关闭右侧本项目专属分屏画布（支持双向无损原图拖拽）"
+          >
+            <LayoutGrid className="h-3.5 w-3.5" /> {showSplitCanvas ? '关闭画布' : '画布'}
+          </button>
+          {!selectedAsset && (
+            <>
+              <button
+                onClick={async () => {
+                  if (projectId) {
+                    api.listDeletedAssets(projectId).then(setDeletedAssets).catch(() => {})
+                  }
+                  setShowTrashModal(true)
+                }}
+                className="studio-btn text-xs"
+                title="查看误删资产并一键找回"
+              >
+                <RotateCcw className="h-3.5 w-3.5 text-[var(--accent)]" /> 回收站
+                {deletedAssets.length > 0 && (
+                  <span className="ml-0.5 rounded-full bg-[var(--accent)] px-1.5 py-0.2 text-[10px] font-semibold text-white">
+                    {deletedAssets.length}
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => {
+                  setExcelExportResult(null)
+                  setExcelImportResult(null)
+                  setShowExcelModal(true)
+                }}
+                className="studio-btn text-xs"
+                title="按资产审核总表格式原图无损导出 / 导入 .xlsx"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" /> 导出 / 导入表格
+              </button>
+              <button
+                onClick={handleDownloadZip}
+                disabled={zipExportPhase !== 'idle'}
+                className="studio-btn text-xs disabled:opacity-60"
+                title="选择保存位置，打包导出整套资产库压缩包"
+              >
+                {zipExportPhase !== 'idle' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {zipExportPhase === 'picking'
+                  ? '选择位置中...'
+                  : zipExportPhase === 'packing'
+                    ? '打包中...'
+                    : '打包下载'}
+              </button>
+              <button
+                onClick={openBatchModal}
+                disabled={batchEligibleAssets.length === 0}
+                className="studio-btn-primary text-xs"
+              >
+                <Sparkles className="h-3.5 w-3.5" /> 批量生图 ({pendingCount})
+              </button>
+            </>
+          )}
+        </div>
       }
     >
-      {innerContent}
+      <div ref={splitContainerRef} className="flex h-full w-full overflow-hidden">
+        {(!showSplitCanvas || !canvasMaximized) && (
+          <div
+            style={showSplitCanvas ? { width: `${splitLeftPct}%` } : undefined}
+            className={`${showSplitCanvas ? 'shrink-0' : 'flex-1'} flex h-full min-w-0 flex-col overflow-hidden`}
+          >
+            {innerContent}
+          </div>
+        )}
+        {showSplitCanvas && !canvasMaximized && (
+          <div
+            onPointerDown={startSplitResize}
+            title="拖动调整左右分屏宽度"
+            className="w-1.5 shrink-0 cursor-col-resize bg-[var(--hairline)] hover:bg-[var(--accent)] transition"
+          />
+        )}
+        {showSplitCanvas && projectId && (
+          <div className="flex-1 min-w-0 h-full overflow-hidden">
+            <InfiniteCanvasStudio
+              scope="project"
+              projectId={projectId}
+              projectAssets={assets}
+              isSplit={true}
+              isMaximized={canvasMaximized}
+              onToggleMaximize={() => setCanvasMaximized((v) => !v)}
+              onClose={() => {
+                setShowSplitCanvas(false)
+                setCanvasMaximized(false)
+              }}
+              onRequestImportToLeft={(node: CanvasNode) => {
+                if (!node.mediaUrl) return
+                setPendingCanvasImport({
+                  mediaUrl: node.mediaUrl,
+                  mediaPath: node.mediaPath,
+                  name: node.title,
+                  prompt: node.prompt,
+                })
+              }}
+            />
+          </div>
+        )}
+      </div>
+
+      {projectId && pendingCanvasImport && (
+        <CanvasImportToAssetModal
+          open={true}
+          onClose={() => setPendingCanvasImport(null)}
+          projectId={projectId}
+          mediaUrl={pendingCanvasImport.mediaUrl}
+          mediaPath={pendingCanvasImport.mediaPath}
+          defaultName={pendingCanvasImport.name}
+          defaultCategory={tab}
+          defaultPrompt={pendingCanvasImport.prompt}
+          existingAssets={assets}
+          onImported={async () => {
+            await loadData()
+          }}
+          onNotify={notify}
+        />
+      )}
     </AppLayout>
   )
 }

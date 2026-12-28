@@ -8,6 +8,7 @@ import {
   Film,
   Home,
   Layers,
+  LayoutGrid,
   Moon,
   Sun,
 } from 'lucide-react'
@@ -123,6 +124,16 @@ export function AppLayout({
                 <Home className="h-3.5 w-3.5" /> 短剧工坊
               </Link>
               <Link
+                to="/canvas"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1 text-xs font-medium whitespace-nowrap transition ${
+                  pathname === '/canvas'
+                    ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" /> 无限画布
+              </Link>
+              <Link
                 to="/providers"
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1 text-xs font-medium whitespace-nowrap transition ${
                   pathname === '/providers'
@@ -139,14 +150,24 @@ export function AppLayout({
         {/* Right: Model API shortcut (in project) + Task Queue + Day/Night Toggle */}
         <div className="flex items-center gap-2 shrink-0">
           {inProject && (
-            <Link
-              to="/providers"
-              className="studio-btn px-2.5 py-1 text-xs"
-              title="配置大模型、生图与视频 API"
-            >
-              <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
-              <span className="hidden sm:inline">模型与 API</span>
-            </Link>
+            <>
+              <Link
+                to="/canvas"
+                className="studio-btn px-2.5 py-1 text-xs"
+                title="打开独立无限画布（跨项目自由生图/生视频/改图）"
+              >
+                <LayoutGrid className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span className="hidden lg:inline">独立画布</span>
+              </Link>
+              <Link
+                to="/providers"
+                className="studio-btn px-2.5 py-1 text-xs"
+                title="配置大模型、生图与视频 API"
+              >
+                <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span className="hidden sm:inline">模型与 API</span>
+              </Link>
+            </>
           )}
 
           <button

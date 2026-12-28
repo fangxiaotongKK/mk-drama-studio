@@ -2,6 +2,7 @@ import {
   ArrowUpRight,
   Check,
   Circle,
+  Copy,
   Crop,
   Download,
   Eraser,
@@ -14,7 +15,9 @@ import {
   PanelRightOpen,
   Pencil,
   Pipette,
+  Plus,
   Redo2,
+  RefreshCw,
   ScanFace,
   Sparkles,
   Square,
@@ -22,6 +25,7 @@ import {
   Trash2,
   Undo2,
   Upload,
+  Users,
   X,
 } from 'lucide-react'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -89,7 +93,7 @@ interface Point {
 
 interface EditorShape {
   id: string
-  type: 'pen' | 'arrow' | 'rect' | 'circle' | 'fillRect'
+  type: 'pen' | 'arrow' | 'rect' | 'circle' | 'fillRect' | 'nameTag'
   color: string
   strokeWidth: number // relative to 1000px width
   points?: Point[]
@@ -98,7 +102,192 @@ interface EditorShape {
   x2?: number
   y2?: number
   isAutoHeadMask?: boolean
+  isAutoNameTag?: boolean
+  text?: string
+  matchInfo?: string
   tag?: string
+}
+
+const NAME_TAG_COLORS = [
+  '#E85D4C',
+  '#F0A202',
+  '#2E86AB',
+  '#28A745',
+  '#9B5DE5',
+  '#F15BB5',
+  '#00BBF9',
+  '#FF6B35',
+  '#118AB2',
+  '#C9A227',
+  '#6D597A',
+  '#3D5A80',
+]
+
+const TAG_FONT_STACK = '"Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", sans-serif'
+
+function contrastTextColor(bgHex: string): string {
+  const h = (bgHex || '').replace('#', '')
+  if (h.length !== 6) return '#FFFFFF'
+  const r = parseInt(h.slice(0, 2), 16)
+  const g = parseInt(h.slice(2, 4), 16)
+  const b = parseInt(h.slice(4, 6), 16)
+  const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255
+  return lum > 0.62 ? '#1A1A1A' : '#FFFFFF'
+}
+
+function cleanCharDisplayName(rawName: string): string {
+  const m = (rawName || '').match(/^(?:人物|角色|群像)[_\-·\s]+([^_\-·\s]+)/)
+  if (m && m[1]) return m[1]
+  return (rawName || '').split(/[·_\s]/)[0] || rawName
+}
+
+function isGroupCharAsset(rawName: string): boolean {
+  const s = (rawName || '').trim()
+  return (
+    s.startsWith('群像') ||
+    /保镖|群像|黑衣人|随从|侍者|保安|路人|群演|打手|士兵/.test(s)
+  )
+}
+
+let _editorTagMeasureCtx: CanvasRenderingContext2D | null = null
+function measureNameTagTextPx(text: string, fontSizePx: number): number {
+  const safe = text || '人'
+  try {
+    if (!_editorTagMeasureCtx) {
+      const c = document.createElement('canvas')
+      _editorTagMeasureCtx = c.getContext('2d')
+    }
+    if (_editorTagMeasureCtx) {
+      _editorTagMeasureCtx.font = `700 ${fontSizePx}px ${TAG_FONT_STACK}`
+      return Math.max(fontSizePx * 0.7, _editorTagMeasureCtx.measureText(safe).width)
+    }
+  } catch {
+    // fallback
+  }
+  const isCjk = /[\u4e00-\u9fff]/.test(safe)
+  return Math.max(fontSizePx, safe.length * fontSizePx * (isCjk ? 0.96 : 0.62))
+}
+
+function computeTightNameTagNorm(
+  text: string,
+  boxHeightNorm: number,
+  imgW: number,
+  imgH: number,
+): { w: number; h: number } {
+  const bhPx = Math.max(14, boxHeightNorm * imgH)
+  const fontPx = Math.max(10, bhPx * 0.84)
+  const padX = Math.max(3, Math.round(fontPx * 0.18))
+  const textW = measureNameTagTextPx(text.trim() || '人', fontPx)
+  const bwPx = Math.min(imgW * 0.65, Math.max(bhPx * 0.9, textW + padX * 2))
+  return {
+    w: bwPx / Math.max(1, imgW),
+    h: bhPx / Math.max(1, imgH),
+  }
+}
+
+function suggestNameTagShape(
+  box: { x: number; y: number; w: number; h: number },
+  text: string,
+  imgW: number,
+  imgH: number,
+  color: string,
+  matchInfo?: string,
+  faceBox?: { x: number; y: number; w: number; h: number; hairCenterX?: number; hairTopY?: number } | null,
+): EditorShape {
+  const x1 = box.x * imgW
+  const y1 = box.y * imgH
+  const bw = Math.max(1, box.w * imgW)
+  const bh = Math.max(1, box.h * imgH)
+  const fontH = Math.max(14, Math.round(imgH * 0.017))
+  const padX = Math.max(3, Math.round(fontH * 0.18))
+  const padY = Math.max(2, Math.round(fontH * 0.1))
+  const textW = measureNameTagTextPx(text, fontH)
+  const lw = Math.min(textW + padX * 2, imgW * 0.38)
+  const lh = Math.min(fontH + padY * 2, imgH * 0.1)
+  const gap = Math.max(4, Math.round(imgH * 0.005))
+
+  const headCenterPx =
+    faceBox && typeof faceBox.hairCenterX === 'number'
+      ? faceBox.hairCenterX * imgW
+      : faceBox
+        ? (faceBox.x + faceBox.w * 0.5) * imgW
+        : x1 + bw / 2
+  const headTopPx =
+    faceBox && typeof faceBox.hairTopY === 'number'
+      ? Math.min(y1, faceBox.hairTopY * imgH)
+      : faceBox
+        ? Math.min(y1, (faceBox.y - faceBox.h * 0.25) * imgH)
+        : y1
+
+  let lx = headCenterPx - lw / 2
+  let ly = headTopPx - lh - gap
+  if (ly < gap) {
+    const chestY = y1 + bh * 0.62
+    ly = chestY + lh <= imgH - gap ? chestY : gap
+  }
+  lx = Math.min(Math.max(gap, lx), Math.max(gap, imgW - lw - gap))
+  ly = Math.min(Math.max(gap, ly), Math.max(gap, imgH - lh - gap))
+
+  const nx = lx / imgW
+  const ny = ly / imgH
+  const nw = lw / imgW
+  const nh = lh / imgH
+  return {
+    id: uid(),
+    type: 'nameTag',
+    color,
+    strokeWidth: 2,
+    x1: nx,
+    y1: ny,
+    x2: nx + nw,
+    y2: ny + nh,
+    text,
+    matchInfo,
+    isAutoNameTag: true,
+  }
+}
+
+function resolveNameTagOverlaps(items: EditorShape[]): EditorShape[] {
+  if (items.length <= 1) return items
+  const boxes = items.map((s) => ({ shape: { ...s }, ...normalizeBox(s) }))
+  const padX = 0.004
+  const padY = 0.004
+  const order = boxes.map((_, i) => i).sort((a, b) => boxes[a].y - boxes[b].y || boxes[a].x - boxes[b].x)
+  for (let pass = 0; pass < 14; pass++) {
+    let moved = false
+    for (let oi = 0; oi < order.length; oi++) {
+      for (let oj = oi + 1; oj < order.length; oj++) {
+        const a = boxes[order[oi]]
+        const b = boxes[order[oj]]
+        const ox = Math.min(a.x + a.w + padX, b.x + b.w + padX) - Math.max(a.x, b.x)
+        const oy = Math.min(a.y + a.h + padY, b.y + b.h + padY) - Math.max(a.y, b.y)
+        if (ox > 0 && oy > 0) {
+          const liftY = a.y - oy
+          if (liftY >= 0.006) {
+            a.y = liftY
+          } else {
+            const shift = Math.min(ox * 0.55, 0.06)
+            if (a.x <= b.x) {
+              a.x = Math.max(0.006, a.x - shift)
+              b.x = Math.min(1 - b.w - 0.006, b.x + shift)
+            } else {
+              b.x = Math.max(0.006, b.x - shift)
+              a.x = Math.min(1 - a.w - 0.006, a.x + shift)
+            }
+          }
+          moved = true
+        }
+      }
+    }
+    if (!moved) break
+  }
+  return boxes.map((it) => ({
+    ...it.shape,
+    x1: it.x,
+    y1: it.y,
+    x2: it.x + it.w,
+    y2: it.y + it.h,
+  }))
 }
 
 interface Props {
@@ -200,6 +389,44 @@ function renderShapeToCtx(
     } else {
       ctx.stroke()
     }
+  } else if (shape.type === 'nameTag') {
+    const b = normalizeBox(shape)
+    const bx = b.x * w
+    const by = b.y * h
+    const bw = Math.max(12, b.w * w)
+    const bh = Math.max(10, b.h * h)
+    const radius = Math.max(3, Math.min(10, bh * 0.2))
+    const labelText = (shape.text || '').trim() || '人物'
+
+    ctx.save()
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.28)'
+    ctx.shadowBlur = Math.max(2, bh * 0.14)
+    ctx.shadowOffsetY = Math.max(1, bh * 0.04)
+    ctx.fillStyle = shape.color
+    ctx.beginPath()
+    ctx.roundRect(bx, by, bw, bh, radius)
+    ctx.fill()
+    ctx.restore()
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)'
+    ctx.lineWidth = Math.max(1.2, bh * 0.055)
+    ctx.beginPath()
+    ctx.roundRect(bx, by, bw, bh, radius)
+    ctx.stroke()
+
+    const padX = Math.max(3, bh * 0.16)
+    const maxTextW = Math.max(6, bw - padX * 2)
+    let fontPx = Math.max(9, bh * 0.78)
+    ctx.font = `700 ${fontPx}px ${TAG_FONT_STACK}`
+    const measured = ctx.measureText(labelText).width
+    if (measured > maxTextW && measured > 0) {
+      fontPx = Math.max(8, fontPx * (maxTextW / measured))
+      ctx.font = `700 ${fontPx}px ${TAG_FONT_STACK}`
+    }
+    ctx.fillStyle = contrastTextColor(shape.color)
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(labelText, bx + bw / 2, by + bh / 2 + fontPx * 0.04)
   } else if (shape.type === 'fillRect') {
     const b = normalizeBox(shape)
     ctx.fillRect(b.x * w, b.y * h, b.w * w, b.h * h)
@@ -291,17 +518,24 @@ export function AssetImageEditorModal({
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [showGuides, setShowGuides] = useState<boolean>(true)
   const [detecting, setDetecting] = useState<boolean>(false)
+  const [labelingPersons, setLabelingPersons] = useState<boolean>(false)
+  const [tagGlobalScale, setTagGlobalScale] = useState<number>(1)
+  const [editingTagId, setEditingTagId] = useState<string | null>(null)
   const [saving, setSaving] = useState<boolean>(false)
+  const [copyingImg, setCopyingImg] = useState<boolean>(false)
   const [statusMsg, setStatusMsg] = useState<string>('')
   const [imgLoaded, setImgLoaded] = useState<boolean>(false)
   const [displaySize, setDisplaySize] = useState<{ w: number; h: number }>({ w: 960, h: 540 })
 
   const hasCrop = isCroppedRect(appliedCrop)
   const hasEdits = shapes.length > 0 || hasCrop
+  const nameTagShapes = useMemo(() => shapes.filter((s) => s.type === 'nameTag'), [shapes])
+  const selectedShape = useMemo(() => shapes.find((s) => s.id === selectedId) || null, [shapes, selectedId])
 
-  // AI Redraw / Regenerate panel state
+  // Right sidebar panel state: supports switching between AI Redraw and Person Labeling
   const canAiRedraw = Boolean(projectId && asset && imageCatalog.length > 0)
   const [showAiPanel, setShowAiPanel] = useState<boolean>(true)
+  const [rightPanelMode, setRightPanelMode] = useState<'ai' | 'label'>('ai')
   const [useCanvasRef, setUseCanvasRef] = useState<boolean>(true)
   const [aiPrompt, setAiPrompt] = useState<string>('')
   const [aiModelKey, setAiModelKey] = useState<string>(defaultModelKey)
@@ -342,6 +576,24 @@ export function AssetImageEditorModal({
     const seen = new Set(base.map((a) => a.id))
     return [...base, ...localRefAssets.filter((a) => !seen.has(a.id))]
   }, [assets, localRefAssets])
+
+  // Character quick-fill names (prioritizing characters in same episode(s) as current asset)
+  const quickCharNames = useMemo(() => {
+    const charAssets = assets.filter((a) => a.category === 'character')
+    const curEps = new Set(asset?.episode_tags || [])
+    const names: string[] = []
+    const add = (raw: string) => {
+      const clean = cleanCharDisplayName(raw.trim())
+      if (clean && !names.includes(clean)) names.push(clean)
+    }
+    if (curEps.size > 0) {
+      for (const c of charAssets) {
+        if (c.episode_tags?.some((ep) => curEps.has(ep))) add(c.name)
+      }
+    }
+    for (const c of charAssets) add(c.name)
+    return names
+  }, [assets, asset?.episode_tags])
 
   // Live drag state (kept in ref for 60fps pointer updates)
   const dragRef = useRef<{
@@ -430,6 +682,8 @@ export function AssetImageEditorModal({
     setHistory([{ crop: FULL_CROP, shapes: [] }])
     setHistoryIdx(0)
     setSelectedId(null)
+    setEditingTagId(null)
+    setTagGlobalScale(1)
     setStatusMsg('')
     setImgLoaded(false)
     setShowGuides(true)
@@ -442,6 +696,7 @@ export function AssetImageEditorModal({
     setUseCanvasRef(true)
     setAiPrompt('')
     setLocalRefAssets([])
+    setRightPanelMode(canAiRedraw ? 'ai' : 'label')
     const initialKey = resolvePreferredCatalogKey(
       defs.imageCatalog,
       getLastImageModelKey(),
@@ -567,6 +822,217 @@ export function AssetImageEditorModal({
     }
   }, [shapes, appliedCrop, commitShapes, onNotify])
 
+  // Two-stage offline Person Detection + Character Asset Matching right inside the editor
+  const handleAutoLabelPersons = useCallback(async () => {
+    const img = imgRef.current
+    if (!img || labelingPersons) return
+    setLabelingPersons(true)
+    setRightPanelMode('label')
+    setShowAiPanel(true)
+    setStatusMsg('步骤 1/2：正在高精度识别画布中的前景人物数量与位置…')
+    try {
+      const natW = img.naturalWidth || img.width
+      const natH = img.naturalHeight || img.height
+      const sx = Math.round(appliedCrop.x * natW)
+      const sy = Math.round(appliedCrop.y * natH)
+      const sw = Math.max(1, Math.round(appliedCrop.w * natW))
+      const sh = Math.max(1, Math.round(appliedCrop.h * natH))
+      const off = document.createElement('canvas')
+      off.width = sw
+      off.height = sh
+      const octx = off.getContext('2d')
+      if (!octx) throw new Error('Canvas 初始化失败')
+      octx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh)
+      // Include existing manual non-nameTag drawings/masks so user edits (e.g. whiteouts) are respected
+      for (const s of shapes) {
+        if (s.type !== 'nameTag') renderShapeToCtx(octx, s, sw, sh)
+      }
+      const dataUrl = off.toDataURL('image/png')
+
+      const engine = await ensureVisionEngine()
+      const detRes = await engine.detectPersonsLocal(dataUrl, 0.26, { multiScale: true })
+      let finalDets = detRes.detections || []
+      let matches: Array<{
+        name?: string | null
+        score?: number
+        method?: string
+        faceBox?: { x: number; y: number; w: number; h: number; hairCenterX?: number; hairTopY?: number } | null
+      }> = []
+
+      // Strictly scope to current episode's character assets when episode_tags exist (fallback to all project characters)
+      const allCharAssets = assets.filter((a) => a.category === 'character' && Boolean(a.image_url))
+      const curEps = new Set(asset?.episode_tags || [])
+      const epChars =
+        curEps.size > 0
+          ? allCharAssets.filter((c) => c.episode_tags?.some((ep) => curEps.has(ep)))
+          : []
+      const poolAssets = epChars.length > 0 ? epChars : allCharAssets
+      const seenUrls = new Set<string>()
+      const refs: Array<{ name: string; imageUrl: string; isGroup: boolean; inShotPrompt: boolean }> = []
+      for (const c of poolAssets) {
+        if (!c.image_url || seenUrls.has(c.image_url)) continue
+        const clean = cleanCharDisplayName(c.name)
+        if (!clean) continue
+        seenUrls.add(c.image_url)
+        refs.push({
+          name: clean,
+          imageUrl: c.image_url,
+          isGroup: isGroupCharAsset(c.name),
+          inShotPrompt: false,
+        })
+      }
+
+      if (finalDets.length > 0 && refs.length > 0) {
+        const uniqueNames = Array.from(new Set(refs.map((r) => r.name)))
+        setStatusMsg(
+          `步骤 2/2：检出 ${finalDets.length} 人，正在比对${epChars.length > 0 ? '本集' : '项目'} ${uniqueNames.length} 位资产人物（${uniqueNames.slice(0, 6).join('、')}${uniqueNames.length > 6 ? '等' : ''}）…`,
+        )
+        try {
+          const matchRes = await engine.matchCharactersLocal({
+            imageDataUrl: dataUrl,
+            detections: finalDets,
+            references: refs,
+          })
+          if (matchRes?.ok) {
+            if (Array.isArray(matchRes.detections) && matchRes.detections.length > 0) {
+              finalDets = matchRes.detections
+            }
+            matches = matchRes.matches || []
+          }
+        } catch (err) {
+          console.warn('Editor face match fallback:', err)
+        }
+      }
+
+      if (finalDets.length === 0) {
+        setStatusMsg('未检出清晰人物，可点击右侧「+ 补加标签」手动添加人物名字标签')
+        onNotify?.('未检出清晰人物，可手动点击「+ 补加标签」添加', 'info')
+        return
+      }
+
+      const nameColorMap = new Map<string, string>()
+      let colorCursor = 0
+      const rawTags: EditorShape[] = finalDets.map((box, idx) => {
+        const m = matches[idx]
+        const name = m?.name || `人物${idx + 1}`
+        const info = m?.name
+          ? `${m.method === 'face' ? '人脸+穿搭' : '穿搭匹配'} ${Math.round((m.score || 0) * 100)}%`
+          : '待命名'
+        let tagColor = nameColorMap.get(name)
+        if (!tagColor) {
+          tagColor = NAME_TAG_COLORS[colorCursor % NAME_TAG_COLORS.length]
+          colorCursor += 1
+          if (m?.name) nameColorMap.set(name, tagColor)
+        }
+        return suggestNameTagShape(box, name, sw, sh, tagColor, info, m?.faceBox || null)
+      })
+      const placedTags = resolveNameTagOverlaps(rawTags)
+
+      // Replace previous auto nameTags while keeping manual drawings/masks intact
+      const nonAutoTags = shapes.filter((s) => !s.isAutoNameTag)
+      const merged = [...nonAutoTags, ...placedTags]
+      commitShapes(merged)
+      setSelectedId(placedTags[0]?.id || null)
+      setEditingTagId(null)
+      setTagGlobalScale(1)
+      const matchedCnt = matches.filter((m) => Boolean(m?.name)).length
+      setStatusMsg(
+        `识别完成：共标出 ${placedTags.length} 人（命中 ${matchedCnt} 人；可拖动、缩放、双击改名或按 Delete 删除）`,
+      )
+      onNotify?.(`已识别并标出 ${placedTags.length} 位人物`, 'success')
+    } catch (e: any) {
+      const errMsg = e?.message || '人物识别标人失败'
+      setStatusMsg(errMsg)
+      onNotify?.(errMsg, 'error')
+    } finally {
+      setLabelingPersons(false)
+    }
+  }, [labelingPersons, appliedCrop, shapes, assets, asset?.episode_tags, commitShapes, onNotify])
+
+  const getEffectiveCanvasDims = useCallback(() => {
+    const img = imgRef.current
+    if (!img) return { w: 720, h: 1280 }
+    return {
+      w: Math.max(1, Math.round((img.naturalWidth || img.width) * appliedCrop.w)),
+      h: Math.max(1, Math.round((img.naturalHeight || img.height) * appliedCrop.h)),
+    }
+  }, [appliedCrop])
+
+  const handleRenameNameTag = useCallback(
+    (tagId: string, nextText: string) => {
+      const { w: effW, h: effH } = getEffectiveCanvasDims()
+      const updated = shapes.map((s) => {
+        if (s.id !== tagId || s.type !== 'nameTag') return s
+        const b = normalizeBox(s)
+        const tight = computeTightNameTagNorm(nextText, b.h, effW, effH)
+        const cx = b.x + b.w / 2
+        const nx = Math.max(0.005, Math.min(1 - tight.w - 0.005, cx - tight.w / 2))
+        return {
+          ...s,
+          text: nextText,
+          x1: nx,
+          y1: b.y,
+          x2: nx + tight.w,
+          y2: b.y + tight.h,
+        }
+      })
+      commitShapes(updated)
+    },
+    [shapes, commitShapes, getEffectiveCanvasDims],
+  )
+
+  const handleAddManualNameTag = useCallback(() => {
+    const { w: effW, h: effH } = getEffectiveCanvasDims()
+    const idx = nameTagShapes.length
+    const defaultName = quickCharNames.find((n) => !nameTagShapes.some((t) => t.text === n)) || `人物${idx + 1}`
+    const col = NAME_TAG_COLORS[idx % NAME_TAG_COLORS.length]
+    const fontH = Math.max(14, Math.round(effH * 0.017))
+    const lhNorm = Math.min((fontH + Math.max(4, Math.round(fontH * 0.2))) / effH, 0.1)
+    const tight = computeTightNameTagNorm(defaultName, lhNorm, effW, effH)
+    const cx = 0.5
+    const cy = Math.min(0.82, 0.22 + (idx % 6) * 0.08)
+    const nx = Math.max(0.02, Math.min(1 - tight.w - 0.02, cx - tight.w / 2))
+    const ny = Math.max(0.02, Math.min(1 - tight.h - 0.02, cy - tight.h / 2))
+    const tagShape: EditorShape = {
+      id: uid(),
+      type: 'nameTag',
+      color: col,
+      strokeWidth: 2,
+      x1: nx,
+      y1: ny,
+      x2: nx + tight.w,
+      y2: ny + tight.h,
+      text: defaultName,
+      matchInfo: '手动添加',
+      isAutoNameTag: false,
+    }
+    commitShapes([...shapes, tagShape])
+    setSelectedId(tagShape.id)
+    setRightPanelMode('label')
+    setShowAiPanel(true)
+    setStatusMsg(`已添加人物标签「${defaultName}」，可拖动到对应人物头顶或双击改名`)
+  }, [nameTagShapes, quickCharNames, shapes, commitShapes, getEffectiveCanvasDims])
+
+  const handleScaleAllNameTags = useCallback(
+    (nextScale: number) => {
+      const ratio = nextScale / Math.max(0.1, tagGlobalScale)
+      setTagGlobalScale(nextScale)
+      const updated = shapes.map((s) => {
+        if (s.type !== 'nameTag') return s
+        const b = normalizeBox(s)
+        const cx = b.x + b.w / 2
+        const cy = b.y + b.h / 2
+        const nw = Math.min(0.65, Math.max(0.025, b.w * ratio))
+        const nh = Math.min(0.22, Math.max(0.014, b.h * ratio))
+        const nx = Math.max(0.004, Math.min(1 - nw - 0.004, cx - nw / 2))
+        const ny = Math.max(0.004, Math.min(1 - nh - 0.004, cy - nh / 2))
+        return { ...s, x1: nx, y1: ny, x2: nx + nw, y2: ny + nh }
+      })
+      commitShapes(updated)
+    },
+    [tagGlobalScale, shapes, commitShapes],
+  )
+
   const handleApplyCrop = useCallback(() => {
     if (!pendingCrop) return
     if (pendingCrop.w < 0.02 || pendingCrop.h < 0.02) {
@@ -686,7 +1152,7 @@ export function AssetImageEditorModal({
           { kind: 'p2', x: (shape.x2 ?? 0) * w, y: (shape.y2 ?? 0) * h },
         ]
       }
-      if (shape.type === 'rect' || shape.type === 'circle' || shape.type === 'fillRect') {
+      if (shape.type === 'rect' || shape.type === 'circle' || shape.type === 'fillRect' || shape.type === 'nameTag') {
         const b = normalizeBox(shape)
         const x1 = b.x * w
         const y1 = b.y * h
@@ -904,7 +1370,7 @@ export function AssetImageEditorModal({
 
     for (let i = shapes.length - 1; i >= 0; i--) {
       const s = shapes[i]
-      if (s.type === 'fillRect') {
+      if (s.type === 'fillRect' || s.type === 'nameTag') {
         const b = normalizeBox(s)
         if (px >= b.x * w - 4 && px <= (b.x + b.w) * w + 4 && py >= b.y * h - 4 && py <= (b.y + b.h) * h + 4) {
           return s
@@ -1306,12 +1772,22 @@ export function AssetImageEditorModal({
               })),
             }
           }
+          const ox1 = orig.x1 ?? 0
+          const oy1 = orig.y1 ?? 0
+          const ox2 = orig.x2 ?? 0
+          const oy2 = orig.y2 ?? 0
+          const minX = Math.min(ox1, ox2)
+          const maxX = Math.max(ox1, ox2)
+          const minY = Math.min(oy1, oy2)
+          const maxY = Math.max(oy1, oy2)
+          const clampedDx = Math.max(-minX, Math.min(1 - maxX, dx))
+          const clampedDy = Math.max(-minY, Math.min(1 - maxY, dy))
           return {
             ...orig,
-            x1: Math.max(0, Math.min(1, (orig.x1 ?? 0) + dx)),
-            y1: Math.max(0, Math.min(1, (orig.y1 ?? 0) + dy)),
-            x2: Math.max(0, Math.min(1, (orig.x2 ?? 0) + dx)),
-            y2: Math.max(0, Math.min(1, (orig.y2 ?? 0) + dy)),
+            x1: ox1 + clampedDx,
+            y1: oy1 + clampedDy,
+            x2: ox2 + clampedDx,
+            y2: oy2 + clampedDy,
           }
         }),
       )
@@ -1402,8 +1878,15 @@ export function AssetImageEditorModal({
     setSaving(true)
     try {
       const blob = await exportLosslessBlob()
+      const hasNameTags = shapes.some((s) => s.type === 'nameTag')
       const hasAutoHead = shapes.some((s) => s.isAutoHeadMask)
-      const label = hasAutoHead ? '一键去小头' : hasCrop && shapes.length === 0 ? '裁切修图' : '编辑修图'
+      const label = hasNameTags
+        ? '标人站位'
+        : hasAutoHead
+          ? '一键去小头'
+          : hasCrop && shapes.length === 0
+            ? '裁切修图'
+            : '编辑修图'
       const file = new File([blob], `${assetName}_${label}.png`, { type: 'image/png' })
       await onSave(file, label)
       onClose()
@@ -1411,6 +1894,24 @@ export function AssetImageEditorModal({
       onNotify?.(e?.message || '保存失败', 'error')
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleCopyEditedImage = async () => {
+    if (!imgLoaded || copyingImg) return
+    setCopyingImg(true)
+    try {
+      const blob = await exportLosslessBlob()
+      if (navigator.clipboard && typeof ClipboardItem !== 'undefined') {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+        onNotify?.('已复制无损图片到剪贴板，可直接 Ctrl+V 粘贴到 Gemini 或聊天窗口', 'success')
+      } else {
+        throw new Error('当前浏览器不支持直接写入剪贴板图片，请点击「下载」保存')
+      }
+    } catch (e: any) {
+      onNotify?.(e?.message || '复制图片失败', 'error')
+    } finally {
+      setCopyingImg(false)
     }
   }
 
@@ -1580,8 +2081,8 @@ export function AssetImageEditorModal({
             <button
               type="button"
               onClick={handleAutoMaskSmallHeads}
-              disabled={!imgLoaded || detecting}
-              className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold text-white transition disabled:opacity-50"
+              disabled={!imgLoaded || detecting || labelingPersons}
+              className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold text-white transition disabled:opacity-50 cursor-pointer"
               style={{ backgroundColor: 'var(--accent)' }}
               title="自动识别全身正面与全身侧面的小人脸，用纯白矩形遮盖，保留左侧大特写与背面头"
             >
@@ -1592,8 +2093,28 @@ export function AssetImageEditorModal({
               )}
               {detecting ? '识别小脸中…' : '一键去小头'}
             </button>
+            <button
+              type="button"
+              onClick={handleAutoLabelPersons}
+              disabled={!imgLoaded || labelingPersons || detecting}
+              className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold text-white transition disabled:opacity-50 hover:brightness-110 cursor-pointer"
+              style={{ backgroundColor: '#059669' }}
+              title="纯本地离线识别画面人物并对比资产库自动打上姓名标签（支持拖动、缩放、双击改名）"
+            >
+              {labelingPersons ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Users className="h-3.5 w-3.5" />
+              )}
+              {labelingPersons ? '识别标人中…' : '识别标人'}
+              {nameTagShapes.length > 0 && !labelingPersons && (
+                <span className="rounded-full bg-white/25 px-1.5 py-0.2 text-[10px]">
+                  {nameTagShapes.length}
+                </span>
+              )}
+            </button>
             {isCharacter && (
-              <span className="hidden xl:inline text-[11px] text-[var(--text-muted)]">
+              <span className="hidden 2xl:inline text-[11px] text-[var(--text-muted)]">
                 自动保留左侧大脸特写与背面头部，仅遮盖全身正/侧小脸
               </span>
             )}
@@ -1645,6 +2166,16 @@ export function AssetImageEditorModal({
             </button>
             <button
               type="button"
+              onClick={handleCopyEditedImage}
+              disabled={!imgLoaded || copyingImg}
+              className="studio-btn px-2.5 py-1.5 text-xs"
+              title="复制当前编辑/标人后的无损 PNG 到剪贴板（可直接 Ctrl+V 粘贴）"
+            >
+              {copyingImg ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Copy className="h-3.5 w-3.5" />}
+              复制图
+            </button>
+            <button
+              type="button"
               onClick={handleDownloadEdited}
               disabled={!imgLoaded}
               className="studio-btn px-2.5 py-1.5 text-xs"
@@ -1661,25 +2192,30 @@ export function AssetImageEditorModal({
               {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
               保存为新版本
             </button>
-            {canAiRedraw && (
-              <button
-                type="button"
-                onClick={() => setShowAiPanel((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
-                  showAiPanel
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent)]/35'
-                    : 'studio-btn'
-                }`}
-                title={showAiPanel ? '收起 AI 重绘面板' : '展开 AI 重绘生图面板'}
-              >
-                {showAiPanel ? (
-                  <PanelRightClose className="h-3.5 w-3.5" />
-                ) : (
-                  <PanelRightOpen className="h-3.5 w-3.5" />
-                )}
-                AI 重绘
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (showAiPanel) {
+                  setShowAiPanel(false)
+                } else {
+                  setShowAiPanel(true)
+                  if (!canAiRedraw) setRightPanelMode('label')
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                showAiPanel
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent)]/35'
+                  : 'studio-btn'
+              }`}
+              title={showAiPanel ? '收起右侧工具面板' : '展开右侧 AI 重绘 / 人物标人面板'}
+            >
+              {showAiPanel ? (
+                <PanelRightClose className="h-3.5 w-3.5" />
+              ) : (
+                <PanelRightOpen className="h-3.5 w-3.5" />
+              )}
+              {rightPanelMode === 'label' ? '标人面板' : 'AI 重绘'}
+            </button>
             <button
               type="button"
               onClick={onClose}
@@ -1857,36 +2393,335 @@ export function AssetImageEditorModal({
                 <Loader2 className="h-4 w-4 animate-spin" /> 正在载入原图…
               </div>
             ) : (
-              <canvas
-                ref={canvasRef}
-                onPointerDown={handlePointerDown}
-                onPointerMove={handlePointerMove}
-                onPointerUp={handlePointerUp}
-                onPointerCancel={handlePointerUp}
-                style={{
-                  width: displaySize.w,
-                  height: displaySize.h,
-                  boxShadow: '0 12px 36px rgba(15, 23, 42, 0.16)',
-                  touchAction: 'none',
-                  cursor: hoverCursor,
-                }}
-                className="rounded-lg bg-white"
-              />
+              <div
+                className="relative"
+                style={{ width: displaySize.w, height: displaySize.h }}
+              >
+                <canvas
+                  ref={canvasRef}
+                  onPointerDown={handlePointerDown}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                  onPointerCancel={handlePointerUp}
+                  onDoubleClick={(e) => {
+                    if (tool === 'crop' || tool === 'eyedropper') return
+                    const rect = e.currentTarget.getBoundingClientRect()
+                    const pt = {
+                      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+                      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))),
+                    }
+                    const hit = hitTestShape(pt)
+                    if (hit && hit.type === 'nameTag') {
+                      setSelectedId(hit.id)
+                      setEditingTagId(hit.id)
+                      setRightPanelMode('label')
+                      setShowAiPanel(true)
+                    }
+                  }}
+                  style={{
+                    width: displaySize.w,
+                    height: displaySize.h,
+                    boxShadow: '0 12px 36px rgba(15, 23, 42, 0.16)',
+                    touchAction: 'none',
+                    cursor: hoverCursor,
+                  }}
+                  className="rounded-lg bg-white"
+                />
+                {/* Inline double-click rename input floating directly over the selected nameTag */}
+                {editingTagId &&
+                  (() => {
+                    const t = shapes.find((s) => s.id === editingTagId && s.type === 'nameTag')
+                    if (!t) return null
+                    const b = normalizeBox(t)
+                    const pxX = b.x * displaySize.w
+                    const pxY = b.y * displaySize.h
+                    const pxW = Math.max(64, b.w * displaySize.w)
+                    const pxH = Math.max(24, b.h * displaySize.h)
+                    return (
+                      <input
+                        autoFocus
+                        defaultValue={t.text || ''}
+                        style={{
+                          left: Math.max(0, Math.min(displaySize.w - pxW, pxX)),
+                          top: Math.max(0, Math.min(displaySize.h - pxH, pxY)),
+                          width: pxW + 16,
+                          height: pxH,
+                          backgroundColor: t.color,
+                          color: contrastTextColor(t.color),
+                        }}
+                        onBlur={(ev) => {
+                          const val = ev.currentTarget.value.trim()
+                          if (val && val !== t.text) handleRenameNameTag(t.id, val)
+                          setEditingTagId(null)
+                        }}
+                        onKeyDown={(ev) => {
+                          if (ev.key === 'Enter') {
+                            const val = ev.currentTarget.value.trim()
+                            if (val && val !== t.text) handleRenameNameTag(t.id, val)
+                            setEditingTagId(null)
+                          } else if (ev.key === 'Escape') {
+                            setEditingTagId(null)
+                          }
+                        }}
+                        className="absolute z-20 rounded-md border-2 border-white px-1.5 text-center text-xs font-bold shadow-lg outline-none"
+                      />
+                    )
+                  })()}
+              </div>
             )}
           </div>
 
-          {canAiRedraw && showAiPanel && (
+          {showAiPanel && (canAiRedraw || rightPanelMode === 'label') && (
             <aside
               className="flex w-[348px] shrink-0 flex-col border-l border-[var(--hairline)] overflow-hidden"
               style={{ backgroundColor: 'var(--bg-surface)' }}
             >
-              <div className="flex items-center justify-between border-b border-[var(--hairline)] px-4 py-3">
-                <div className="flex items-center gap-1.5">
-                  <Sparkles className="h-4 w-4 text-[var(--accent-text)]" />
-                  <h4 className="text-xs font-semibold text-[var(--text-primary)]">AI 参考图重绘</h4>
-                </div>
-                <span className="text-[10.5px] text-[var(--text-muted)]">保留原历史版本</span>
+              {/* Dual-mode Sidebar Header: Switch effortlessly between AI 重绘 & 人物标人 */}
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--hairline)] px-3.5 py-2.5">
+                {canAiRedraw ? (
+                  <div className="grid flex-1 grid-cols-2 gap-1 rounded-xl bg-[var(--bg-subtle)] p-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setRightPanelMode('ai')}
+                      className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 font-semibold transition cursor-pointer ${
+                        rightPanelMode === 'ai'
+                          ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" /> AI 重绘
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRightPanelMode('label')}
+                      className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 font-semibold transition cursor-pointer ${
+                        rightPanelMode === 'label'
+                          ? 'bg-[var(--bg-surface)] text-emerald-700 dark:text-emerald-300 shadow-sm'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Users className="h-3.5 w-3.5" /> 人物标人
+                      {nameTagShapes.length > 0 && (
+                        <span className="rounded-full bg-emerald-500/15 px-1.5 text-[10px] font-mono">
+                          {nameTagShapes.length}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <Users className="h-4 w-4 text-emerald-600" />
+                    <h4 className="text-xs font-semibold text-[var(--text-primary)]">
+                      人物标人 · {nameTagShapes.length}
+                    </h4>
+                  </div>
+                )}
               </div>
+
+              {rightPanelMode === 'label' ? (
+                <div className="flex flex-1 min-h-0 flex-col gap-3 p-3.5 overflow-hidden">
+                  {/* Action Row: Re-detect + Add Manual Tag + Clear Tags */}
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleAutoLabelPersons}
+                      disabled={!imgLoaded || labelingPersons}
+                      className="studio-btn flex-1 justify-center py-1.5 text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      {labelingPersons ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5 text-emerald-600" />
+                      )}
+                      {nameTagShapes.length > 0 ? '重新识别' : '开始识别标人'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAddManualNameTag}
+                      disabled={!imgLoaded}
+                      className="studio-btn py-1.5 px-2.5 text-xs cursor-pointer"
+                      title="手动在画面中添加一个人物名字标签"
+                    >
+                      <Plus className="h-3.5 w-3.5 text-[var(--accent)]" /> 补加标签
+                    </button>
+                    {nameTagShapes.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          commitShapes(shapes.filter((s) => s.type !== 'nameTag'))
+                          if (selectedShape?.type === 'nameTag') setSelectedId(null)
+                          setEditingTagId(null)
+                          setStatusMsg('已清空全部人物标签')
+                        }}
+                        className="studio-btn py-1.5 px-2 text-xs text-rose-600 hover:bg-rose-500/10 cursor-pointer"
+                        title="仅清空人物标签（保留其他画笔/裁切）"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Quick-Fill Character Name Chips */}
+                  {quickCharNames.length > 0 && (
+                    <div className="rounded-2xl border border-[var(--hairline)] bg-[var(--bg-subtle)] p-2.5 space-y-2 shrink-0">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
+                        <span className="inline-flex items-center gap-1">
+                          <Sparkles className="h-3 w-3 text-[var(--accent)]" /> 点击秒填选中标签名字
+                        </span>
+                        {selectedShape?.type === 'nameTag' ? (
+                          <span className="truncate max-w-[110px] text-[10.5px] text-[var(--accent-text)]">
+                            当前：{selectedShape.text}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-[var(--text-muted)]">先选中一个标签</span>
+                        )}
+                      </div>
+                      <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+                        {quickCharNames.map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            onClick={() => {
+                              if (selectedShape?.type === 'nameTag') {
+                                handleRenameNameTag(selectedShape.id, n)
+                              } else if (nameTagShapes.length > 0) {
+                                handleRenameNameTag(nameTagShapes[0].id, n)
+                                setSelectedId(nameTagShapes[0].id)
+                              } else {
+                                onNotify?.('请先点击「识别标人」或「补加标签」', 'info')
+                              }
+                            }}
+                            className="rounded-full bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)] ring-1 ring-[var(--hairline)] hover:bg-[var(--accent)] hover:text-white transition cursor-pointer"
+                          >
+                            {n}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Global Tag Scale Slider */}
+                  <div className="rounded-2xl border border-[var(--hairline)] bg-[var(--bg-subtle)] px-3 py-2.5 space-y-1.5 shrink-0">
+                    <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+                      <span>整体标签大小</span>
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {Math.round(tagGlobalScale * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.6}
+                      max={1.8}
+                      step={0.05}
+                      value={tagGlobalScale}
+                      disabled={nameTagShapes.length === 0}
+                      onChange={(e) => handleScaleAllNameTags(Number(e.target.value))}
+                      className="w-full accent-[var(--accent)] disabled:opacity-40"
+                    />
+                  </div>
+
+                  {/* 12-Color Label Palette */}
+                  <div className="rounded-2xl border border-[var(--hairline)] bg-[var(--bg-subtle)] p-2.5 space-y-1.5 shrink-0">
+                    <div className="text-[11px] text-[var(--text-secondary)]">标签颜色</div>
+                    <div className="grid grid-cols-6 gap-1.5">
+                      {NAME_TAG_COLORS.map((hex) => {
+                        const isActive =
+                          selectedShape?.type === 'nameTag' &&
+                          selectedShape.color.toUpperCase() === hex.toUpperCase()
+                        return (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => {
+                              if (selectedShape?.type === 'nameTag') {
+                                commitShapes(
+                                  shapes.map((s) =>
+                                    s.id === selectedShape.id ? { ...s, color: hex } : s,
+                                  ),
+                                )
+                              }
+                            }}
+                            style={{ backgroundColor: hex }}
+                            className={`h-6 rounded-lg transition cursor-pointer ${
+                              isActive ? 'ring-2 ring-[var(--text-primary)] ring-offset-1 scale-105' : 'hover:scale-105'
+                            }`}
+                          />
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Full-Height People List (uses all remaining space cleanly) */}
+                  <div className="flex flex-1 min-h-0 flex-col rounded-2xl border border-[var(--hairline)] bg-[var(--bg-subtle)] p-2.5 overflow-hidden">
+                    <div className="mb-2 flex items-center justify-between px-0.5 text-[11px] font-semibold text-[var(--text-primary)] shrink-0">
+                      <span>人物名单 · {nameTagShapes.length}</span>
+                      <span className="text-[10px] font-normal text-[var(--text-muted)]">
+                        双击画布标签可改名
+                      </span>
+                    </div>
+                    {nameTagShapes.length === 0 ? (
+                      <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center text-xs text-[var(--text-muted)]">
+                        <Users className="h-7 w-7 opacity-35" />
+                        <div>点击上方「识别标人」自动识别并标注画面人物</div>
+                      </div>
+                    ) : (
+                      <div className="flex-1 min-h-0 space-y-1.5 overflow-y-auto pr-0.5">
+                        {nameTagShapes.map((tag) => {
+                          const active = selectedId === tag.id
+                          return (
+                            <div
+                              key={tag.id}
+                              onClick={() => setSelectedId(tag.id)}
+                              className={`flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs transition cursor-pointer ${
+                                active
+                                  ? 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/40'
+                                  : 'bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
+                              }`}
+                            >
+                              <span
+                                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: tag.color }}
+                              />
+                              <input
+                                type="text"
+                                value={tag.text || ''}
+                                onChange={(e) => handleRenameNameTag(tag.id, e.target.value)}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setSelectedId(tag.id)
+                                }}
+                                className="min-w-0 flex-1 bg-transparent text-xs font-medium text-[var(--text-primary)] outline-none focus:underline"
+                              />
+                              {tag.matchInfo && (
+                                <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                                  {tag.matchInfo}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  commitShapes(shapes.filter((s) => s.id !== tag.id))
+                                  if (selectedId === tag.id) setSelectedId(null)
+                                }}
+                                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] cursor-pointer"
+                                title="删除该标签 (Delete)"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between border-b border-[var(--hairline)] px-4 py-2">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">AI 参考图重绘</span>
+                    <span className="text-[10.5px] text-[var(--text-muted)]">保留原历史版本</span>
+                  </div>
 
               <div className="flex-1 space-y-3.5 overflow-y-auto px-4 py-3.5">
                 {/* Canvas Reference Toggle Card */}
@@ -2093,8 +2928,10 @@ export function AssetImageEditorModal({
                           : 'AI 重绘生图'}
                     </>
                   )}
-                </button>
-              </div>
+                  </button>
+                </div>
+                </>
+              )}
             </aside>
           )}
         </div>

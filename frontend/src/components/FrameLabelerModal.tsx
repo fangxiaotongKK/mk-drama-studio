@@ -395,11 +395,11 @@ export function FrameLabelerModal({
 
   const runAutoDetect = async (dataUrl: string) => {
     setDetecting(true)
-    setStatusMsg('正在加载本地离线 YOLOv8n + 人脸认人模型...')
+    setStatusMsg('正在加载本地离线 YOLOv8n + 多角度人脸与穿搭比对引擎...')
     try {
       const engine = await ensureVisionEngine()
-      setStatusMsg('正在识别画面人物位置...')
-      const detRes = await engine.detectPersonsLocal(dataUrl, 0.26)
+      setStatusMsg('步骤 1/2：正在高精度识别画面前景人数与位置...')
+      const detRes = await engine.detectPersonsLocal(dataUrl, 0.26, { multiScale: true })
       const imgW = detRes.imgWidth || 720
       const imgH = detRes.imgHeight || 1280
       setImgDims({ w: imgW, h: imgH })
@@ -408,54 +408,68 @@ export function FrameLabelerModal({
       let matches: Array<{
         name?: string | null
         score?: number
+        faceSim?: number
+        clothSim?: number
         method?: string
         faceBox?: { x: number; y: number; w: number; h: number; hairCenterX?: number; hairTopY?: number } | null
       }> = []
 
-      // Build STRICT candidate pool:
-      // Keep ALL distinct outfit images per character (e.g. Ethan clean + disheveled) so vision-engine picks the best outfit match!
-      // Tag crowd assets (e.g. 群像_黑衣保镖) with isGroup: true so multiple matching bodyguards all get labeled cleanly.
+      // Build STRICT Episode Candidate Pool:
+      // 1. Include ALL character assets belonging to the current episode (plus any explicitly referenced in shotPrompt).
+      // 2. Keep ALL distinct outfit images per character so multi-outfit characters match the right costume.
+      // 3. Tag shot-prompt characters with inShotPrompt: true for gentle tie-breaking without blocking other episode characters.
+      const promptRefIds = new Set(promptReferencedChars.map((c) => c.id))
+      const promptRefCleanNames = new Set(
+        promptReferencedChars.map((c) => cleanCharDisplayName(c.name)).filter(Boolean),
+      )
+
       const buildRefPool = (list: Asset[]) => {
-        const out: Array<{ name: string; imageUrl: string; isGroup: boolean }> = []
+        const out: Array<{
+          name: string
+          imageUrl: string
+          isGroup: boolean
+          inShotPrompt: boolean
+        }> = []
         const seenUrls = new Set<string>()
         for (const c of list) {
           if (!c.image_url || seenUrls.has(c.image_url)) continue
           const clean = cleanCharDisplayName(c.name)
           if (!clean) continue
           seenUrls.add(c.image_url)
-          out.push({ name: clean, imageUrl: c.image_url, isGroup: isGroupCharacterAsset(c.name) })
+          out.push({
+            name: clean,
+            imageUrl: c.image_url,
+            isGroup: isGroupCharacterAsset(c.name),
+            inShotPrompt: promptRefIds.has(c.id) || promptRefCleanNames.has(clean),
+          })
         }
         return out
       }
 
-      let refs = buildRefPool(promptReferencedChars)
-      const uniqueRefNames = () => new Set(refs.map((r) => r.name)).size
-      if (uniqueRefNames() < finalDets.length || refs.length === 0) {
-        const epChars = episodeNumber
-          ? characters.filter((c) => c.image_url && c.episode_tags.includes(episodeNumber))
-          : characters.filter((c) => c.image_url)
-        // Prefer non-mock generated/uploaded characters over demo placeholders
-        const sortedFallback = [...epChars].sort((a, b) => {
+      const sortNonMockFirst = (list: Asset[]) =>
+        [...list].sort((a, b) => {
           const aMock = (a.image_url || '').includes('ast_') && (a.image_url || '').endsWith('_v1.png') ? 1 : 0
           const bMock = (b.image_url || '').includes('ast_') && (b.image_url || '').endsWith('_v1.png') ? 1 : 0
           return aMock - bMock
         })
-        if (refs.length === 0) {
-          refs = buildRefPool(sortedFallback)
-        } else {
-          const seenUrls = new Set(refs.map((r) => r.imageUrl))
-          for (const extra of buildRefPool(sortedFallback)) {
-            if (!seenUrls.has(extra.imageUrl)) {
-              refs.push(extra)
-              seenUrls.add(extra.imageUrl)
-            }
-          }
-        }
+
+      const epChars = episodeNumber
+        ? characters.filter((c) => c.image_url && c.episode_tags.includes(episodeNumber))
+        : characters.filter((c) => c.image_url)
+
+      // Combine: shot-prompt chars first + all current-episode character assets (strictly scoped to current episode!)
+      let combinedAssets: Asset[] = [...promptReferencedChars, ...sortNonMockFirst(epChars)]
+      if (combinedAssets.length === 0) {
+        // Only fallback to full project characters if this episode has 0 tagged character images
+        combinedAssets = sortNonMockFirst(characters.filter((c) => c.image_url))
       }
+      const refs = buildRefPool(combinedAssets)
 
       if (finalDets.length > 0 && refs.length > 0) {
         const uniqueDisplayNames = Array.from(new Set(refs.map((r) => r.name)))
-        setStatusMsg(`检出 ${finalDets.length} 人，正在对比资产图（${uniqueDisplayNames.join('、')}）...`)
+        setStatusMsg(
+          `步骤 2/2：检出 ${finalDets.length} 人，正在比对本集 ${uniqueDisplayNames.length} 位资产人物（${uniqueDisplayNames.slice(0, 6).join('、')}${uniqueDisplayNames.length > 6 ? '等' : ''}）...`,
+        )
         try {
           const cleanPromptForSpatial = (shotPrompt || '').replace(
             /\[\[asset:[^|\]]+\|([^\]]+)\]\]/g,
@@ -487,7 +501,7 @@ export function FrameLabelerModal({
         const m = matches[idx]
         const name = m?.name || `人物${idx + 1}`
         const info = m?.name
-          ? `${m.method === 'face' ? '人脸匹配' : '外貌匹配'} ${Math.round((m.score || 0) * 100)}%`
+          ? `${m.method === 'face' ? '人脸+穿搭' : '穿搭匹配'} ${Math.round((m.score || 0) * 100)}%`
           : '待命名'
         let tagColor = nameColorMap.get(name)
         if (!tagColor) {
@@ -502,9 +516,10 @@ export function FrameLabelerModal({
       setTags(nextTags)
       setSelectedId(nextTags[0]?.id || null)
       setGlobalScale(1)
+      const matchedCnt = matches.filter((m) => Boolean(m?.name)).length
       setStatusMsg(
         nextTags.length > 0
-          ? `识别完成：共标出 ${nextTags.length} 人（可拖拽、缩放、双击改名）`
+          ? `识别完成：检出 ${nextTags.length} 人（已比对命中 ${matchedCnt} 人，可拖拽、缩放、双击改名）`
           : '未检出清晰人物，可双击画面任意位置手动添加名字标签',
       )
     } catch (err: any) {

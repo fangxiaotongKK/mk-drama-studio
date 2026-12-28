@@ -1,5 +1,11 @@
 import type {
   Asset,
+  CanvasBrowseAsset,
+  CanvasDoc,
+  CanvasEdge,
+  CanvasNode,
+  CanvasSummary,
+  CanvasViewport,
   CapabilityType,
   CatalogModelItem,
   DialogueCheckResult,
@@ -704,4 +710,161 @@ export const api = {
     }),
   openFolder: (path: string) =>
     jsonReq<{ ok: boolean; message?: string }>('/api/system/open-folder', 'POST', { path }),
+
+  // Infinite Canvas Studio
+  listCanvases: (scope: 'global' | 'project' | 'episode' | 'all' = 'global', projectId?: string) => {
+    const q = new URLSearchParams({ scope })
+    if (projectId) q.set('project_id', projectId)
+    return req<CanvasSummary[]>(`/api/canvases?${q.toString()}`)
+  },
+  createCanvas: (data: {
+    name: string
+    scope?: 'global' | 'project' | 'episode'
+    project_id?: string | null
+    episode_id?: string | null
+  }) => jsonReq<CanvasDoc>('/api/canvases', 'POST', data),
+  getOrCreateScopedCanvas: (
+    scope: 'project' | 'episode',
+    projectId: string,
+    episodeId?: string,
+  ) => {
+    const q = new URLSearchParams({ scope, project_id: projectId })
+    if (episodeId) q.set('episode_id', episodeId)
+    return req<CanvasDoc>(`/api/canvases/scoped?${q.toString()}`)
+  },
+  getCanvas: (canvasId: string) => req<CanvasDoc>(`/api/canvases/${canvasId}`),
+  updateCanvas: (
+    canvasId: string,
+    data: {
+      name?: string
+      viewport?: CanvasViewport
+      nodes?: CanvasNode[]
+      edges?: CanvasEdge[]
+    },
+  ) => jsonReq<CanvasDoc>(`/api/canvases/${canvasId}`, 'PATCH', data),
+  deleteCanvas: (canvasId: string) => jsonReq<{ ok: boolean }>(`/api/canvases/${canvasId}`, 'DELETE'),
+  uploadCanvasMedia: (canvasId: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return req<{
+      kind: 'image' | 'video'
+      media_url: string
+      media_path: string
+      width: number
+      height: number
+      filename: string
+    }>(`/api/canvases/${canvasId}/upload`, {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  browseCanvasAssets: (params: {
+    projectId?: string
+    episodeNumber?: number
+    category?: string
+    q?: string
+  }) => {
+    const qs = new URLSearchParams()
+    if (params.projectId) qs.set('project_id', params.projectId)
+    if (params.episodeNumber && params.episodeNumber > 0) {
+      qs.set('episode_number', String(params.episodeNumber))
+    }
+    if (params.category && params.category !== 'all') qs.set('category', params.category)
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim())
+    const s = qs.toString()
+    return req<{
+      projects: Array<{ id: string; name: string; style_name: string; video_ratio: string }>
+      episodes: Array<{ id: string; episode_number: number; title: string }>
+      assets: CanvasBrowseAsset[]
+    }>(`/api/canvases/assets-browse${s ? `?${s}` : ''}`)
+  },
+  generateCanvasImage: (
+    canvasId: string,
+    data: {
+      source_node_id: string
+      prompt: string
+      provider_id?: string
+      model_name?: string
+      ratio?: string
+      resolution?: string
+      quality?: string
+      count?: number
+      reference_items?: Array<{
+        type: 'asset' | 'media'
+        asset_id?: string
+        media_url?: string
+        media_path?: string
+        name?: string
+      }>
+    },
+  ) =>
+    jsonReq<{
+      ok: boolean
+      tasks: StudioTask[]
+      result_nodes: CanvasNode[]
+      new_edges: CanvasEdge[]
+    }>(`/api/canvases/${canvasId}/generate-image`, 'POST', data),
+  generateCanvasVideo: (
+    canvasId: string,
+    data: {
+      source_node_id: string
+      prompt: string
+      provider_id?: string
+      model_name?: string
+      ratio?: string
+      resolution?: string
+      duration?: number
+      reference_items?: Array<{
+        type: 'asset' | 'media'
+        asset_id?: string
+        media_url?: string
+        media_path?: string
+        name?: string
+      }>
+      excluded_voice_asset_ids?: string[]
+    },
+  ) =>
+    jsonReq<{
+      ok: boolean
+      task: StudioTask
+      result_node: CanvasNode
+      new_edge: CanvasEdge
+    }>(`/api/canvases/${canvasId}/generate-video`, 'POST', data),
+  extractCanvasVideoFrame: (
+    canvasId: string,
+    data: { media_url?: string; media_path?: string; timestamp_sec: number; label?: string },
+  ) =>
+    jsonReq<{
+      media_url: string
+      media_path: string
+      width: number
+      height: number
+      label: string
+    }>(`/api/canvases/${canvasId}/extract-frame`, 'POST', data),
+  compressCanvasVideo: (
+    canvasId: string,
+    data: { media_url?: string; media_path?: string; short_side?: number },
+  ) =>
+    jsonReq<{
+      media_url: string
+      filename: string
+      original_bytes: number
+      compressed_bytes: number
+    }>(`/api/canvases/${canvasId}/compress-video`, 'POST', data),
+  importCanvasMediaToAsset: (data: {
+    project_id: string
+    media_url?: string
+    media_path?: string
+    mode: 'replace' | 'create'
+    target_asset_id?: string
+    category?: string
+    name?: string
+    episode_tags?: number[]
+    prompt?: string
+  }) =>
+    jsonReq<{ ok: boolean; mode: 'replace' | 'create'; asset: Asset }>(
+      '/api/canvases/import-to-asset',
+      'POST',
+      data,
+    ),
 }

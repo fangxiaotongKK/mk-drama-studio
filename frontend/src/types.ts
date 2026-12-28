@@ -182,6 +182,7 @@ export interface CatalogModelItem {
   allowed_durations: number[]
   allowed_ratios: string[]
   max_images: number
+  max_audios?: number | null
   billing_mode: string
   price_label: string
   reference_mode: string
@@ -256,4 +257,90 @@ export interface ScheduledVideoJob {
   status: 'pending' | 'triggered' | 'cancelled'
   created_at: string
   triggered_at?: string | null
+}
+
+export type CanvasNodeType = 'image' | 'video' | 'image_gen' | 'video_gen'
+
+export interface CanvasViewport {
+  x: number
+  y: number
+  zoom: number
+}
+
+export interface CanvasNode {
+  id: string
+  type: CanvasNodeType
+  x: number
+  y: number
+  w: number
+  h: number
+  title: string
+  status?: 'idle' | 'generating' | 'ready' | 'failed'
+  error?: string | null
+  taskId?: string | null
+  // Media fields (image / video nodes)
+  mediaUrl?: string
+  mediaPath?: string
+  naturalWidth?: number
+  naturalHeight?: number
+  // Provenance for assets dragged from project library
+  assetId?: string
+  assetProjectId?: string
+  assetCategory?: string
+  hasVoice?: boolean
+  voiceName?: string
+  sampleAudioUrl?: string
+  // Generator fields (image_gen / video_gen nodes)
+  prompt?: string
+  modelKey?: string
+  modelName?: string
+  ratio?: string
+  resolution?: string
+  quality?: string
+  count?: number
+  duration?: number
+  excludedVoiceAssetIds?: string[]
+}
+
+export interface CanvasEdge {
+  id: string
+  source: string
+  target: string
+}
+
+export interface CanvasSummary {
+  id: string
+  name: string
+  scope: 'global' | 'project' | 'episode'
+  project_id?: string | null
+  episode_id?: string | null
+  node_count: number
+  edge_count: number
+  cover_url?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CanvasDoc extends CanvasSummary {
+  viewport: CanvasViewport
+  nodes: CanvasNode[]
+  edges: CanvasEdge[]
+}
+
+export interface CanvasBrowseAsset {
+  id: string
+  project_id: string
+  project_name: string
+  category: string
+  parent_id?: string | null
+  name: string
+  role_type?: string | null
+  episode_tags: number[]
+  image_url: string
+  image_path?: string | null
+  has_voice: boolean
+  voice_name?: string | null
+  sample_audio_url?: string | null
+  status: string
+  updated_at: string
 }

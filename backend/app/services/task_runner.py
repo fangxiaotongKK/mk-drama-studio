@@ -13,7 +13,7 @@ from ..adapters import (
     get_video_adapter,
 )
 from ..adapters.base import ImageGenRequest, TTSGenRequest, VideoGenRequest
-from ..config import DATA_DIR, get_project_dir, to_media_url
+from ..config import DATA_DIR, get_canvas_dir, get_project_dir, to_media_url
 from ..database import db_session, dumps, loads, now_iso
 from .head_mask_service import auto_mask_small_heads_file
 from .media_service import (
@@ -265,6 +265,10 @@ class TaskQueueManager:
             result = await self._run_optimize_script(project_id, episode_id or target_id, provider_id)
         elif task_type == "parse_summary":
             result = await self._run_parse_summary(project_id, provider_id)
+        elif task_type == "generate_canvas_image":
+            result = await self._run_generate_canvas_image(provider_id, payload)
+        elif task_type == "generate_canvas_video":
+            result = await self._run_generate_canvas_video(provider_id, payload, task_id=task_id)
         else:
             raise ValueError(f"未知任务类型: {task_type}")
 
@@ -1290,6 +1294,249 @@ class TaskQueueManager:
                 )
                 created += 1
         return {"episode_id": episode_id, "created_shots": created}
+
+    @staticmethod
+    def _patch_canvas_node(canvas_id: str, node_id: str, patch: dict[str, Any]) -> None:
+        if not canvas_id or not node_id:
+            return
+        with db_session() as conn:
+            row = conn.execute("SELECT nodes_json FROM canvases WHERE id = ?", (canvas_id,)).fetchone()
+            if not row:
+                return
+            nodes = loads(row["nodes_json"], [])
+            changed = False
+            for n in nodes:
+                if isinstance(n, dict) and n.get("id") == node_id:
+                    n.update(patch)
+                    changed = True
+                    break
+            if changed:
+                conn.execute(
+                    "UPDATE canvases SET nodes_json = ?, updated_at = ? WHERE id = ?",
+                    (dumps(nodes), now_iso(), canvas_id),
+                )
+
+    async def _run_generate_canvas_image(
+        self, provider_id: str | None, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        import re as _re
+        from PIL import Image as _Image
+
+        canvas_id = str(payload.get("canvas_id") or "")
+        node_id = str(payload.get("node_id") or "")
+        raw_prov = provider_id or ""
+        override_model = payload.get("model_name")
+        if "::" in raw_prov:
+            actual_prov_id, embedded_model = raw_prov.split("::", 1)
+            override_model = override_model or embedded_model
+        else:
+            actual_prov_id = raw_prov or None
+
+        adapter, cfg = get_image_adapter(actual_prov_id)
+        if override_model:
+            cfg.model_name = override_model
+
+        raw_prompt = str(payload.get("prompt") or "").strip()
+        resolution = str(payload.get("resolution") or "2K")
+        quality = str(payload.get("quality") or "标准画质")
+        ratio = str(payload.get("ratio") or "auto").strip()
+        if not ratio or ratio.lower() == "auto":
+            ratio = "auto"
+
+        ref_paths: list[str] = [p for p in (payload.get("reference_paths") or []) if p and Path(p).is_file()]
+        asset_slot_map: dict[str, int] = {}
+        token_re = _re.compile(r"\[\[asset:([^|\]]+)\|([^\]]+)\]\]")
+
+        with db_session() as conn:
+            def _register_ref(aid: str) -> int | None:
+                if aid in asset_slot_map:
+                    return asset_slot_map[aid]
+                arow = conn.execute("SELECT image_path FROM assets WHERE id = ?", (aid,)).fetchone()
+                if arow and arow["image_path"] and Path(arow["image_path"]).is_file():
+                    if arow["image_path"] not in ref_paths:
+                        ref_paths.append(arow["image_path"])
+                    slot_num = ref_paths.index(arow["image_path"]) + 1
+                    asset_slot_map[aid] = slot_num
+                    return slot_num
+                return None
+
+            def _replace_tok(m: _re.Match) -> str:
+                aid, aname = m.group(1), m.group(2)
+                slot = _register_ref(aid)
+                return f"@图片{slot}({aname})" if slot else f"@{aname}"
+
+            prompt = token_re.sub(_replace_tok, raw_prompt)
+
+        out_dir = get_canvas_dir(canvas_id) / "generated"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"{node_id}_{uuid.uuid4().hex[:6]}.png"
+
+        req = ImageGenRequest(
+            prompt=prompt,
+            output_path=out_path,
+            title=f"画布生图_{node_id}",
+            category="scene",
+            ratio=ratio,
+            resolution=resolution,
+            quality=quality,
+            style_prompt="",
+            reference_paths=ref_paths,
+            extra={"mode": "edit_ref" if ref_paths else "auto"},
+        )
+        try:
+            await adapter.generate_image(req)
+        except Exception as exc:
+            self._patch_canvas_node(canvas_id, node_id, {"status": "failed", "error": str(exc)[:260]})
+            raise
+
+        out_path = normalize_image_file_format(out_path)
+        media_url = to_media_url(out_path)
+        nat_w, nat_h = 1024, 1024
+        try:
+            with _Image.open(out_path) as im:
+                nat_w, nat_h = int(im.width), int(im.height)
+        except Exception:
+            pass
+        card_w = 300
+        card_h = max(180, min(460, round(card_w * (nat_h / max(1, nat_w))) + 44))
+        self._patch_canvas_node(
+            canvas_id,
+            node_id,
+            {
+                "status": "ready",
+                "error": None,
+                "mediaUrl": media_url,
+                "mediaPath": str(out_path),
+                "naturalWidth": nat_w,
+                "naturalHeight": nat_h,
+                "w": card_w,
+                "h": card_h,
+                "modelName": cfg.model_name or cfg.name,
+            },
+        )
+        return {"canvas_id": canvas_id, "node_id": node_id, "media_url": media_url}
+
+    async def _run_generate_canvas_video(
+        self, provider_id: str | None, payload: dict[str, Any], task_id: str | None = None
+    ) -> dict[str, Any]:
+        import re as _re
+
+        canvas_id = str(payload.get("canvas_id") or "")
+        node_id = str(payload.get("node_id") or "")
+        raw_prov = provider_id or ""
+        override_model = payload.get("model_name")
+        if "::" in raw_prov:
+            actual_prov_id, embedded_model = raw_prov.split("::", 1)
+            override_model = override_model or embedded_model
+        else:
+            actual_prov_id = raw_prov or None
+
+        adapter, cfg = get_video_adapter(actual_prov_id)
+        if override_model:
+            cfg.model_name = override_model
+
+        raw_prompt = str(payload.get("prompt") or "").strip()
+        resolution = str(payload.get("resolution") or "720P")
+        ratio = str(payload.get("ratio") or "9:16")
+        duration = max(4, min(30, int(payload.get("duration") or 5)))
+
+        ref_paths: list[str] = [p for p in (payload.get("reference_paths") or []) if p and Path(p).is_file()]
+        audio_refs: list[dict[str, str]] = [
+            it for it in (payload.get("audio_reference_paths") or [])
+            if isinstance(it, dict) and it.get("path") and Path(it["path"]).is_file()
+        ]
+        seen_audio = {str(Path(it["path"]).resolve()).lower() for it in audio_refs}
+        asset_slot_map: dict[str, tuple[str, int]] = {}
+        token_re = _re.compile(r"\[\[asset:([^|\]]+)\|([^\]]+)\]\]")
+
+        with db_session() as conn:
+            def _register_asset(aid: str) -> tuple[str, int] | None:
+                if aid in asset_slot_map:
+                    return asset_slot_map[aid]
+                arow = conn.execute(
+                    "SELECT id, name, category, image_path, voice_config_json FROM assets WHERE id = ?",
+                    (aid,),
+                ).fetchone()
+                if not arow:
+                    return None
+                vcfg = loads(arow["voice_config_json"], {})
+                if arow["category"] == "character" and isinstance(vcfg, dict):
+                    ap = vcfg.get("sample_audio_path")
+                    if ap and Path(ap).is_file():
+                        akey = str(Path(ap).resolve()).lower()
+                        if akey not in seen_audio:
+                            seen_audio.add(akey)
+                            audio_refs.append({"name": vcfg.get("name") or arow["name"], "path": ap})
+                if arow["image_path"] and Path(arow["image_path"]).is_file():
+                    if arow["image_path"] not in ref_paths:
+                        ref_paths.append(arow["image_path"])
+                    slot_num = ref_paths.index(arow["image_path"]) + 1
+                    asset_slot_map[aid] = ("image", slot_num)
+                    return ("image", slot_num)
+                return None
+
+            def _replace_tok(m: _re.Match) -> str:
+                aid, aname = m.group(1), m.group(2)
+                reg = _register_asset(aid)
+                if not reg:
+                    return f"@{aname}"
+                kind, slot = reg
+                return f"@音频{slot}({aname})" if kind == "audio" else f"@图片{slot}({aname})"
+
+            prompt = token_re.sub(_replace_tok, raw_prompt)
+
+        def _persist_remote_id(rtid: str) -> None:
+            if not rtid or not task_id:
+                return
+            try:
+                with db_session() as conn:
+                    cur_row = conn.execute("SELECT result_json FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                    cur_res = loads(cur_row["result_json"], {}) if cur_row else {}
+                    if not isinstance(cur_res, dict):
+                        cur_res = {}
+                    cur_res["remote_task_id"] = rtid
+                    conn.execute(
+                        "UPDATE tasks SET result_json = ?, updated_at = ? WHERE id = ?",
+                        (dumps(cur_res), now_iso(), task_id),
+                    )
+            except Exception:
+                pass
+
+        out_dir = get_canvas_dir(canvas_id) / "generated"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"{node_id}_{uuid.uuid4().hex[:6]}.mp4"
+
+        req = VideoGenRequest(
+            prompt=prompt,
+            output_path=out_path,
+            title=f"画布视频_{node_id}",
+            ratio=ratio,
+            resolution=resolution,
+            duration=duration,
+            generation_mode="multi_ref",
+            reference_paths=ref_paths,
+            audio_reference_paths=audio_refs,
+            on_remote_task_created=_persist_remote_id,
+        )
+        try:
+            await adapter.generate_video(req)
+        except Exception as exc:
+            self._patch_canvas_node(canvas_id, node_id, {"status": "failed", "error": str(exc)[:260]})
+            raise
+
+        media_url = to_media_url(out_path)
+        self._patch_canvas_node(
+            canvas_id,
+            node_id,
+            {
+                "status": "ready",
+                "error": None,
+                "mediaUrl": media_url,
+                "mediaPath": str(out_path),
+                "modelName": cfg.model_name or cfg.name,
+            },
+        )
+        return {"canvas_id": canvas_id, "node_id": node_id, "media_url": media_url}
 
 
 task_manager = TaskQueueManager()

@@ -20,6 +20,7 @@ const READ_ONLY_POST_PATTERNS = [
   /\/export\/package(?:\?|$)/,
   /\/export\/concat-preview(?:\?|$)/,
   /\/compress-video(?:\?|$)/,
+  /\/extract-frame(?:\?|$)/,
   /\/dialogue-check(?:\?|$)/,
   /\/rewrite-prompt(?:\?|$)/,
   /\/system\//,
@@ -69,6 +70,9 @@ export function inferSyncFromRequest(url: string, method?: string): { projectId?
     return { projectId, scope: 'all' }
   }
 
+  if (cleanUrl === '/api/canvases/import-to-asset') {
+    return { scope: 'assets' }
+  }
   if (cleanUrl.startsWith('/api/projects')) {
     return { scope: 'projects' }
   }

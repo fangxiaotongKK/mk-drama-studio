@@ -1,4 +1,5 @@
 import {
+  ArrowLeftRight,
   BookOpen,
   Camera,
   Check,
@@ -10,6 +11,7 @@ import {
   FileText,
   Film,
   History,
+  LayoutGrid,
   Loader2,
   Mic,
   Minus,
@@ -28,10 +30,12 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { AppLayout } from '../components/AppLayout'
+import { CanvasImportToAssetModal } from '../components/CanvasImportToAssetModal'
 import { DialogueCheckModal } from '../components/DialogueCheckModal'
 import { ExportModal } from '../components/ExportModal'
 import { FrameLabelerModal } from '../components/FrameLabelerModal'
 import { ImageLightboxModal } from '../components/ImageLightboxModal'
+import { InfiniteCanvasStudio } from '../components/InfiniteCanvasStudio'
 import { Drawer, Modal } from '../components/OverlayPrimitives'
 import { BatchScheduleModal, SingleShotScheduleModal } from '../components/ScheduleVideoModal'
 import { QuickAddAssetModal, type WorkbenchAssetCategory } from '../components/QuickAddAssetModal'
@@ -45,12 +49,43 @@ import {
   upgradeLegacyPromptTokens,
 } from '../components/RichPromptEditor'
 import { useStudio } from '../context/StudioContext'
-import type { Asset, BoundAsset, CatalogModelItem, Episode, Project, ScheduledVideoJob, Shot, ShotVersion } from '../types'
+import type { Asset, BoundAsset, CanvasNode, CatalogModelItem, Episode, Project, ScheduledVideoJob, Shot, ShotVersion } from '../types'
 import { renderAssetDisplayName } from '../utils/assetDisplay'
+import {
+  endAssetDrag,
+  isCanvasNodeDragEvent,
+  readCanvasNodeDragPayload,
+  startAssetDrag,
+} from '../utils/canvasDrag'
 import { getLastVideoModelKey, setLastVideoModelKey } from '../utils/modelPreferences'
 import { AssetsPage } from './AssetsPage'
 
 const DURATION_PRESETS = [4, 5, 8, 10, 15, 20, 25, 30]
+
+const SHOT_EXCLUDED_VOICE_KEY_PREFIX = 'mk_shot_excluded_voices_v1:'
+
+function readShotExcludedVoices(shotId: string): string[] {
+  if (!shotId) return []
+  try {
+    const raw = localStorage.getItem(`${SHOT_EXCLUDED_VOICE_KEY_PREFIX}${shotId}`)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function writeShotExcludedVoices(shotId: string, ids: string[]): void {
+  if (!shotId) return
+  try {
+    const key = `${SHOT_EXCLUDED_VOICE_KEY_PREFIX}${shotId}`
+    if (!ids.length) localStorage.removeItem(key)
+    else localStorage.setItem(key, JSON.stringify(ids))
+  } catch {
+    // ignore storage errors
+  }
+}
 
 type LeftAssetTab = WorkbenchAssetCategory
 
@@ -131,6 +166,19 @@ export function ShotWorkbenchPage() {
   const voiceReplaceInputRef = useRef<HTMLInputElement | null>(null)
   const [singleScheduleShot, setSingleScheduleShot] = useState<Shot | null>(null)
   const [showBatchScheduleModal, setShowBatchScheduleModal] = useState(false)
+  const [showSplitCanvas, setShowSplitCanvas] = useState(false)
+  const [canvasMaximized, setCanvasMaximized] = useState(false)
+  const [splitLeftPct, setSplitLeftPct] = useState(50)
+  const splitContainerRef = useRef<HTMLDivElement | null>(null)
+  const [canvasDropAssetId, setCanvasDropAssetId] = useState<string | null>(null)
+  const [canvasSidebarDropOver, setCanvasSidebarDropOver] = useState(false)
+  const [canvasPromptDropOver, setCanvasPromptDropOver] = useState(false)
+  const [pendingCanvasImport, setPendingCanvasImport] = useState<{
+    mediaUrl: string
+    mediaPath?: string | null
+    name: string
+    prompt?: string | null
+  } | null>(null)
   const [schedules, setSchedules] = useState<ScheduledVideoJob[]>([])
   const [labelerFrameUrl, setLabelerFrameUrl] = useState<string | null>(null)
   const [labelerTimestamp, setLabelerTimestamp] = useState(0)
@@ -381,7 +429,7 @@ export function ShotWorkbenchPage() {
     setDraftPrompt(upgradedPrompt)
     setDraftRes(nextRes)
     setDraftDuration(nextDur)
-    setExcludedVoiceIds([])
+    setExcludedVoiceIds(readShotExcludedVoices(currentShot.id))
     setDraftVideoModel(preferredModel)
     savedSnapshotRef.current = JSON.stringify({
       id: currentShot.id,
@@ -971,6 +1019,70 @@ export function ShotWorkbenchPage() {
 
   const totalEpSec = shots.reduce((acc, s) => acc + (s.duration || 0), 0)
 
+  const startSplitResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    const cont = splitContainerRef.current
+    if (!cont) return
+    const rect = cont.getBoundingClientRect()
+    const onMove = (ev: PointerEvent) => {
+      const pct = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100
+      setSplitLeftPct(Math.max(26, Math.min(74, Math.round(pct))))
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
+  const handleCanvasDropReplaceAsset = async (
+    targetAsset: Asset,
+    payload: { mediaUrl: string; mediaPath?: string | null; prompt?: string | null },
+  ) => {
+    if (!projectId) return
+    try {
+      await api.importCanvasMediaToAsset({
+        project_id: projectId,
+        media_url: payload.mediaUrl,
+        media_path: payload.mediaPath || undefined,
+        mode: 'replace',
+        target_asset_id: targetAsset.id,
+        prompt: payload.prompt || undefined,
+      })
+      await loadData()
+      notify(`已从画布无损替换「${targetAsset.name}」原图（旧图已保留至历史版本）`, 'success')
+    } catch (e: any) {
+      notify(e?.message || '从画布替换资产图失败', 'error')
+    }
+  }
+
+  const handleCanvasDropIntoPrompt = async (payload: {
+    mediaUrl: string
+    mediaPath?: string | null
+    name: string
+    prompt?: string | null
+  }) => {
+    if (!projectId) return
+    try {
+      const res = await api.importCanvasMediaToAsset({
+        project_id: projectId,
+        media_url: payload.mediaUrl,
+        media_path: payload.mediaPath || undefined,
+        mode: 'create',
+        category: 'material',
+        name: payload.name || '画布参考图',
+        episode_tags: currentEp?.episode_number ? [currentEp.episode_number] : [],
+        prompt: payload.prompt || undefined,
+      })
+      await loadData()
+      richEditorRef.current?.insertAsset(res.asset)
+      notify(`已无损入库「${res.asset.name}」并插入到提示词`, 'success')
+    } catch (e: any) {
+      notify(e?.message || '拖入提示词失败', 'error')
+    }
+  }
+
   return (
     <AppLayout
       project={project}
@@ -985,6 +1097,19 @@ export function ShotWorkbenchPage() {
       topRight={
         <div className="flex items-center gap-2">
           <button
+            type="button"
+            onClick={() => {
+              setShowSplitCanvas((v) => !v)
+              setCanvasMaximized(false)
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+              showSplitCanvas ? 'bg-[var(--accent)] text-white shadow-sm' : 'studio-btn'
+            }`}
+            title="开启/关闭右侧本集专属分屏画布（左右一分为二，支持无损双向拖拽）"
+          >
+            <LayoutGrid className="h-3.5 w-3.5" /> {showSplitCanvas ? '关闭画布' : '画布'}
+          </button>
+          <button
             onClick={() => setShowExportModal(true)}
             disabled={shots.every((s) => !s.video_url)}
             className="studio-btn-primary text-xs"
@@ -994,8 +1119,13 @@ export function ShotWorkbenchPage() {
         </div>
       }
     >
-      {/* Far-Left Compact Episode Rail + Main 3-Column Console & Bottom Shot Strip */}
-      <div className="flex h-full overflow-hidden">
+      {/* Split-Screen Root Container: Left = Shot Workbench | Right = Episode Infinite Canvas */}
+      <div ref={splitContainerRef} className="flex h-full w-full overflow-hidden">
+        {(!showSplitCanvas || !canvasMaximized) && (
+          <div
+            style={showSplitCanvas ? { width: `${splitLeftPct}%` } : undefined}
+            className={`${showSplitCanvas ? 'shrink-0' : 'flex-1'} flex h-full min-w-0 overflow-hidden`}
+          >
         <nav
           aria-label="分集切换"
           className="flex w-[68px] shrink-0 flex-col border-r border-[var(--hairline)] bg-[var(--bg-surface)]/80"
@@ -1109,7 +1239,39 @@ export function ShotWorkbenchPage() {
               </div>
 
               {/* Active Partition Grid Only */}
-              <div className="flex-1 overflow-y-auto p-3">
+              <div
+                onDragOver={(e) => {
+                  if (!isCanvasNodeDragEvent(e)) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'copy'
+                  if (!canvasSidebarDropOver) setCanvasSidebarDropOver(true)
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setCanvasSidebarDropOver(false)
+                  }
+                }}
+                onDrop={(e) => {
+                  if (!isCanvasNodeDragEvent(e)) return
+                  e.preventDefault()
+                  setCanvasSidebarDropOver(false)
+                  setCanvasDropAssetId(null)
+                  const payload = readCanvasNodeDragPayload(e)
+                  if (payload && payload.kind === 'image') {
+                    setPendingCanvasImport({
+                      mediaUrl: payload.mediaUrl,
+                      mediaPath: payload.mediaPath,
+                      name: payload.name,
+                      prompt: payload.prompt,
+                    })
+                  }
+                }}
+                className={`flex-1 overflow-y-auto p-3 transition ${
+                  canvasSidebarDropOver
+                    ? 'ring-2 ring-inset ring-[var(--accent)] bg-[var(--accent)]/5'
+                    : ''
+                }`}
+              >
                 {leftFilteredAssets.length === 0 ? (
                   <div className="flex h-44 flex-col items-center justify-center text-center text-xs text-[var(--text-muted)] gap-1.5">
                     <span>
@@ -1139,11 +1301,66 @@ export function ShotWorkbenchPage() {
                       const hasVoice =
                         (a.category === 'character' || isAudio) &&
                         Boolean(a.voice_config?.sample_audio_url)
+                      const isDropHere = canvasDropAssetId === a.id
                       return (
                         <div
                           key={a.id}
-                          className="relative overflow-hidden rounded-xl bg-[var(--bg-subtle)] transition hover:shadow-md"
+                          draggable={!isAudio && Boolean(a.image_url)}
+                          onDragStart={(e) => {
+                            if (isAudio || !a.image_url) return
+                            startAssetDrag(e, {
+                              kind: 'image',
+                              assetId: a.id,
+                              projectId,
+                              category: a.category,
+                              name: a.name,
+                              mediaUrl: a.image_url,
+                              hasVoice,
+                              voiceName: a.voice_config?.name,
+                              sampleAudioUrl: a.voice_config?.sample_audio_url,
+                            })
+                          }}
+                          onDragEnd={endAssetDrag}
+                          onDragOver={(e) => {
+                            if (isAudio || !isCanvasNodeDragEvent(e)) return
+                            e.preventDefault()
+                            e.stopPropagation()
+                            e.dataTransfer.dropEffect = 'copy'
+                            setCanvasSidebarDropOver(false)
+                            if (canvasDropAssetId !== a.id) setCanvasDropAssetId(a.id)
+                          }}
+                          onDragLeave={(e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                              if (canvasDropAssetId === a.id) setCanvasDropAssetId(null)
+                            }
+                          }}
+                          onDrop={(e) => {
+                            if (isAudio || !isCanvasNodeDragEvent(e)) return
+                            e.preventDefault()
+                            e.stopPropagation()
+                            setCanvasDropAssetId(null)
+                            setCanvasSidebarDropOver(false)
+                            const payload = readCanvasNodeDragPayload(e)
+                            if (payload && payload.kind === 'image') {
+                              handleCanvasDropReplaceAsset(a, payload)
+                            }
+                          }}
+                          title={
+                            !isAudio && a.image_url
+                              ? `${a.name}（可直接拖到右侧画布，或从画布拖图至此无损替换）`
+                              : a.name
+                          }
+                          className={`relative overflow-hidden rounded-xl bg-[var(--bg-subtle)] transition hover:shadow-md ${
+                            isDropHere ? 'ring-2 ring-[var(--accent)] scale-[1.02]' : ''
+                          }`}
                         >
+                          {isDropHere && (
+                            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[var(--accent)]/20 backdrop-blur-[1px]">
+                              <span className="rounded-lg bg-[var(--accent)] px-2 py-1 text-[10px] font-semibold text-white shadow">
+                                松手无损替换
+                              </span>
+                            </div>
+                          )}
                           <div
                             className="group relative h-20 w-full overflow-hidden"
                             style={{
@@ -1436,8 +1653,34 @@ export function ShotWorkbenchPage() {
                   </div>
 
                   {/* Full-Height Rich Prompt Editor with Inline Lossless Image Chips & @ Mention Menu */}
-                  <div className="flex flex-1 flex-col min-h-0 p-5">
-                    <div className="card-surface flex flex-1 flex-col min-h-0 p-4 gap-3">
+                  <div
+                    onDragOver={(e) => {
+                      if (!isCanvasNodeDragEvent(e)) return
+                      e.preventDefault()
+                      e.dataTransfer.dropEffect = 'copy'
+                      if (!canvasPromptDropOver) setCanvasPromptDropOver(true)
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setCanvasPromptDropOver(false)
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!isCanvasNodeDragEvent(e)) return
+                      e.preventDefault()
+                      setCanvasPromptDropOver(false)
+                      const payload = readCanvasNodeDragPayload(e)
+                      if (payload && payload.kind === 'image') {
+                        handleCanvasDropIntoPrompt(payload)
+                      }
+                    }}
+                    className="flex flex-1 flex-col min-h-0 p-5"
+                  >
+                    <div
+                      className={`card-surface flex flex-1 flex-col min-h-0 p-4 gap-3 transition ${
+                        canvasPromptDropOver ? 'ring-2 ring-[var(--accent)]' : ''
+                      }`}
+                    >
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
                           <span className="text-xs font-semibold text-[var(--text-secondary)]">
@@ -1450,14 +1693,49 @@ export function ShotWorkbenchPage() {
                             const refIds = extractAssetIdsFromPrompt(draftPrompt)
                             let imgAssetCount = 0
                             let pendingImgCount = 0
+                            const excludedSet = new Set(excludedVoiceIds)
+                            const activeVoiceUrls = new Set<string>()
+                            const activeVoiceNames: string[] = []
+                            const mutedVoiceUrls = new Set<string>()
+                            const mutedVoiceNames: string[] = []
                             for (const rid of refIds) {
                               const found = assets.find((a) => a.id === rid)
-                              if (found?.category === 'audio') continue
+                              if (!found) {
+                                imgAssetCount += 1
+                                continue
+                              }
+                              const audioUrl = found.voice_config?.sample_audio_url || ''
+                              if (found.category === 'audio') {
+                                if (audioUrl && !activeVoiceUrls.has(audioUrl)) {
+                                  activeVoiceUrls.add(audioUrl)
+                                  activeVoiceNames.push(found.voice_config?.name || found.name)
+                                }
+                                continue
+                              }
                               imgAssetCount += 1
-                              if (found && !found.image_url) pendingImgCount += 1
+                              if (!found.image_url) pendingImgCount += 1
+                              if (found.category === 'character' && audioUrl) {
+                                if (excludedSet.has(found.id)) {
+                                  if (!mutedVoiceUrls.has(audioUrl)) {
+                                    mutedVoiceUrls.add(audioUrl)
+                                    mutedVoiceNames.push(found.voice_config?.name || found.name)
+                                  }
+                                } else if (!activeVoiceUrls.has(audioUrl)) {
+                                  activeVoiceUrls.add(audioUrl)
+                                  activeVoiceNames.push(found.voice_config?.name || found.name)
+                                }
+                              }
                             }
+                            const activeVoiceCount = activeVoiceUrls.size
+                            const mutedVoiceCount = mutedVoiceUrls.size
                             const modelMaxImg = activeCatalogModel?.max_images || 0
                             const overLimit = modelMaxImg > 0 && imgAssetCount > modelMaxImg
+                            const modelMaxAudio =
+                              typeof activeCatalogModel?.max_audios === 'number'
+                                ? activeCatalogModel.max_audios
+                                : null
+                            const audioOverLimit =
+                              modelMaxAudio !== null && activeVoiceCount > modelMaxAudio
                             return (
                               <>
                                 <span
@@ -1489,6 +1767,32 @@ export function ShotWorkbenchPage() {
                                   {imgAssetCount} 张资产图
                                   {pendingImgCount > 0 && (
                                     <span className="text-[10px] opacity-80">({pendingImgCount}待图)</span>
+                                  )}
+                                </span>
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] ${
+                                    audioOverLimit
+                                      ? 'bg-rose-500/15 font-semibold text-rose-600 dark:text-rose-400'
+                                      : activeVoiceCount > 0
+                                        ? 'bg-emerald-500/12 font-medium text-emerald-700 dark:text-emerald-300'
+                                        : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                                  }`}
+                                  title={
+                                    `当前分镜将上传 ${activeVoiceCount} 个音色` +
+                                    (activeVoiceNames.length > 0 ? `：${activeVoiceNames.join('、')}` : '') +
+                                    (mutedVoiceCount > 0
+                                      ? `；本镜已手动关闭 ${mutedVoiceCount} 个：${mutedVoiceNames.join('、')}`
+                                      : '') +
+                                    (modelMaxAudio !== null
+                                      ? `；当前模型参考音频上限为 ${modelMaxAudio} 个${audioOverLimit ? '（已超出！请点击提示词内人物小喇叭关闭无台词角色音色，或切换 10 音全参模型）' : ''}`
+                                      : '') +
+                                    '。点击提示词里人物标签的 🔊 可单独关闭/恢复本镜音色。'
+                                  }
+                                >
+                                  <Volume2 className="h-3 w-3 shrink-0" />
+                                  {activeVoiceCount} 个音色
+                                  {mutedVoiceCount > 0 && (
+                                    <span className="text-[10px] opacity-80">(已关{mutedVoiceCount})</span>
                                   )}
                                 </span>
                               </>
@@ -1544,7 +1848,12 @@ export function ShotWorkbenchPage() {
                         episodeAssets={episodeOnlyAssets}
                         showSyncedVoices={true}
                         excludedVoiceAssetIds={excludedVoiceIds}
-                        onExcludedVoiceAssetIdsChange={setExcludedVoiceIds}
+                        onExcludedVoiceAssetIdsChange={(nextIds) => {
+                          setExcludedVoiceIds(nextIds)
+                          if (currentShot?.id) {
+                            writeShotExcludedVoices(currentShot.id, nextIds)
+                          }
+                        }}
                       />
                     </div>
                   </div>
@@ -1755,15 +2064,35 @@ export function ShotWorkbenchPage() {
             <aside className="flex w-[420px] xl:w-[460px] 2xl:w-[500px] shrink-0 flex-col border-l border-[var(--hairline)] bg-[var(--bg-surface)]/55">
               <div className="flex items-center justify-between border-b border-[var(--hairline)] px-4 py-2.5 shrink-0">
                 <span className="text-xs font-semibold text-[var(--text-primary)]">画面预览</span>
-                <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={autoChainPlay}
-                    onChange={(e) => setAutoChainPlay(e.target.checked)}
-                    className="rounded accent-[var(--accent)]"
-                  />
-                  连播
-                </label>
+                <div className="flex items-center gap-2">
+                  {showSplitCanvas && currentShot?.video_url && (
+                    <div
+                      draggable
+                      onDragStart={(e) =>
+                        startAssetDrag(e, {
+                          kind: 'video',
+                          projectId,
+                          name: `第${currentEp?.episode_number || 1}集_片段${currentShot.order_index}`,
+                          mediaUrl: currentShot.video_url!,
+                        })
+                      }
+                      onDragEnd={endAssetDrag}
+                      title="按住拖到右侧画布，可在画布内抽帧或做参考"
+                      className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-text)] cursor-grab active:cursor-grabbing"
+                    >
+                      <ArrowLeftRight className="h-3 w-3" /> 拖视频到画布
+                    </div>
+                  )}
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoChainPlay}
+                      onChange={(e) => setAutoChainPlay(e.target.checked)}
+                      className="rounded accent-[var(--accent)]"
+                    />
+                    连播
+                  </label>
+                </div>
               </div>
 
               <div className="flex flex-1 min-h-0 flex-col p-3.5 gap-3 overflow-hidden">
@@ -2284,7 +2613,67 @@ export function ShotWorkbenchPage() {
             </div>
           </div>
         </div>
+          </div>
+        )}
+        {showSplitCanvas && !canvasMaximized && (
+          <div
+            onPointerDown={startSplitResize}
+            title="拖动调整左右分屏宽度"
+            className="w-1.5 shrink-0 cursor-col-resize bg-[var(--hairline)] hover:bg-[var(--accent)] transition"
+          />
+        )}
+        {showSplitCanvas && projectId && episodeId && (
+          <div className="flex-1 min-w-0 h-full overflow-hidden">
+            <InfiniteCanvasStudio
+              key={episodeId}
+              scope="episode"
+              projectId={projectId}
+              episodeId={episodeId}
+              episodeNumber={currentEp?.episode_number}
+              projectAssets={assets}
+              isSplit={true}
+              isMaximized={canvasMaximized}
+              onToggleMaximize={() => setCanvasMaximized((v) => !v)}
+              onClose={() => {
+                setShowSplitCanvas(false)
+                setCanvasMaximized(false)
+              }}
+              onRequestImportToLeft={(node: CanvasNode) => {
+                if (!node.mediaUrl) return
+                setPendingCanvasImport({
+                  mediaUrl: node.mediaUrl,
+                  mediaPath: node.mediaPath,
+                  name: node.title,
+                  prompt: node.prompt,
+                })
+              }}
+            />
+          </div>
+        )}
       </div>
+
+      {projectId && pendingCanvasImport && (
+        <CanvasImportToAssetModal
+          open={true}
+          onClose={() => setPendingCanvasImport(null)}
+          projectId={projectId}
+          mediaUrl={pendingCanvasImport.mediaUrl}
+          mediaPath={pendingCanvasImport.mediaPath}
+          defaultName={pendingCanvasImport.name}
+          defaultCategory={
+            leftTab === 'character' || leftTab === 'scene' || leftTab === 'prop'
+              ? leftTab
+              : 'material'
+          }
+          defaultEpisodeNumber={currentEp?.episode_number}
+          defaultPrompt={pendingCanvasImport.prompt}
+          existingAssets={assets}
+          onImported={async () => {
+            await loadData()
+          }}
+          onNotify={notify}
+        />
+      )}
 
       {/* Version History Drawer */}
       <Drawer

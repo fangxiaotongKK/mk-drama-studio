@@ -522,21 +522,35 @@ export function SlateContinuityModal({
           <div className="space-y-3">
             {/* Compact Import Controls */}
             <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-subtle)]/75 px-3.5 py-2.5 text-xs">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Film className="h-3.5 w-3.5 text-[var(--accent)]" />
                 <span className="text-[11px] font-medium text-[var(--text-secondary)]">写入位置</span>
-                <select
-                  className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] focus:outline-none"
-                  value={writeMode}
-                  onChange={(e) => setWriteMode(e.target.value as 'new' | 'current')}
-                >
-                  <option value="new">新建下一镜（片段 #{shots.length + 1}）</option>
+                <div className="inline-flex rounded-xl bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setWriteMode('new')}
+                    className={`rounded-lg px-2.5 py-1 font-medium transition cursor-pointer ${
+                      writeMode === 'new'
+                        ? 'bg-[var(--accent)] text-white shadow-sm'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    新建下一镜（片段 #{shots.length + 1}）
+                  </button>
                   {currentShot && (
-                    <option value="current">
+                    <button
+                      type="button"
+                      onClick={() => setWriteMode('current')}
+                      className={`rounded-lg px-2.5 py-1 font-medium transition cursor-pointer ${
+                        writeMode === 'current'
+                          ? 'bg-[var(--accent)] text-white shadow-sm'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
                       覆盖当前片段（片段 #{currentShot.order_index}）
-                    </option>
+                    </button>
                   )}
-                </select>
+                </div>
               </div>
 
               {materialAssets.length > 0 && (

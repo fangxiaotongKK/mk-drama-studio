@@ -111,6 +111,7 @@ async def _fetch_onion_models(provider_row: Any, capability: str) -> list[dict[s
                 "allowed_durations": durs,
                 "allowed_ratios": m.get("allowed_ratios") or ["9:16", "16:9", "1:1"],
                 "max_images": int(m.get("max_images") or 14),
+                "max_audios": int(m["max_audios"]) if m.get("max_audios") is not None else None,
                 "billing_mode": billing,
                 "price_label": price_label,
                 "reference_mode": ref_mode,
@@ -126,6 +127,7 @@ MANJU_VIDEO_MODELS = [
         "resolutions": ["720P"],
         "allowed_durations": list(range(4, 16)),
         "max_images": 9,
+        "max_audios": 0,
         "price_label": "$0.8/视频",
     },
     {
@@ -134,6 +136,7 @@ MANJU_VIDEO_MODELS = [
         "resolutions": ["720P"],
         "allowed_durations": list(range(4, 31)),
         "max_images": 30,
+        "max_audios": 10,
         "price_label": "$3.3/视频",
     },
     {
@@ -142,6 +145,7 @@ MANJU_VIDEO_MODELS = [
         "resolutions": ["720P"],
         "allowed_durations": list(range(5, 31)),
         "max_images": 30,
+        "max_audios": 10,
         "price_label": "$3.3/视频",
     },
     {
@@ -150,6 +154,7 @@ MANJU_VIDEO_MODELS = [
         "resolutions": ["720P"],
         "allowed_durations": list(range(4, 31)),
         "max_images": 30,
+        "max_audios": 10,
         "price_label": "$3.8/视频",
     },
     {
@@ -158,6 +163,7 @@ MANJU_VIDEO_MODELS = [
         "resolutions": ["1080P"],
         "allowed_durations": list(range(5, 31)),
         "max_images": 30,
+        "max_audios": 10,
         "price_label": "$5.0/视频",
     },
     {
@@ -166,6 +172,7 @@ MANJU_VIDEO_MODELS = [
         "resolutions": ["480P", "720P"],
         "allowed_durations": list(range(4, 31)),
         "max_images": 50,
+        "max_audios": 10,
         "price_label": "$3.5~$4.8/视频",
     },
 ]
@@ -551,6 +558,7 @@ async def get_model_catalog(capability: str = "video", refresh: bool = False):
                         "allowed_durations": mm["allowed_durations"],
                         "allowed_ratios": ["9:16", "16:9", "1:1", "4:3", "3:4", "21:9"],
                         "max_images": mm["max_images"],
+                        "max_audios": mm.get("max_audios"),
                         "billing_mode": "per_task",
                         "price_label": mm["price_label"],
                         "reference_mode": "multi_ref",
