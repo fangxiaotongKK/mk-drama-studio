@@ -10,11 +10,14 @@ import type {
   CatalogModelItem,
   DialogueCheckResult,
   Episode,
+  HDEnhanceConfig,
+  HDEnhanceImageResult,
   ModelProvider,
   Project,
   ScheduledVideoJob,
   Shot,
   StudioTask,
+  TaskConcurrencyConfig,
 } from '../types'
 import { broadcastStudioMutation } from '../utils/crossTabSync'
 
@@ -254,6 +257,7 @@ export const api = {
       prompt?: string
       resolution?: string
       quality?: string
+      output_format?: string
       ratio?: string
       mode?: string
       reference_asset_ids?: string[]
@@ -266,12 +270,16 @@ export const api = {
     ratio?: string,
     resolution?: string,
     assetIds?: string[],
+    quality?: string,
+    outputFormat?: string,
   ) => {
     const q = new URLSearchParams()
     if (category) q.set('category', category)
     if (providerId) q.set('provider_id', providerId)
     if (ratio) q.set('ratio', ratio)
     if (resolution) q.set('resolution', resolution)
+    if (quality) q.set('quality', quality)
+    if (outputFormat) q.set('output_format', outputFormat)
     return jsonReq<{ count: number; tasks: StudioTask[] }>(
       `/api/projects/${projectId}/assets/batch-generate?${q.toString()}`,
       'POST',
@@ -454,6 +462,10 @@ export const api = {
     ),
   selectShotVersion: (projectId: string, shotId: string, versionId: string) =>
     jsonReq<Shot>(`/api/projects/${projectId}/shots/${shotId}/versions/${versionId}/select`, 'POST'),
+  deleteShotVersion: (projectId: string, shotId: string, versionId: string) =>
+    req<Shot>(`/api/projects/${projectId}/shots/${shotId}/versions/${versionId}`, {
+      method: 'DELETE',
+    }),
   saveShotStaging: (
     projectId: string,
     shotId: string,
@@ -649,6 +661,15 @@ export const api = {
   deleteProvider: (id: string) => jsonReq<{ ok: boolean }>(`/api/providers/${id}`, 'DELETE'),
   testProvider: (id: string) =>
     jsonReq<{ ok: boolean; message: string }>(`/api/providers/${id}/test`, 'POST'),
+  getPinnedModels: () => req<{ image: string[]; video: string[] }>('/api/providers/pinned-models'),
+  savePinnedModels: (data: { image: string[]; video: string[] }) =>
+    jsonReq<{ image: string[]; video: string[] }>('/api/providers/pinned-models', 'PUT', data),
+  togglePinnedModel: (capability: 'image' | 'video', model_key: string) =>
+    jsonReq<{ image: string[]; video: string[]; pinned: boolean }>(
+      '/api/providers/pinned-models/toggle',
+      'POST',
+      { capability, model_key },
+    ),
 
   // Tasks
   listTasks: (projectId?: string) =>
@@ -788,7 +809,9 @@ export const api = {
       ratio?: string
       resolution?: string
       quality?: string
+      output_format?: string
       count?: number
+      in_place?: boolean
       reference_items?: Array<{
         type: 'asset' | 'media'
         asset_id?: string
@@ -796,6 +819,7 @@ export const api = {
         media_path?: string
         name?: string
       }>
+      reference_node_ids?: string[]
     },
   ) =>
     jsonReq<{
@@ -814,6 +838,7 @@ export const api = {
       ratio?: string
       resolution?: string
       duration?: number
+      in_place?: boolean
       reference_items?: Array<{
         type: 'asset' | 'media'
         asset_id?: string
@@ -821,6 +846,7 @@ export const api = {
         media_path?: string
         name?: string
       }>
+      reference_node_ids?: string[]
       excluded_voice_asset_ids?: string[]
     },
   ) =>
@@ -828,8 +854,46 @@ export const api = {
       ok: boolean
       task: StudioTask
       result_node: CanvasNode
-      new_edge: CanvasEdge
+      new_edge?: CanvasEdge | null
+      new_edges?: CanvasEdge[]
+      replaced_in_place?: boolean
     }>(`/api/canvases/${canvasId}/generate-video`, 'POST', data),
+  hdEnhanceCanvasNode: (
+    canvasId: string,
+    data: {
+      source_node_id: string
+      media_url?: string
+      media_path?: string
+      title?: string
+    },
+  ) =>
+    jsonReq<{
+      ok: boolean
+      task: StudioTask
+      result_node: CanvasNode
+      new_edge: CanvasEdge
+    }>(`/api/canvases/${canvasId}/hd-enhance`, 'POST', data),
+
+  getCanvasCacheStats: () =>
+    req<{
+      total_files: number
+      total_bytes: number
+      total_mb: number
+      orphan_files: number
+      orphan_bytes: number
+      orphan_mb: number
+    }>('/api/canvases/cache/stats'),
+
+  cleanupCanvasCache: () =>
+    jsonReq<{
+      ok: boolean
+      deleted_files: number
+      freed_bytes: number
+      freed_mb: number
+      remaining_files: number
+      remaining_bytes: number
+      remaining_mb: number
+    }>('/api/canvases/cache/cleanup', 'POST', {}),
   extractCanvasVideoFrame: (
     canvasId: string,
     data: { media_url?: string; media_path?: string; timestamp_sec: number; label?: string },
@@ -867,4 +931,29 @@ export const api = {
       'POST',
       data,
     ),
+
+  // HD Enhance Config & AI Image Upscale
+  getHDEnhanceConfig: () => req<HDEnhanceConfig>('/api/providers/hd-enhance-config'),
+  saveHDEnhanceConfig: (data: {
+    primary_model_key: string
+    fallback_model_key: string
+    use_fallback: boolean
+    ratio: string
+    resolution: string
+    prompt: string
+  }) => jsonReq<HDEnhanceConfig>('/api/providers/hd-enhance-config', 'PUT', data),
+  hdEnhanceImage: (data: {
+    image_data_url: string
+    primary_model_key?: string
+    fallback_model_key?: string
+    use_fallback?: boolean
+    ratio?: string
+    resolution?: string
+    prompt?: string
+  }) => jsonReq<HDEnhanceImageResult>('/api/providers/hd-enhance-image', 'POST', data),
+
+  // Task Queue Concurrency Settings (independent image / video / other pools)
+  getTaskConcurrency: () => req<TaskConcurrencyConfig>('/api/tasks/concurrency'),
+  saveTaskConcurrency: (data: { image?: number; video?: number; other?: number }) =>
+    jsonReq<TaskConcurrencyConfig>('/api/tasks/concurrency', 'PUT', data),
 }

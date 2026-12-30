@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$AppVersion = '1.5.0',
+    [string]$AppVersion = '2.0.0',
     [string]$IsccPath = 'F:\反重力项目\手机麦克风\tools\inno\ISCC.exe'
 )
 

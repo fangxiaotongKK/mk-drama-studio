@@ -1,14 +1,26 @@
-export type SyncScope = 'assets' | 'shots' | 'episodes' | 'projects' | 'providers' | 'all'
+export type SyncScope = 'assets' | 'shots' | 'episodes' | 'projects' | 'providers' | 'canvas' | 'all'
 
 export interface CrossTabSyncEvent {
   sender: string
   projectId?: string
+  canvasId?: string
   scope: SyncScope
+  ts: number
+}
+
+export interface CanvasGraphSyncEvent {
+  sender: string
+  canvasId: string
+  nodes: unknown[]
+  edges: unknown[]
+  updatedAt?: string
   ts: number
 }
 
 const CHANNEL_NAME = 'mk_drama_studio_sync_v1'
 const STORAGE_KEY = 'mk_drama_studio_sync_evt'
+const CANVAS_CHANNEL_NAME = 'mk_drama_studio_canvas_sync_v1'
+const CANVAS_STORAGE_KEY = 'mk_drama_studio_canvas_sync_ping'
 const TAB_ID = `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
 
 const READ_ONLY_POST_PATTERNS = [
@@ -28,6 +40,7 @@ const READ_ONLY_POST_PATTERNS = [
 ]
 
 let sharedChannel: BroadcastChannel | null = null
+let sharedCanvasChannel: BroadcastChannel | null = null
 
 function getChannel(): BroadcastChannel | null {
   if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return null
@@ -41,7 +54,22 @@ function getChannel(): BroadcastChannel | null {
   return sharedChannel
 }
 
-export function inferSyncFromRequest(url: string, method?: string): { projectId?: string; scope: SyncScope } | null {
+function getCanvasChannel(): BroadcastChannel | null {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return null
+  if (!sharedCanvasChannel) {
+    try {
+      sharedCanvasChannel = new BroadcastChannel(CANVAS_CHANNEL_NAME)
+    } catch {
+      return null
+    }
+  }
+  return sharedCanvasChannel
+}
+
+export function inferSyncFromRequest(
+  url: string,
+  method?: string,
+): { projectId?: string; canvasId?: string; scope: SyncScope } | null {
   const m = (method || 'GET').toUpperCase()
   if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return null
   const cleanUrl = url.split('?')[0]
@@ -73,6 +101,24 @@ export function inferSyncFromRequest(url: string, method?: string): { projectId?
   if (cleanUrl === '/api/canvases/import-to-asset') {
     return { scope: 'assets' }
   }
+  const canvasMatch = cleanUrl.match(/^\/api\/canvases\/([^/]+)(?:\/(.*))?$/)
+  if (canvasMatch) {
+    const cid = canvasMatch[1]
+    const sub = canvasMatch[2] || ''
+    if (cid !== 'scoped' && cid !== 'assets' && cid !== 'upload') {
+      if (
+        m === 'PATCH' ||
+        m === 'DELETE' ||
+        sub === 'generate-image' ||
+        sub === 'generate-video' ||
+        sub === 'hd-enhance' ||
+        sub === 'extract-frame' ||
+        sub === 'compress-video'
+      ) {
+        return { scope: 'canvas', canvasId: cid }
+      }
+    }
+  }
   if (cleanUrl.startsWith('/api/projects')) {
     return { scope: 'projects' }
   }
@@ -88,6 +134,7 @@ export function broadcastStudioMutation(url: string, method?: string): void {
   const payload: CrossTabSyncEvent = {
     sender: TAB_ID,
     projectId: info.projectId,
+    canvasId: info.canvasId,
     scope: info.scope,
     ts: Date.now(),
   }
@@ -111,7 +158,7 @@ export function subscribeStudioSync(handler: (evt: CrossTabSyncEvent) => void): 
   let lastSeenKey = ''
   const dispatch = (evt: CrossTabSyncEvent | null | undefined) => {
     if (!evt || evt.sender === TAB_ID || !evt.scope) return
-    const dedupKey = `${evt.sender}:${evt.ts}:${evt.scope}:${evt.projectId || ''}`
+    const dedupKey = `${evt.sender}:${evt.ts}:${evt.scope}:${evt.projectId || ''}:${evt.canvasId || ''}`
     if (dedupKey === lastSeenKey) return
     lastSeenKey = dedupKey
     handler(evt)
@@ -135,6 +182,76 @@ export function subscribeStudioSync(handler: (evt: CrossTabSyncEvent) => void): 
   }
   window.addEventListener('storage', onStorage)
 
+  return () => {
+    if (ch) ch.removeEventListener('message', onMsg)
+    window.removeEventListener('storage', onStorage)
+  }
+}
+
+export function broadcastCanvasGraph(
+  canvasId: string,
+  nodes: unknown[],
+  edges: unknown[],
+  updatedAt?: string,
+): void {
+  if (!canvasId) return
+  const ts = Date.now()
+  const payload: CanvasGraphSyncEvent = {
+    sender: TAB_ID,
+    canvasId,
+    nodes,
+    edges,
+    updatedAt,
+    ts,
+  }
+  const ch = getCanvasChannel()
+  if (ch) {
+    try {
+      ch.postMessage(payload)
+    } catch {
+      // ignore
+    }
+  }
+  // Compact ping via localStorage for cross-window fallback without exceeding quota
+  try {
+    localStorage.setItem(
+      CANVAS_STORAGE_KEY,
+      JSON.stringify({ sender: TAB_ID, canvasId, updatedAt, ts }),
+    )
+  } catch {
+    // ignore
+  }
+}
+
+export function subscribeCanvasGraph(
+  onGraph: (evt: CanvasGraphSyncEvent) => void,
+  onPing?: (canvasId: string) => void,
+): () => void {
+  let lastTs = 0
+  const ch = getCanvasChannel()
+  const onMsg = (e: MessageEvent) => {
+    const evt = e.data as CanvasGraphSyncEvent | null
+    if (!evt || evt.sender === TAB_ID || !evt.canvasId) return
+    if (evt.ts <= lastTs) return
+    lastTs = evt.ts
+    onGraph(evt)
+  }
+  if (ch) {
+    ch.addEventListener('message', onMsg)
+  }
+  const onStorage = (e: StorageEvent) => {
+    if (e.key !== CANVAS_STORAGE_KEY || !e.newValue) return
+    try {
+      const ping = JSON.parse(e.newValue) as { sender?: string; canvasId?: string; ts?: number }
+      if (!ping || ping.sender === TAB_ID || !ping.canvasId) return
+      if (ping.ts && ping.ts <= lastTs) return
+      if (ping.ts) lastTs = ping.ts
+      onPing?.(ping.canvasId)
+    } catch {
+      // ignore
+    }
+  }
+  window.addEventListener('storage', onStorage)
   return () => {
     if (ch) ch.removeEventListener('message', onMsg)
     window.removeEventListener('storage', onStorage)

@@ -123,16 +123,19 @@ export function AppLayout({
               >
                 <Home className="h-3.5 w-3.5" /> 短剧工坊
               </Link>
-              <Link
-                to="/canvas"
+              <a
+                href="/canvas"
+                target="_blank"
+                rel="noopener noreferrer"
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1 text-xs font-medium whitespace-nowrap transition ${
                   pathname === '/canvas'
                     ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
+                title="在新窗口打开独立无限画布"
               >
                 <LayoutGrid className="h-3.5 w-3.5" /> 无限画布
-              </Link>
+              </a>
               <Link
                 to="/providers"
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1 text-xs font-medium whitespace-nowrap transition ${
@@ -141,7 +144,7 @@ export function AppLayout({
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <Cpu className="h-3.5 w-3.5" /> 模型与 API
+                <Cpu className="h-3.5 w-3.5" /> 配置
               </Link>
             </div>
           )}
@@ -151,21 +154,23 @@ export function AppLayout({
         <div className="flex items-center gap-2 shrink-0">
           {inProject && (
             <>
-              <Link
-                to="/canvas"
+              <a
+                href="/canvas"
+                target="_blank"
+                rel="noopener noreferrer"
                 className="studio-btn px-2.5 py-1 text-xs"
-                title="打开独立无限画布（跨项目自由生图/生视频/改图）"
+                title="在新窗口打开独立无限画布（跨项目自由生图/生视频/改图）"
               >
                 <LayoutGrid className="h-3.5 w-3.5 text-[var(--accent)]" />
                 <span className="hidden lg:inline">独立画布</span>
-              </Link>
+              </a>
               <Link
                 to="/providers"
                 className="studio-btn px-2.5 py-1 text-xs"
-                title="配置大模型、生图与视频 API"
+                title="模型渠道、高清增强与系统配置"
               >
                 <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
-                <span className="hidden sm:inline">模型与 API</span>
+                <span className="hidden sm:inline">配置</span>
               </Link>
             </>
           )}
@@ -256,7 +261,7 @@ export function AppLayout({
               </>
             ) : (
               <span className="text-[14px] font-semibold text-[var(--text-primary)]">
-                {pathname === '/providers' ? '模型与 API 渠道池' : '短剧工坊'}
+                {pathname === '/providers' ? '配置' : '短剧工坊'}
               </span>
             )}
           </div>

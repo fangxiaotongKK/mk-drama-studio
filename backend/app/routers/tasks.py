@@ -11,6 +11,26 @@ class RecoverTaskBody(BaseModel):
     remote_task_id: str | None = None
 
 
+class TaskConcurrencyBody(BaseModel):
+    image: int | None = None
+    video: int | None = None
+    other: int | None = None
+
+
+@router.get("/concurrency")
+def get_task_concurrency():
+    return task_manager.get_concurrency_config()
+
+
+@router.put("/concurrency")
+async def update_task_concurrency(body: TaskConcurrencyBody):
+    return await task_manager.update_concurrency_config(
+        image=body.image,
+        video=body.video,
+        other=body.other,
+    )
+
+
 @router.get("")
 def list_tasks(project_id: str | None = None, limit: int = 80):
     with db_session() as conn:

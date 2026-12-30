@@ -18,8 +18,8 @@ class CustomExportItem(BaseModel):
 
 class CustomExportRequest(BaseModel):
     items: list[CustomExportItem] = Field(default_factory=list)
-    include_script_table: bool = True
-    include_audio: bool = True
+    include_script_table: bool = False
+    include_audio: bool = False
     target_dir: str | None = None
     skip_zip: bool = False
     zip_only: bool = False

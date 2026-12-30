@@ -25,8 +25,9 @@ def loads(value: str | None, default: Any = None) -> Any:
 
 
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn = sqlite3.connect(str(DB_PATH), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000;")
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     return conn
@@ -233,6 +234,12 @@ def init_db() -> None:
                 deleted_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_canvases_scope ON canvases(scope, project_id, episode_id);
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL
+            );
             """
         )
         # Lightweight forward-compatible column migrations for existing studio.db

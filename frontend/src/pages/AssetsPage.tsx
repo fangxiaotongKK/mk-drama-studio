@@ -40,6 +40,7 @@ import { AssetImageEditorModal } from '../components/AssetImageEditorModal'
 import { CanvasImportToAssetModal } from '../components/CanvasImportToAssetModal'
 import { ImageLightboxModal } from '../components/ImageLightboxModal'
 import { InfiniteCanvasStudio } from '../components/InfiniteCanvasStudio'
+import { ModelSelect } from '../components/ModelSelect'
 import { Modal } from '../components/OverlayPrimitives'
 import { QuickAddAssetModal } from '../components/QuickAddAssetModal'
 import { VoiceBindModal } from '../components/VoiceBindModal'
@@ -64,10 +65,13 @@ import {
 } from '../utils/canvasDrag'
 import { extractClipboardImageFiles } from '../utils/clipboardImage'
 import {
+  getDefaultImageModelParams,
   getLastImageModelKey,
+  isDapengyouImageModel,
   resolvePreferredCatalogKey,
   setLastImageModelKey,
 } from '../utils/modelPreferences'
+import { WASH_PRESETS } from '../utils/washPresets'
 
 type CategoryTab = 'character' | 'scene' | 'prop'
 
@@ -97,55 +101,10 @@ function getAssetEntityKey(asset: Pick<Asset, 'category' | 'name'>): string {
   return raw.toLowerCase()
 }
 
-const WASH_PRESETS: Array<{ id: string; label: string; prompt: string }> = [
-  {
-    id: 'banana_char',
-    label: '1. banana人物洗图',
-    prompt:
-      '高清化处理图中这个人物，提高分辨率，并让人物皮肤质感细腻真实，毛孔清晰可见，皮肤完美无瑕，人物的皮肤和面部无任何反光和油腻感，无cg感，面部无任何白色反光，皮肤哑光无反光，并提高皮肤真实质感，',
-  },
-  {
-    id: 'sd55_char',
-    label: '2. sd5.5人物洗图',
-    prompt: `参考 图中人物重新生成同一张人物画面。构图、机位、透视、人物位置、脸型、五官、表情、发型、服装、配饰、姿势站位、背景与原图完全一致，修复人物皮肤以及头发、服装、配饰等皮肤以外物料的真实质感，不得改成其他发型、其他服装或其他构图。
-
-只修皮肤：必须保持原图肤色的明度、色相、饱和度与底色，不得压暗、晒黑、美白、偏黄、偏灰、偏粉，不得改成更深或更浅的肤色。原有的血色、红润、底色一律保持原样，不加算、不减去。
-
-清除面部及所有露出皮肤上的脏痕、斑驳污渍、油膜和白色镜面反光，以及蜡质、油腻、塑料或CG的不真实质感。只去油膜和白色镜面反光，保留原肤色固有明度与自然柔和高光；原肤色固有的亮度与自然柔光高光不是油膜，即使偏亮也须保留，不得一并压掉。皮肤改为真实哑光质感，细微毛孔与自然微纹理清晰可读，尤其额、鼻翼、颊；有皮下体积与透光，妆感薄透，不盖住毛孔。柔和自然光，面部无油腻感，无cg感。所有露出皮肤的质感须统一。哑光是指无油膜、无发白的镜面反光，不是把皮肤抹平，也不是压低中间调与肤色明度，更不是去掉自然柔和高光。
-
-同时修复皮肤以外的物料质感：头发、服装布料、脚饰、金属扣件、皮革、饰品等材质要重新生成正确贴图，质感真实，细节清晰；款式、花纹、形制与原图一致。衣服、头发的贴图材质质感要重新生成，避免出现重复性纹理、鱼鳞类纹理、噪点等等。只去除错误纹理：噪点、重复性纹理、鱼鳞类纹理、平铺感、规则阵列；此处「脏斑」仅指这类错误纹理，不得把身上的脏乱、污渍、破损清掉。禁止塑料感、玩具感、不自然的CG感。
-
-禁止磨皮、厚粉底、空洞无毛孔的塑料脸或蜡像脸。禁止给皮肤加油光。禁止改变构图、站位与背景。画幅须与原图一致`,
-  },
-  {
-    id: 'sd55_char_disheveled',
-    label: '3. sd5.5人物洗图（狼狈状态）',
-    prompt: `参考图中人物重新生成同一张人物画面。构图、机位、透视、人物位置、脸型、五官、表情、发型、服装、配饰、姿势站位、背景与原图完全一致，修复人物皮肤以及头发、服装、配饰等皮肤以外物料的真实质感，不得改成其他发型、其他服装或其他构图。
-
-只修皮肤：必须保持原图肤色的明度、色相、饱和度与底色，不得压暗、晒黑、美白、偏黄、偏灰、偏粉，不得改成更深或更浅的肤色。原有的血色、红润、底色一律保持原样，不加算、不减去。
-
-清除面部及所有露出皮肤上的脏痕、斑驳污渍、油膜和白色镜面反光，以及蜡质、油腻、塑料或CG的不真实质感。只去油膜和白色镜面反光，保留原肤色固有明度与自然柔和高光；原肤色固有的亮度与自然柔光高光不是油膜，即使偏亮也须保留，不得一并压掉。皮肤改为真实哑光质感，细微毛孔与自然微纹理清晰可读，尤其额、鼻翼、颊；有皮下体积与透光，妆感薄透，不盖住毛孔。柔和自然光，面部无油腻感，无cg感。所有露出皮肤的质感须统一。哑光是指无油膜、无发白的镜面反光，不是把皮肤抹平，也不是压低中间调与肤色明度，更不是去掉自然柔和高光。
-
-同时修复皮肤以外的物料质感：头发、服装布料、脚饰、金属扣件、皮革、饰品等材质要重新生成正确贴图，质感真实，细节清晰；款式、花纹、形制与原图一致。衣服、头发的贴图材质质感要重新生成，避免出现重复性纹理、鱼鳞类纹理、噪点等等。只去除错误纹理：噪点、重复性纹理、鱼鳞类纹理、平铺感、规则阵列；此处「脏斑」仅指这类错误纹理，不得把身上的脏乱、污渍、破损清掉。禁止塑料感、玩具感、不自然的CG感。
-
-人物如果身上是脏乱的状态，不能去除，要保留；但是脏乱的材质也要真实。身上作为造型的脏乱状态必须保留，并把脏乱材质重新生成得真实。衣服、头发、配饰上的湿痕、水光、污渍、破损等如为服装或造型本身的设计，须原样保留，不得当作皮肤脏痕一起清除，也不得清掉；须修成真实物料的湿迹，如布料吸水、布纹变重、布面水光，不要修成皮肤脏痕。只清皮肤本身的脏、油腻与不真实质感。
-
-禁止磨皮、厚粉底、空洞无毛孔的塑料脸或蜡像脸。禁止给皮肤加油光。禁止改变构图、站位与背景。画幅须与原图一致，`,
-  },
-  {
-    id: 'sd55_scene',
-    label: '4. sd5.5场景洗图',
-    prompt: `参考图中场景重新生成同一画面，构图、机位、透视、空间布局、主体位置与原图一致。若原图存在建筑、物体或人物结构错误、透视扭曲、构件错位、残缺或崩坏，须按真实物理与结构逻辑修复为正确、完整、可成立的形态；人物解剖、比例、五官与四肢关系须正确，不得沿用错误。
-
-在锁定构图与结构的前提下，重新生成全部光影、材质与细节。整体光感须保持或略强于原图，不得压暗画面。光照须自然写实，符合真实物理，明确主光、环境光、反射光与阴影的方向、软硬和衰减；保留并加强原图中的光线能量，包括光束、透射光、反射光与高光，高光通透、干净、有能量，不要把高光修成发灰发闷的柔光。可按透视适度加强空气透视与空间纵深，疏密对比清楚，层次自然，光影具有设计感与观赏性。所有材质须重新生成正确贴图，质感真实，表面物理特性准确；去除噪点、脏斑、重复贴图、平铺感，以及鱼鳞状、规则阵列等错误纹理。细节增强，画质清晰锐利，结构、接缝、边缘与比例全部正确。（保持原图整体的色调不改变。）
-
-禁止出现瑕疵、错误纹理、错误贴图、错误结构、畸变、伪影与不自然的塑料感或CG感。最终画面：自然的暗部过渡、细腻的胶片色彩，但必须保住原图的亮度与光线能量，不得压低高光，也不得引入明显颗粒或模糊。16:9。`,
-  },
-]
-
 export interface AssetsPageProps {
   modalProjectId?: string
   modalAssetId?: string | null
+  modalDockLeftPct?: number | null
   onModalClose?: () => void
   onModalAssetsChanged?: () => void
 }
@@ -153,10 +112,12 @@ export interface AssetsPageProps {
 export function AssetsPage({
   modalProjectId,
   modalAssetId,
+  modalDockLeftPct = null,
   onModalClose,
   onModalAssetsChanged,
 }: AssetsPageProps = {}) {
   const isModalMode = Boolean(modalProjectId && onModalClose)
+  const isModalDockedLeft = Boolean(isModalMode && modalDockLeftPct && modalDockLeftPct > 0)
   const { projectId: routeProjectId } = useParams<{ projectId: string }>()
   const projectId = modalProjectId || routeProjectId
   const [searchParams] = useSearchParams()
@@ -170,6 +131,12 @@ export function AssetsPage({
     dataSyncVersion,
     providers,
     tasks,
+    splitCanvasOpen,
+    setSplitCanvasOpen,
+    splitCanvasMaximized,
+    setSplitCanvasMaximized,
+    splitLeftPct,
+    setSplitLeftPct,
   } = useStudio()
 
   const [project, setProject] = useState<Project | null>(null)
@@ -197,6 +164,7 @@ export function AssetsPage({
   const [detailRes, setDetailRes] = useState('2K')
   const [detailRatio, setDetailRatio] = useState('auto')
   const [detailQuality, setDetailQuality] = useState('标准画质')
+  const [detailFormat, setDetailFormat] = useState('png')
   const [refTab, setRefTab] = useState<'peers' | 'upload'>('peers')
   const [refDragging, setRefDragging] = useState(false)
   const [refUploading, setRefUploading] = useState(false)
@@ -242,6 +210,7 @@ export function AssetsPage({
   const [washRes, setWashRes] = useState('2K')
   const [washRatio, setWashRatio] = useState('16:9')
   const [washQuality, setWashQuality] = useState('标准画质')
+  const [washFormat, setWashFormat] = useState('png')
   const [washPresetId, setWashPresetId] = useState('banana_char')
   const [washPrompt, setWashPrompt] = useState(WASH_PRESETS[0].prompt)
   const [washSubmitting, setWashSubmitting] = useState(false)
@@ -250,6 +219,8 @@ export function AssetsPage({
   const [batchModelId, setBatchModelId] = useState('')
   const [batchRatio, setBatchRatio] = useState('auto')
   const [batchRes, setBatchRes] = useState('2K')
+  const [batchQuality, setBatchQuality] = useState('标准画质')
+  const [batchFormat, setBatchFormat] = useState('png')
   const [batchCatFilter, setBatchCatFilter] = useState<'all' | CategoryTab>('character')
   const [batchSearch, setBatchSearch] = useState('')
   const [batchSelectedIds, setBatchSelectedIds] = useState<string[]>([])
@@ -265,9 +236,10 @@ export function AssetsPage({
   const [excelLayout, setExcelLayout] = useState<'stacked' | 'single_row'>('stacked')
   const [excelExportPhase, setExcelExportPhase] = useState<'idle' | 'picking' | 'exporting'>('idle')
   const [zipExportPhase, setZipExportPhase] = useState<'idle' | 'picking' | 'packing'>('idle')
-  const [showSplitCanvas, setShowSplitCanvas] = useState(false)
-  const [canvasMaximized, setCanvasMaximized] = useState(false)
-  const [splitLeftPct, setSplitLeftPct] = useState(50)
+  const showSplitCanvas = isModalMode ? false : splitCanvasOpen
+  const setShowSplitCanvas = setSplitCanvasOpen
+  const canvasMaximized = isModalMode ? false : splitCanvasMaximized
+  const setCanvasMaximized = setSplitCanvasMaximized
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
   const [canvasDropTargetId, setCanvasDropTargetId] = useState<string | null>(null)
   const [canvasGridDropOver, setCanvasGridDropOver] = useState(false)
@@ -726,6 +698,9 @@ export function AssetsPage({
   const handleBatchGenerate = async () => {
     if (!projectId || batchSelectedIds.length === 0) return
     try {
+      const batchModelObj = imageCatalog.find((x) => x.key === (batchModelId || detailModelId))
+      const bqOpts = batchModelObj?.quality_options || []
+      const bfOpts = batchModelObj?.format_options || []
       const res = await api.batchGenerateAssets(
         projectId,
         undefined,
@@ -733,6 +708,8 @@ export function AssetsPage({
         batchRatio,
         batchRes,
         batchSelectedIds,
+        bqOpts.length > 0 ? (bqOpts.find((o) => o.value === batchQuality)?.value || bqOpts[0].value) : undefined,
+        bfOpts.length > 0 ? (bfOpts.find((o) => o.value === batchFormat)?.value || bfOpts[0].value) : undefined,
       )
       setShowBatchModal(false)
       await refreshTasks()
@@ -858,11 +835,22 @@ export function AssetsPage({
     setSubmittingAssetIds((prev) => (prev.includes(aid) ? prev : [...prev, aid]))
     try {
       await api.updateAsset(projectId, aid, { prompt: detailPrompt })
+      const dqOpts = activeImageModel?.quality_options || []
+      const dfOpts = activeImageModel?.format_options || []
+      const effDetailQ =
+        dqOpts.length > 0
+          ? dqOpts.find((o) => o.value === detailQuality)?.value ||
+            dqOpts.find((o) => o.value === 'medium' || o.value === '标准画质')?.value ||
+            dqOpts[0].value
+          : detailQuality
+      const effDetailFmt =
+        dfOpts.length > 0 ? dfOpts.find((o) => o.value === detailFormat)?.value || dfOpts[0].value : ''
       await api.generateAssetImage(projectId, aid, {
         provider_id: detailModelId || undefined,
         prompt: detailPrompt,
         resolution: detailRes,
-        quality: detailQuality,
+        quality: effDetailQ,
+        output_format: effDetailFmt,
         ratio: detailRatio,
         reference_asset_ids: refIds,
       })
@@ -1017,6 +1005,7 @@ export function AssetsPage({
         prompt: payload.prompt || undefined,
       })
       await loadData()
+      onModalAssetsChangedRef.current?.()
       notify(`已从画布无损替换「${targetAsset.name}」原图（旧图已保留至历史版本）`, 'success')
     } catch (e: any) {
       notify(e?.message || '从画布无损替换资产图失败', 'error')
@@ -1122,11 +1111,18 @@ export function AssetsPage({
 
           <div className="flex flex-1 overflow-hidden">
             {/* Center Preview + Bottom Variant & Version Strips */}
-            <div className="flex flex-1 flex-col overflow-hidden p-5 gap-4">
+            <div
+              className={`flex flex-1 min-w-0 flex-col overflow-hidden ${
+                isModalDockedLeft || showSplitCanvas ? 'p-3.5 gap-3' : 'p-5 gap-4'
+              }`}
+            >
               <div
                 onDragOver={(e) => {
                   e.preventDefault()
                   e.stopPropagation()
+                  if (isCanvasNodeDragEvent(e)) {
+                    e.dataTransfer.dropEffect = 'copy'
+                  }
                   if (!detailPreviewDragOver) setDetailPreviewDragOver(true)
                 }}
                 onDragLeave={(e) => {
@@ -1138,6 +1134,13 @@ export function AssetsPage({
                   e.preventDefault()
                   e.stopPropagation()
                   setDetailPreviewDragOver(false)
+                  if (isCanvasNodeDragEvent(e)) {
+                    const payload = readCanvasNodeDragPayload(e)
+                    if (payload && payload.kind === 'image') {
+                      handleCanvasDropReplaceAsset(selectedAsset, payload)
+                      return
+                    }
+                  }
                   const files = Array.from(e.dataTransfer.files || [])
                   const imgFile = files.find(
                     (f) =>
@@ -1551,7 +1554,13 @@ export function AssetsPage({
             </div>
 
             {/* Right Inspector */}
-            <aside className="flex w-[420px] shrink-0 flex-col border-l border-[var(--hairline)] bg-[var(--bg-surface)]/70 p-5 overflow-y-auto space-y-4">
+            <aside
+              className={`flex shrink-0 flex-col border-l border-[var(--hairline)] bg-[var(--bg-surface)]/70 overflow-y-auto space-y-4 ${
+                isModalDockedLeft || showSplitCanvas
+                  ? 'w-[280px] xl:w-[320px] p-3.5'
+                  : 'w-[420px] p-5'
+              }`}
+            >
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">生成参数</h3>
               </div>
@@ -1935,89 +1944,115 @@ export function AssetsPage({
                     </span>
                   )}
                 </div>
-                <select
-                  className="studio-input text-xs"
+                <ModelSelect
+                  capability="image"
+                  models={imageCatalog}
                   value={detailModelId}
-                  onChange={(e) => {
-                    const nextKey = e.target.value
+                  onChange={(nextKey) => {
                     setDetailModelId(nextKey)
                     setLastImageModelKey(nextKey)
                     const m = imageCatalog.find((x) => x.key === nextKey)
-                    if (m && m.resolutions.length > 0 && !m.resolutions.includes(detailRes)) {
-                      setDetailRes(m.resolutions[0])
+                    const defs = getDefaultImageModelParams(m)
+                    const forceDp = isDapengyouImageModel(m)
+                    if (forceDp || (m && m.resolutions.length > 0 && !m.resolutions.includes(detailRes))) {
+                      setDetailRes(defs.resolution)
+                    }
+                    const qOpts = m?.quality_options || []
+                    if (forceDp || (qOpts.length > 0 && !qOpts.some((o) => o.value === detailQuality))) {
+                      setDetailQuality(defs.quality)
+                    }
+                    const fOpts = m?.format_options || []
+                    if (forceDp || (fOpts.length > 0 && !fOpts.some((o) => o.value === detailFormat))) {
+                      setDetailFormat(defs.outputFormat || 'png')
                     }
                     const validRatios = (m?.allowed_ratios || []).filter((r) => r && r !== 'auto')
                     if (detailRatio !== 'auto' && validRatios.length > 0 && !validRatios.includes(detailRatio)) {
                       setDetailRatio('auto')
                     }
                   }}
-                >
-                  {imageCatalog.map((m) => (
-                    <option key={m.key} value={m.key}>
-                      {m.name} · {m.price_label}
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
 
-              <div
-                className={`grid gap-2 ${
-                  ['zhenzhen-image-g-v2.6-lowprice', 'tt-image-2.5', 'tt-image-2.6'].includes(
-                    activeImageModel?.model_id || '',
-                  )
-                    ? 'grid-cols-3'
-                    : 'grid-cols-2'
-                }`}
-              >
-                <div>
-                  <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">尺寸比例</label>
-                  <select
-                    className="studio-input text-xs"
-                    value={detailRatio}
-                    onChange={(e) => setDetailRatio(e.target.value)}
-                    title="自动：读取提示词内尺寸；指定具体比例时优先按此处比例生成"
-                  >
-                    <option value="auto">自动</option>
-                    {supportedImageRatios.map((r) => (
-                      <option key={r} value={r}>
-                        {r}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">分辨率</label>
-                  <select
-                    className="studio-input text-xs"
-                    value={detailRes}
-                    onChange={(e) => setDetailRes(e.target.value)}
-                  >
-                    {supportedImageRes.map((r) => (
-                      <option key={r} value={r}>
-                        {r}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                {['zhenzhen-image-g-v2.6-lowprice', 'tt-image-2.5', 'tt-image-2.6'].includes(
-                  activeImageModel?.model_id || '',
-                ) && (
-                  <div>
-                    <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">画质</label>
-                    <select
-                      className="studio-input text-xs"
-                      value={detailQuality}
-                      onChange={(e) => setDetailQuality(e.target.value)}
-                    >
-                      {['低画质', '标准画质', '高清画质'].map((q) => (
-                        <option key={q} value={q}>
-                          {q}
-                        </option>
-                      ))}
-                    </select>
+              {(() => {
+                const detailQOpts = activeImageModel?.quality_options || []
+                const detailFOpts = activeImageModel?.format_options || []
+                const effQ =
+                  detailQOpts.find((o) => o.value === detailQuality)?.value ||
+                  detailQOpts.find((o) => o.value === 'medium' || o.value === '标准画质')?.value ||
+                  detailQOpts[0]?.value ||
+                  ''
+                const effF =
+                  detailFOpts.find((o) => o.value === detailFormat)?.value ||
+                  detailFOpts[0]?.value ||
+                  ''
+                const colCount = 2 + (detailQOpts.length > 0 ? 1 : 0) + (detailFOpts.length > 0 ? 1 : 0)
+                return (
+                  <div className={`grid gap-2 ${colCount === 2 ? 'grid-cols-2' : colCount === 3 ? 'grid-cols-3' : 'grid-cols-2 sm:grid-cols-4'}`}>
+                    <div>
+                      <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">尺寸比例</label>
+                      <select
+                        className="studio-input text-xs"
+                        value={detailRatio}
+                        onChange={(e) => setDetailRatio(e.target.value)}
+                        title="自动：读取提示词内尺寸；指定具体比例时优先按此处比例生成"
+                      >
+                        <option value="auto">自动</option>
+                        {supportedImageRatios.map((r) => (
+                          <option key={r} value={r}>
+                            {r}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">分辨率</label>
+                      <select
+                        className="studio-input text-xs"
+                        value={detailRes}
+                        onChange={(e) => setDetailRes(e.target.value)}
+                      >
+                        {supportedImageRes.map((r) => (
+                          <option key={r} value={r}>
+                            {r}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {detailQOpts.length > 0 && (
+                      <div>
+                        <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">生成质量</label>
+                        <select
+                          className="studio-input text-xs"
+                          value={effQ}
+                          onChange={(e) => setDetailQuality(e.target.value)}
+                        >
+                          {detailQOpts.map((q) => (
+                            <option key={q.value} value={q.value}>
+                              {q.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    {detailFOpts.length > 0 && (
+                      <div>
+                        <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">输出格式</label>
+                        <select
+                          className="studio-input text-xs"
+                          value={effF}
+                          onChange={(e) => setDetailFormat(e.target.value)}
+                        >
+                          {detailFOpts.map((f) => (
+                            <option key={f.value} value={f.value}>
+                              {f.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                )
+              })()}
 
               <button
                 onClick={handleDetailGenerate}
@@ -2613,6 +2648,13 @@ export function AssetsPage({
           open={showCreateModal}
           onClose={() => setShowCreateModal(false)}
           projectId={projectId}
+          dockLeftPct={
+            showSplitCanvas && !canvasMaximized
+              ? splitLeftPct
+              : isModalDockedLeft
+                ? modalDockLeftPct
+                : null
+          }
           defaultCategory={createCategory}
           lockCategory
           title={
@@ -2664,18 +2706,28 @@ export function AssetsPage({
               {batchEligibleAssets.length} 项
               {(() => {
                 const m = imageCatalog.find((x) => x.key === batchModelId)
-                const opt = m?.resolution_options?.[0]
+                const opt =
+                  m?.resolution_options?.find((o) => o.value === batchRes) ||
+                  m?.resolution_options?.[0]
                 if (opt && opt.price > 0 && batchSelectedIds.length > 0) {
-                  const unit = m?.price_label?.includes('算力')
-                    ? '算力'
-                    : m?.price_label?.includes('积分')
-                      ? '积分'
-                      : ''
+                  const isRmb = Boolean(m?.price_label?.includes('¥'))
+                  const isUsd = !isRmb && Boolean(m?.price_label?.includes('$'))
+                  const unit =
+                    isRmb || isUsd
+                      ? ''
+                      : m?.price_label?.includes('算力')
+                        ? '算力'
+                        : m?.price_label?.includes('积分')
+                          ? '积分'
+                          : ''
                   const total = opt.price * batchSelectedIds.length
-                  const fmt =
-                    total < 1
-                      ? total.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')
-                      : total.toFixed(2).replace(/\.?0+$/, '')
+                  const fmt = isRmb
+                    ? `¥${total.toFixed(2)}`
+                    : isUsd
+                      ? `$${total < 0.1 ? total.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') : total.toFixed(2)}`
+                      : total < 1
+                        ? total.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')
+                        : total.toFixed(2).replace(/\.?0+$/, '')
                   return (
                     <span className="ml-2 rounded-md bg-amber-500/12 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-700 dark:text-amber-300">
                       预估 {fmt}
@@ -2711,25 +2763,30 @@ export function AssetsPage({
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
             <div className="sm:col-span-6">
               <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">生图模型</label>
-              <select
-                className="studio-input text-xs py-1.5"
+              <ModelSelect
+                capability="image"
+                models={imageCatalog}
+                className="py-1.5"
                 value={batchModelId}
-                onChange={(e) => {
-                  const nextKey = e.target.value
+                onChange={(nextKey) => {
                   setBatchModelId(nextKey)
                   setLastImageModelKey(nextKey)
                   const m = imageCatalog.find((x) => x.key === nextKey)
-                  if (m && m.resolutions.length > 0 && !m.resolutions.includes(batchRes)) {
-                    setBatchRes(m.resolutions[0])
+                  const defs = getDefaultImageModelParams(m)
+                  const forceDp = isDapengyouImageModel(m)
+                  if (forceDp || (m && m.resolutions.length > 0 && !m.resolutions.includes(batchRes))) {
+                    setBatchRes(defs.resolution)
+                  }
+                  const qOpts = m?.quality_options || []
+                  if (forceDp || (qOpts.length > 0 && !qOpts.some((o) => o.value === batchQuality))) {
+                    setBatchQuality(defs.quality)
+                  }
+                  const fOpts = m?.format_options || []
+                  if (forceDp || (fOpts.length > 0 && !fOpts.some((o) => o.value === batchFormat))) {
+                    setBatchFormat(defs.outputFormat || 'png')
                   }
                 }}
-              >
-                {imageCatalog.map((m) => (
-                  <option key={m.key} value={m.key}>
-                    {m.name} · {m.price_label}
-                  </option>
-                ))}
-              </select>
+              />
             </div>
             <div className="sm:col-span-3">
               <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">尺寸比例</label>
@@ -2776,6 +2833,59 @@ export function AssetsPage({
                 ))}
               </select>
             </div>
+            {(() => {
+              const bm = imageCatalog.find((x) => x.key === batchModelId)
+              const bqOpts = bm?.quality_options || []
+              const bfOpts = bm?.format_options || []
+              if (bqOpts.length === 0 && bfOpts.length === 0) return null
+              const effBq =
+                bqOpts.find((o) => o.value === batchQuality)?.value ||
+                bqOpts.find((o) => o.value === 'medium' || o.value === '标准画质')?.value ||
+                bqOpts[0]?.value ||
+                ''
+              const effBf =
+                bfOpts.find((o) => o.value === batchFormat)?.value || bfOpts[0]?.value || ''
+              return (
+                <>
+                  {bqOpts.length > 0 && (
+                    <div className="sm:col-span-6">
+                      <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                        生成质量
+                      </label>
+                      <select
+                        className="studio-input text-xs py-1.5"
+                        value={effBq}
+                        onChange={(e) => setBatchQuality(e.target.value)}
+                      >
+                        {bqOpts.map((q) => (
+                          <option key={q.value} value={q.value}>
+                            {q.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  {bfOpts.length > 0 && (
+                    <div className="sm:col-span-6">
+                      <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                        输出格式
+                      </label>
+                      <select
+                        className="studio-input text-xs py-1.5"
+                        value={effBf}
+                        onChange={(e) => setBatchFormat(e.target.value)}
+                      >
+                        {bfOpts.map((f) => (
+                          <option key={f.value} value={f.value}>
+                            {f.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </>
+              )
+            })()}
           </div>
 
           {/* Category Filter + Quick Select Controls */}
@@ -2954,14 +3064,20 @@ export function AssetsPage({
                 setSubmittingAssetIds((prev) => (prev.includes(aid) ? prev : [...prev, aid]))
                 try {
                   const chosen = imageCatalog.find((m) => m.key === washModelId)
-                  const washHasQuality = ['zhenzhen-image-g-v2.6-lowprice', 'tt-image-2.5', 'tt-image-2.6'].includes(
-                    chosen?.model_id || '',
-                  )
+                  const wqOpts = chosen?.quality_options || []
+                  const wfOpts = chosen?.format_options || []
                   await api.generateAssetImage(projectId, aid, {
                     provider_id: washModelId || undefined,
                     prompt: washPrompt.trim(),
                     resolution: washRes,
-                    quality: washHasQuality ? washQuality : undefined,
+                    quality:
+                      wqOpts.length > 0
+                        ? wqOpts.find((o) => o.value === washQuality)?.value || wqOpts[0].value
+                        : undefined,
+                    output_format:
+                      wfOpts.length > 0
+                        ? wfOpts.find((o) => o.value === washFormat)?.value || wfOpts[0].value
+                        : '',
                     ratio: washRatio,
                     mode: 'wash',
                     reference_asset_ids: [aid],
@@ -2991,9 +3107,15 @@ export function AssetsPage({
       >
         {(() => {
           const washModelObj = imageCatalog.find((x) => x.key === washModelId) || imageCatalog[0]
-          const washHasQuality = ['zhenzhen-image-g-v2.6-lowprice', 'tt-image-2.5', 'tt-image-2.6'].includes(
-            washModelObj?.model_id || '',
-          )
+          const washQOpts = washModelObj?.quality_options || []
+          const washFOpts = washModelObj?.format_options || []
+          const effWashQ =
+            washQOpts.find((o) => o.value === washQuality)?.value ||
+            washQOpts.find((o) => o.value === 'medium' || o.value === '标准画质')?.value ||
+            washQOpts[0]?.value ||
+            ''
+          const effWashF =
+            washFOpts.find((o) => o.value === washFormat)?.value || washFOpts[0]?.value || ''
           const washRatios = (
             washModelObj?.allowed_ratios || ['16:9', '9:16', '1:1', '4:3', '3:4']
           ).filter((r) => r && r !== 'auto')
@@ -3001,27 +3123,31 @@ export function AssetsPage({
           return (
             <div className="space-y-4">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
-                <div className={washHasQuality ? 'sm:col-span-5' : 'sm:col-span-6'}>
+                <div className="sm:col-span-6">
                   <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">洗图模型</label>
-                  <select
-                    className="studio-input text-xs"
+                  <ModelSelect
+                    capability="image"
+                    models={imageCatalog}
                     value={washModelId}
-                    onChange={(e) => {
-                      const nextKey = e.target.value
+                    onChange={(nextKey) => {
                       setWashModelId(nextKey)
                       setLastImageModelKey(nextKey)
                       const found = imageCatalog.find((x) => x.key === nextKey)
-                      if (found && found.resolutions.length > 0 && !found.resolutions.includes(washRes)) {
-                        setWashRes(found.resolutions[0])
+                      const defs = getDefaultImageModelParams(found)
+                      const forceDp = isDapengyouImageModel(found)
+                      if (forceDp || (found && found.resolutions.length > 0 && !found.resolutions.includes(washRes))) {
+                        setWashRes(defs.resolution)
+                      }
+                      const qOpts = found?.quality_options || []
+                      if (forceDp || (qOpts.length > 0 && !qOpts.some((o) => o.value === washQuality))) {
+                        setWashQuality(defs.quality)
+                      }
+                      const fOpts = found?.format_options || []
+                      if (forceDp || (fOpts.length > 0 && !fOpts.some((o) => o.value === washFormat))) {
+                        setWashFormat(defs.outputFormat || 'png')
                       }
                     }}
-                  >
-                    {imageCatalog.map((m) => (
-                      <option key={m.key} value={m.key}>
-                        {m.name} · {m.price_label}
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </div>
                 <div className="sm:col-span-3">
                   <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">尺寸比例</label>
@@ -3038,7 +3164,7 @@ export function AssetsPage({
                     ))}
                   </select>
                 </div>
-                <div className={washHasQuality ? 'sm:col-span-2' : 'sm:col-span-3'}>
+                <div className="sm:col-span-3">
                   <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">分辨率</label>
                   <select
                     className="studio-input text-xs"
@@ -3052,17 +3178,35 @@ export function AssetsPage({
                     ))}
                   </select>
                 </div>
-                {washHasQuality && (
-                  <div className="sm:col-span-2">
-                    <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">画质</label>
+                {washQOpts.length > 0 && (
+                  <div className="sm:col-span-6">
+                    <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">生成质量</label>
                     <select
                       className="studio-input text-xs"
-                      value={washQuality}
+                      value={effWashQ}
                       onChange={(e) => setWashQuality(e.target.value)}
                     >
-                      <option value="低画质">低画质</option>
-                      <option value="标准画质">标准画质</option>
-                      <option value="高清画质">高清画质</option>
+                      {washQOpts.map((q) => (
+                        <option key={q.value} value={q.value}>
+                          {q.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                {washFOpts.length > 0 && (
+                  <div className="sm:col-span-6">
+                    <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">输出格式</label>
+                    <select
+                      className="studio-input text-xs"
+                      value={effWashF}
+                      onChange={(e) => setWashFormat(e.target.value)}
+                    >
+                      {washFOpts.map((f) => (
+                        <option key={f.value} value={f.value}>
+                          {f.label}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 )}
@@ -3795,8 +3939,15 @@ export function AssetsPage({
   if (isModalMode) {
     return createPortal(
       <div
-        className="fixed inset-0 z-40 flex items-center justify-center p-4"
-        style={{ backgroundColor: 'rgba(15, 23, 42, 0.56)' }}
+        className={`fixed top-0 bottom-0 left-0 z-40 flex items-center justify-center ${
+          isModalDockedLeft ? 'p-2.5' : 'right-0 p-4'
+        }`}
+        style={{
+          width: isModalDockedLeft ? `${modalDockLeftPct}%` : undefined,
+          backgroundColor: isModalDockedLeft
+            ? 'rgba(15, 23, 42, 0.32)'
+            : 'rgba(15, 23, 42, 0.56)',
+        }}
         onMouseDown={(e) => {
           if (
             e.button === 0 &&
@@ -3815,7 +3966,11 @@ export function AssetsPage({
         }}
       >
         <div
-          className="flex h-[94vh] w-[96vw] max-w-[1520px] flex-col overflow-hidden rounded-3xl border border-[var(--hairline)]"
+          className={`flex flex-col overflow-hidden border border-[var(--hairline)] ${
+            isModalDockedLeft
+              ? 'h-[95vh] w-full rounded-2xl'
+              : 'h-[94vh] w-[96vw] max-w-[1520px] rounded-3xl'
+          }`}
           style={{
             backgroundColor: 'var(--bg-canvas)',
             boxShadow: 'var(--shadow-modal)',
@@ -3851,9 +4006,9 @@ export function AssetsPage({
                 ? 'bg-[var(--accent)] text-white shadow-sm'
                 : 'studio-btn'
             }`}
-            title="开启/关闭右侧本项目专属分屏画布（支持双向无损原图拖拽）"
+            title="开启/关闭右侧本项目通用画布分屏（本项目所有集共用同一画布，支持双向无损原图拖拽）"
           >
-            <LayoutGrid className="h-3.5 w-3.5" /> {showSplitCanvas ? '关闭画布' : '画布'}
+            <LayoutGrid className="h-3.5 w-3.5" /> {showSplitCanvas ? '关闭画布分屏' : '画布分屏'}
           </button>
           {!selectedAsset && (
             <>

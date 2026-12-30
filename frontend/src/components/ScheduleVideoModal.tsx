@@ -3,6 +3,8 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { api } from '../api/client'
 import { useStudio } from '../context/StudioContext'
 import type { CatalogModelItem, ScheduledVideoJob, Shot } from '../types'
+import { ModelSelect } from './ModelSelect'
+import { useSplitCanvasDockPct } from './OverlayPrimitives'
 import {
   getLastVideoModelKey,
   resolvePreferredCatalogKey,
@@ -106,6 +108,7 @@ export function SingleShotScheduleModal({
   onNotify,
 }: SingleShotScheduleModalProps) {
   const { confirmDelete } = useStudio()
+  const dockLeftPct = useSplitCanvasDockPct()
   const t = useScheduleTimeState(open)
   const [modelKey, setModelKey] = useState('')
   const [resolution, setResolution] = useState('720P')
@@ -162,8 +165,14 @@ export function SingleShotScheduleModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'rgba(15, 23, 42, 0.48)', backdropFilter: 'blur(8px)' }}
+      className={`fixed z-50 flex items-center justify-center ${
+        dockLeftPct ? 'top-0 bottom-0 left-0 p-3' : 'inset-0 p-4'
+      }`}
+      style={{
+        width: dockLeftPct ? `${dockLeftPct}%` : undefined,
+        backgroundColor: dockLeftPct ? 'rgba(15, 23, 42, 0.24)' : 'rgba(15, 23, 42, 0.48)',
+        backdropFilter: dockLeftPct ? undefined : 'blur(8px)',
+      }}
     >
       <div
         className="flex w-full max-w-md flex-col overflow-hidden rounded-3xl"
@@ -237,10 +246,11 @@ export function SingleShotScheduleModal({
           <div className="grid grid-cols-3 gap-2.5">
             <div className="col-span-2">
               <label className="mb-1 block text-xs text-[var(--text-secondary)]">模型</label>
-              <select
+              <ModelSelect
+                capability="video"
+                models={videoCatalog}
                 value={modelKey}
-                onChange={(e) => {
-                  const k = e.target.value
+                onChange={(k) => {
                   setModelKey(k)
                   setLastVideoModelKey(k)
                   const m = videoCatalog.find((x) => x.key === k)
@@ -248,14 +258,7 @@ export function SingleShotScheduleModal({
                     setResolution(m.resolutions[0])
                   }
                 }}
-                className="studio-input text-xs"
-              >
-                {videoCatalog.map((m) => (
-                  <option key={m.key} value={m.key}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
+              />
             </div>
             <div>
               <label className="mb-1 block text-xs text-[var(--text-secondary)]">清晰度</label>
@@ -353,6 +356,7 @@ export function BatchScheduleModal({
   onNotify,
 }: BatchScheduleModalProps) {
   const { confirmDelete } = useStudio()
+  const dockLeftPct = useSplitCanvasDockPct()
   const t = useScheduleTimeState(open)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [modelKey, setModelKey] = useState('')
@@ -420,8 +424,14 @@ export function BatchScheduleModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'rgba(15, 23, 42, 0.48)', backdropFilter: 'blur(8px)' }}
+      className={`fixed z-50 flex items-center justify-center ${
+        dockLeftPct ? 'top-0 bottom-0 left-0 p-3' : 'inset-0 p-4'
+      }`}
+      style={{
+        width: dockLeftPct ? `${dockLeftPct}%` : undefined,
+        backgroundColor: dockLeftPct ? 'rgba(15, 23, 42, 0.24)' : 'rgba(15, 23, 42, 0.48)',
+        backdropFilter: dockLeftPct ? undefined : 'blur(8px)',
+      }}
     >
       <div
         className="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-3xl"
@@ -559,10 +569,11 @@ export function BatchScheduleModal({
           <div className="grid grid-cols-12 gap-2.5">
             <div className="col-span-6">
               <label className="mb-1 block text-xs text-[var(--text-secondary)]">模型</label>
-              <select
+              <ModelSelect
+                capability="video"
+                models={videoCatalog}
                 value={modelKey}
-                onChange={(e) => {
-                  const k = e.target.value
+                onChange={(k) => {
                   setModelKey(k)
                   setLastVideoModelKey(k)
                   const m = videoCatalog.find((x) => x.key === k)
@@ -570,14 +581,7 @@ export function BatchScheduleModal({
                     setResolution(m.resolutions[0])
                   }
                 }}
-                className="studio-input text-xs"
-              >
-                {videoCatalog.map((m) => (
-                  <option key={m.key} value={m.key}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
+              />
             </div>
             <div className="col-span-3">
               <label className="mb-1 block text-xs text-[var(--text-secondary)]">清晰度</label>

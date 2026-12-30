@@ -7,6 +7,7 @@ import subprocess
 import uuid
 import zipfile
 from pathlib import Path
+from typing import Any
 
 from ..config import FFMPEG_BIN, get_project_dir, subprocess_no_window_kwargs, to_media_url
 
@@ -254,11 +255,11 @@ def detect_real_image_ext(content: bytes) -> str | None:
     return None
 
 
-def normalize_image_file_format(file_path: Path) -> Path:
+def normalize_image_file_format(file_path: Path, preserve_webp: bool = False) -> Path:
     """
     Ensure an image file on disk has a truthful extension matching its binary header.
     - JPEG bytes saved under .png -> renamed cleanly to .jpg (zero quality loss)
-    - WebP bytes -> converted losslessly to .png (Clip Studio Paint / older Photoshop compatibility)
+    - WebP bytes -> kept as .webp when preserve_webp=True, otherwise converted losslessly to .png
     - PNG bytes -> kept as .png
     """
     if not file_path.is_file():
@@ -272,6 +273,12 @@ def normalize_image_file_format(file_path: Path) -> Path:
         return file_path
     cur_ext = file_path.suffix.lower()
     if real_ext == ".webp":
+        if preserve_webp:
+            if cur_ext != ".webp":
+                target = file_path.with_suffix(".webp")
+                file_path.replace(target)
+                return target
+            return file_path
         try:
             from PIL import Image
             import io

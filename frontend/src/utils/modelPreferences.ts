@@ -39,6 +39,44 @@ export function setLastVideoModelKey(key: string | null | undefined): void {
   }
 }
 
+export function isDapengyouImageModel(model?: CatalogModelItem | null): boolean {
+  if (!model) return false
+  return (
+    model.provider_id.startsWith('prov_img_dp_') ||
+    (model.name || '').includes('大朋友AI') ||
+    (model.provider_name || '').includes('大朋友')
+  )
+}
+
+export function getDefaultImageModelParams(model?: CatalogModelItem | null): {
+  resolution: string
+  quality: string
+  outputFormat: string
+} {
+  const resolutions = model?.resolutions?.length ? model.resolutions : ['1K', '2K', '4K']
+  const qOpts = model?.quality_options || []
+  const fOpts = model?.format_options || []
+
+  if (isDapengyouImageModel(model)) {
+    const resolution = resolutions.includes('4K')
+      ? '4K'
+      : resolutions[resolutions.length - 1] || '4K'
+    const quality =
+      qOpts.find((o) => o.value === 'high')?.value || qOpts[0]?.value || 'high'
+    const outputFormat =
+      fOpts.find((o) => o.value === 'jpeg')?.value || fOpts[0]?.value || 'jpeg'
+    return { resolution, quality, outputFormat }
+  }
+
+  const resolution = resolutions.includes('2K') ? '2K' : resolutions[0] || '2K'
+  const quality =
+    qOpts.find((o) => o.value === 'medium' || o.value === '标准画质')?.value ||
+    qOpts[0]?.value ||
+    '标准画质'
+  const outputFormat = fOpts[0]?.value || ''
+  return { resolution, quality, outputFormat }
+}
+
 /**
  * Pick the first valid model key from preferred candidates that exists in `catalog`.
  */

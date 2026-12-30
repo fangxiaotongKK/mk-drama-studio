@@ -33,26 +33,156 @@ from .prompt_rules import (
 )
 
 
+_CONCURRENCY_SETTING_KEY = "task_concurrency_v1"
+
+_IMAGE_TASK_TYPES = frozenset(
+    {
+        "generate_asset_image",
+        "generate_keyframe",
+        "generate_canvas_image",
+        "hd_enhance_canvas_node",
+    }
+)
+_VIDEO_TASK_TYPES = frozenset(
+    {
+        "generate_video",
+        "generate_canvas_video",
+    }
+)
+
+_DEFAULT_CONCURRENCY: dict[str, int] = {
+    "image": 10,
+    "video": 10,
+    "other": 6,
+}
+
+_CONCURRENCY_BOUNDS: dict[str, tuple[int, int]] = {
+    "image": (1, 30),
+    "video": (1, 30),
+    "other": (1, 20),
+}
+
+
+def _clamp_concurrency(pool_name: str, value: Any) -> int:
+    lo, hi = _CONCURRENCY_BOUNDS[pool_name]
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = _DEFAULT_CONCURRENCY[pool_name]
+    return max(lo, min(hi, n))
+
+
+class _PoolState:
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.active = 0
+        self.queue: asyncio.Queue[str] = asyncio.Queue()
+        self.cond: asyncio.Condition | None = None
+
+    def ensure_cond(self) -> asyncio.Condition:
+        if self.cond is None:
+            self.cond = asyncio.Condition()
+        return self.cond
+
+
 class TaskQueueManager:
     def __init__(self) -> None:
-        self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._pools: dict[str, _PoolState] = {
+            name: _PoolState(limit) for name, limit in _DEFAULT_CONCURRENCY.items()
+        }
         self._workers: list[asyncio.Task] = []
+        self._running_tasks: set[asyncio.Task] = set()
         self._started = False
 
-    def start(self, concurrency: int = 3) -> None:
+    @staticmethod
+    def _pool_name_for_type(task_type: str | None) -> str:
+        t = (task_type or "").strip()
+        if t in _IMAGE_TASK_TYPES:
+            return "image"
+        if t in _VIDEO_TASK_TYPES:
+            return "video"
+        return "other"
+
+    def _load_saved_concurrency(self) -> dict[str, int]:
+        result = dict(_DEFAULT_CONCURRENCY)
+        try:
+            with db_session() as conn:
+                row = conn.execute(
+                    "SELECT value_json FROM app_settings WHERE key = ?",
+                    (_CONCURRENCY_SETTING_KEY,),
+                ).fetchone()
+            raw = loads(row["value_json"], {}) if row else {}
+            if isinstance(raw, dict):
+                for name in _DEFAULT_CONCURRENCY:
+                    if name in raw:
+                        result[name] = _clamp_concurrency(name, raw[name])
+        except Exception:
+            pass
+        return result
+
+    def _save_concurrency(self, limits: dict[str, int]) -> None:
+        ts = now_iso()
+        with db_session() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (_CONCURRENCY_SETTING_KEY, dumps(limits), ts),
+            )
+
+    def get_concurrency_config(self) -> dict[str, Any]:
+        return {
+            "image": self._pools["image"].limit,
+            "video": self._pools["video"].limit,
+            "other": self._pools["other"].limit,
+            "active": {name: pool.active for name, pool in self._pools.items()},
+            "queued": {name: pool.queue.qsize() for name, pool in self._pools.items()},
+            "limits": {name: [lo, hi] for name, (lo, hi) in _CONCURRENCY_BOUNDS.items()},
+            "defaults": dict(_DEFAULT_CONCURRENCY),
+        }
+
+    async def update_concurrency_config(
+        self,
+        *,
+        image: int | None = None,
+        video: int | None = None,
+        other: int | None = None,
+    ) -> dict[str, Any]:
+        updates = {"image": image, "video": video, "other": other}
+        new_limits: dict[str, int] = {}
+        for name, pool in self._pools.items():
+            val = updates[name]
+            next_limit = _clamp_concurrency(name, val) if val is not None else pool.limit
+            new_limits[name] = next_limit
+            cond = pool.ensure_cond()
+            async with cond:
+                pool.limit = next_limit
+                cond.notify_all()
+        self._save_concurrency(new_limits)
+        return self.get_concurrency_config()
+
+    def start(self, concurrency: int | None = None) -> None:
         if self._started:
             return
         self._started = True
+        saved = self._load_saved_concurrency()
+        for name, pool in self._pools.items():
+            pool.limit = saved[name]
+            pool.active = 0
+            pool.cond = asyncio.Condition()
         # Re-enqueue any queued/running tasks left over from previous shutdown
         with db_session() as conn:
             rows = conn.execute(
-                "SELECT id FROM tasks WHERE status IN ('queued', 'running') ORDER BY created_at ASC"
+                "SELECT id, task_type FROM tasks WHERE status IN ('queued', 'running') ORDER BY created_at ASC"
             ).fetchall()
             for r in rows:
                 conn.execute("UPDATE tasks SET status = 'queued', progress = 0 WHERE id = ?", (r["id"],))
-                self._queue.put_nowait(r["id"])
-        for i in range(concurrency):
-            self._workers.append(asyncio.create_task(self._worker_loop(i)))
+                pool_name = self._pool_name_for_type(r["task_type"])
+                self._pools[pool_name].queue.put_nowait(r["id"])
+        for pool_name in self._pools:
+            self._workers.append(asyncio.create_task(self._pool_dispatcher(pool_name)))
         self._workers.append(asyncio.create_task(self._scheduler_loop()))
 
     async def _dispatch_scheduled_job(self, job: dict[str, Any]) -> None:
@@ -121,6 +251,9 @@ class TaskQueueManager:
         for w in self._workers:
             w.cancel()
         self._workers.clear()
+        for t in list(self._running_tasks):
+            t.cancel()
+        self._running_tasks.clear()
         self._started = False
 
     def enqueue(
@@ -159,7 +292,8 @@ class TaskQueueManager:
                 ),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        self._queue.put_nowait(task_id)
+        pool_name = self._pool_name_for_type(task_type)
+        self._pools[pool_name].queue.put_nowait(task_id)
         return self._serialize_task(row)
 
     def retry(self, task_id: str) -> dict[str, Any]:
@@ -172,7 +306,8 @@ class TaskQueueManager:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if not row:
             raise KeyError("任务不存在")
-        self._queue.put_nowait(task_id)
+        pool_name = self._pool_name_for_type(row["task_type"])
+        self._pools[pool_name].queue.put_nowait(task_id)
         return self._serialize_task(row)
 
     @staticmethod
@@ -224,16 +359,32 @@ class TaskQueueManager:
         with db_session() as conn:
             conn.execute(f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?", params)
 
-    async def _worker_loop(self, worker_idx: int) -> None:
+    async def _pool_dispatcher(self, pool_name: str) -> None:
+        pool = self._pools[pool_name]
+        cond = pool.ensure_cond()
         while True:
-            task_id = await self._queue.get()
-            try:
-                await self._execute_task(task_id)
-            except Exception as exc:
-                err_msg = str(exc).strip() or f"{type(exc).__name__}（网络连接超时或中断）"
-                self._update_task(task_id, status="failed", progress=100, error_message=err_msg)
-            finally:
-                self._queue.task_done()
+            task_id = await pool.queue.get()
+            async with cond:
+                while pool.active >= pool.limit:
+                    await cond.wait()
+                pool.active += 1
+            runner = asyncio.create_task(self._run_pooled_task(pool_name, task_id))
+            self._running_tasks.add(runner)
+            runner.add_done_callback(self._running_tasks.discard)
+
+    async def _run_pooled_task(self, pool_name: str, task_id: str) -> None:
+        pool = self._pools[pool_name]
+        try:
+            await self._execute_task(task_id)
+        except Exception as exc:
+            err_msg = str(exc).strip() or f"{type(exc).__name__}（网络连接超时或中断）"
+            self._update_task(task_id, status="failed", progress=100, error_message=err_msg)
+        finally:
+            pool.queue.task_done()
+            cond = pool.ensure_cond()
+            async with cond:
+                pool.active = max(0, pool.active - 1)
+                cond.notify_all()
 
     async def _execute_task(self, task_id: str) -> None:
         with db_session() as conn:
@@ -269,6 +420,8 @@ class TaskQueueManager:
             result = await self._run_generate_canvas_image(provider_id, payload)
         elif task_type == "generate_canvas_video":
             result = await self._run_generate_canvas_video(provider_id, payload, task_id=task_id)
+        elif task_type == "hd_enhance_canvas_node":
+            result = await self._run_hd_enhance_canvas_node(payload)
         else:
             raise ValueError(f"未知任务类型: {task_type}")
 
@@ -298,6 +451,7 @@ class TaskQueueManager:
         raw_prompt = payload.get("prompt") or asset["prompt"] or asset["description"] or asset["name"]
         resolution = payload.get("resolution") or proj["image_resolution"] or "2K"
         quality = payload.get("quality") or "标准画质"
+        output_format = str(payload.get("output_format") or "").strip().lower()
         default_ratio = "1:1" if asset["category"] == "prop" else "16:9"
 
         # Resolve ratio: 'auto' reads ratio from prompt (fallback to category default);
@@ -367,6 +521,7 @@ class TaskQueueManager:
             ratio=ratio,
             resolution=resolution,
             quality=quality,
+            output_format=output_format,
             style_prompt="" if (is_wash or is_edit_ref) else proj["style_prompt"],
             reference_paths=ref_paths,
             extra={"mode": payload.get("mode", "auto")},
@@ -379,7 +534,7 @@ class TaskQueueManager:
                 conn.execute("UPDATE assets SET status = ?, updated_at = ? WHERE id = ?", (fallback_st, now_iso(), asset_id))
             raise
 
-        out_path = normalize_image_file_format(out_path)
+        out_path = normalize_image_file_format(out_path, preserve_webp=(output_format == "webp"))
         raw_media_url = to_media_url(out_path)
         final_path = out_path
         final_media_url = raw_media_url
@@ -1305,15 +1460,63 @@ class TaskQueueManager:
                 return
             nodes = loads(row["nodes_json"], [])
             changed = False
+            ts = now_iso()
             for n in nodes:
                 if isinstance(n, dict) and n.get("id") == node_id:
+                    versions = list(n.get("versions") or []) if isinstance(n.get("versions"), list) else []
+                    prev_url = (n.get("mediaUrl") or "").strip()
+                    if prev_url and not any(isinstance(v, dict) and v.get("mediaUrl") == prev_url for v in versions):
+                        versions.append({
+                            "id": f"ver_{uuid.uuid4().hex[:8]}",
+                            "mediaUrl": prev_url,
+                            "mediaPath": n.get("mediaPath"),
+                            "naturalWidth": n.get("naturalWidth"),
+                            "naturalHeight": n.get("naturalHeight"),
+                            "w": n.get("w"),
+                            "h": n.get("h"),
+                            "prompt": n.get("prompt"),
+                            "modelKey": n.get("modelKey"),
+                            "modelName": n.get("modelName"),
+                            "ratio": n.get("ratio"),
+                            "resolution": n.get("resolution"),
+                            "duration": n.get("duration"),
+                            "taskId": n.get("taskId"),
+                            "createdAt": ts,
+                        })
                     n.update(patch)
+                    new_url = (n.get("mediaUrl") or "").strip()
+                    if n.get("status") == "ready" and new_url:
+                        existing = next((v for v in versions if isinstance(v, dict) and v.get("mediaUrl") == new_url), None)
+                        if existing:
+                            n["activeVersionId"] = existing.get("id")
+                        else:
+                            vid = f"ver_{uuid.uuid4().hex[:8]}"
+                            versions.append({
+                                "id": vid,
+                                "mediaUrl": new_url,
+                                "mediaPath": n.get("mediaPath"),
+                                "naturalWidth": n.get("naturalWidth"),
+                                "naturalHeight": n.get("naturalHeight"),
+                                "w": n.get("w"),
+                                "h": n.get("h"),
+                                "prompt": n.get("prompt"),
+                                "modelKey": n.get("modelKey"),
+                                "modelName": n.get("modelName"),
+                                "ratio": n.get("ratio"),
+                                "resolution": n.get("resolution"),
+                                "duration": n.get("duration"),
+                                "taskId": n.get("taskId"),
+                                "createdAt": ts,
+                            })
+                            n["activeVersionId"] = vid
+                    if versions:
+                        n["versions"] = versions[-50:]
                     changed = True
                     break
             if changed:
                 conn.execute(
                     "UPDATE canvases SET nodes_json = ?, updated_at = ? WHERE id = ?",
-                    (dumps(nodes), now_iso(), canvas_id),
+                    (dumps(nodes), ts, canvas_id),
                 )
 
     async def _run_generate_canvas_image(
@@ -1339,6 +1542,7 @@ class TaskQueueManager:
         raw_prompt = str(payload.get("prompt") or "").strip()
         resolution = str(payload.get("resolution") or "2K")
         quality = str(payload.get("quality") or "标准画质")
+        output_format = str(payload.get("output_format") or "").strip().lower()
         ratio = str(payload.get("ratio") or "auto").strip()
         if not ratio or ratio.lower() == "auto":
             ratio = "auto"
@@ -1366,6 +1570,7 @@ class TaskQueueManager:
                 return f"@图片{slot}({aname})" if slot else f"@{aname}"
 
             prompt = token_re.sub(_replace_tok, raw_prompt)
+            prompt = _re.sub(r"@图(\d+)", r"@图片\1", prompt)
 
         out_dir = get_canvas_dir(canvas_id) / "generated"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1379,6 +1584,7 @@ class TaskQueueManager:
             ratio=ratio,
             resolution=resolution,
             quality=quality,
+            output_format=output_format,
             style_prompt="",
             reference_paths=ref_paths,
             extra={"mode": "edit_ref" if ref_paths else "auto"},
@@ -1389,7 +1595,7 @@ class TaskQueueManager:
             self._patch_canvas_node(canvas_id, node_id, {"status": "failed", "error": str(exc)[:260]})
             raise
 
-        out_path = normalize_image_file_format(out_path)
+        out_path = normalize_image_file_format(out_path, preserve_webp=(output_format == "webp"))
         media_url = to_media_url(out_path)
         nat_w, nat_h = 1024, 1024
         try:
@@ -1397,8 +1603,18 @@ class TaskQueueManager:
                 nat_w, nat_h = int(im.width), int(im.height)
         except Exception:
             pass
-        card_w = 300
-        card_h = max(180, min(460, round(card_w * (nat_h / max(1, nat_w))) + 44))
+        import math as _math
+        _aspect = max(1, nat_w) / max(1, nat_h)
+        _w = _math.sqrt(73000.0 * _aspect)
+        _h = _w / _aspect
+        if _w > 420.0:
+            _w = 420.0
+            _h = _w / _aspect
+        if _h > 420.0:
+            _h = 420.0
+            _w = _h * _aspect
+        card_w = max(80, round(_w))
+        card_h = max(80, round(_h))
         self._patch_canvas_node(
             canvas_id,
             node_id,
@@ -1415,6 +1631,135 @@ class TaskQueueManager:
             },
         )
         return {"canvas_id": canvas_id, "node_id": node_id, "media_url": media_url}
+
+    async def _run_hd_enhance_canvas_node(self, payload: dict[str, Any]) -> dict[str, Any]:
+        import re as _re
+        from PIL import Image as _Image
+        from ..routers.providers import (
+            DEFAULT_HD_ENHANCE_PROMPT,
+            _match_closest_standard_ratio,
+            _resolve_friendly_model_label,
+        )
+
+        canvas_id = str(payload.get("canvas_id") or "")
+        node_id = str(payload.get("node_id") or "")
+        src_path = Path(str(payload.get("source_path") or ""))
+        if not src_path.is_file():
+            self._patch_canvas_node(canvas_id, node_id, {"status": "failed", "error": "原图文件不存在"})
+            raise ValueError("原图文件不存在")
+
+        orig_w, orig_h = 1024, 1024
+        try:
+            with _Image.open(src_path) as im:
+                orig_w, orig_h = int(im.width), int(im.height)
+        except Exception:
+            pass
+
+        primary_key = str(payload.get("primary_model_key") or "").strip()
+        fallback_key = str(payload.get("fallback_model_key") or "").strip()
+        use_fallback = bool(payload.get("use_fallback", True))
+        ratio_cfg = str(payload.get("ratio") or "original").strip() or "original"
+        resolution = str(payload.get("resolution") or "2K").strip().upper() or "2K"
+        prompt = str(payload.get("prompt") or "").strip() or DEFAULT_HD_ENHANCE_PROMPT
+        prompt = _re.sub(r"@图(\d+)", r"@图片\1", prompt)
+
+        resolved_ratio = (
+            _match_closest_standard_ratio(orig_w, orig_h)
+            if ratio_cfg.lower() in ("original", "auto", "")
+            else ratio_cfg
+        )
+
+        out_dir = get_canvas_dir(canvas_id) / "generated"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        async def _invoke(model_key: str) -> Path:
+            override_model = None
+            if "::" in model_key:
+                actual_prov_id, override_model = model_key.split("::", 1)
+            else:
+                actual_prov_id = model_key or None
+            adapter, cfg = get_image_adapter(actual_prov_id)
+            if override_model:
+                cfg.model_name = override_model
+            out_path = out_dir / f"{node_id}_{uuid.uuid4().hex[:6]}.png"
+            req = ImageGenRequest(
+                prompt=prompt,
+                output_path=out_path,
+                title=f"画布高清_{node_id}",
+                category="scene",
+                ratio=resolved_ratio,
+                resolution=resolution,
+                quality="高清画质",
+                style_prompt="",
+                reference_paths=[str(src_path)],
+                extra={"mode": "edit_ref"},
+            )
+            await adapter.generate_image(req)
+            return normalize_image_file_format(out_path)
+
+        used_key = primary_key
+        used_fallback = False
+        out_path: Path | None = None
+        try:
+            out_path = await _invoke(primary_key)
+        except Exception as exc:
+            primary_err = str(exc)
+            if use_fallback and fallback_key and fallback_key != primary_key:
+                try:
+                    out_path = await _invoke(fallback_key)
+                    used_key = fallback_key
+                    used_fallback = True
+                except Exception as fb_exc:
+                    err_msg = f"默认模型失败：{primary_err[:140]}；备选模型失败：{str(fb_exc)[:140]}"
+                    self._patch_canvas_node(canvas_id, node_id, {"status": "failed", "error": err_msg})
+                    raise RuntimeError(err_msg) from fb_exc
+            else:
+                self._patch_canvas_node(canvas_id, node_id, {"status": "failed", "error": primary_err[:240]})
+                raise
+
+        media_url = to_media_url(out_path)
+        nat_w, nat_h = orig_w, orig_h
+        try:
+            with _Image.open(out_path) as im:
+                nat_w, nat_h = int(im.width), int(im.height)
+        except Exception:
+            pass
+        import math as _math
+        _aspect = max(1, nat_w) / max(1, nat_h)
+        _w = _math.sqrt(73000.0 * _aspect)
+        _h = _w / _aspect
+        if _w > 420.0:
+            _w = 420.0
+            _h = _w / _aspect
+        if _h > 420.0:
+            _h = 420.0
+            _w = _h * _aspect
+        card_w = max(80, round(_w))
+        card_h = max(80, round(_h))
+        model_label = _resolve_friendly_model_label(used_key)
+        self._patch_canvas_node(
+            canvas_id,
+            node_id,
+            {
+                "status": "ready",
+                "error": None,
+                "title": "高清",
+                "mediaUrl": media_url,
+                "mediaPath": str(out_path),
+                "naturalWidth": nat_w,
+                "naturalHeight": nat_h,
+                "w": card_w,
+                "h": card_h,
+                "modelName": model_label,
+            },
+        )
+        return {
+            "canvas_id": canvas_id,
+            "node_id": node_id,
+            "media_url": media_url,
+            "model_used": model_label,
+            "used_fallback": used_fallback,
+        }
 
     async def _run_generate_canvas_video(
         self, provider_id: str | None, payload: dict[str, Any], task_id: str | None = None
@@ -1484,6 +1829,7 @@ class TaskQueueManager:
                 return f"@音频{slot}({aname})" if kind == "audio" else f"@图片{slot}({aname})"
 
             prompt = token_re.sub(_replace_tok, raw_prompt)
+            prompt = _re.sub(r"@图(\d+)", r"@图片\1", prompt)
 
         def _persist_remote_id(rtid: str) -> None:
             if not rtid or not task_id:

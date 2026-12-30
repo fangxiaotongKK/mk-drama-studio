@@ -33,6 +33,7 @@ import { AppLayout } from '../components/AppLayout'
 import { CanvasImportToAssetModal } from '../components/CanvasImportToAssetModal'
 import { DialogueCheckModal } from '../components/DialogueCheckModal'
 import { ExportModal } from '../components/ExportModal'
+import { ModelSelect } from '../components/ModelSelect'
 import { FrameLabelerModal } from '../components/FrameLabelerModal'
 import { ImageLightboxModal } from '../components/ImageLightboxModal'
 import { InfiniteCanvasStudio } from '../components/InfiniteCanvasStudio'
@@ -111,6 +112,12 @@ export function ShotWorkbenchPage() {
     dataSyncVersion,
     providers,
     tasks,
+    splitCanvasOpen: showSplitCanvas,
+    setSplitCanvasOpen: setShowSplitCanvas,
+    splitCanvasMaximized: canvasMaximized,
+    setSplitCanvasMaximized: setCanvasMaximized,
+    splitLeftPct,
+    setSplitLeftPct,
   } = useStudio()
 
   const [project, setProject] = useState<Project | null>(null)
@@ -166,9 +173,6 @@ export function ShotWorkbenchPage() {
   const voiceReplaceInputRef = useRef<HTMLInputElement | null>(null)
   const [singleScheduleShot, setSingleScheduleShot] = useState<Shot | null>(null)
   const [showBatchScheduleModal, setShowBatchScheduleModal] = useState(false)
-  const [showSplitCanvas, setShowSplitCanvas] = useState(false)
-  const [canvasMaximized, setCanvasMaximized] = useState(false)
-  const [splitLeftPct, setSplitLeftPct] = useState(50)
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
   const [canvasDropAssetId, setCanvasDropAssetId] = useState<string | null>(null)
   const [canvasSidebarDropOver, setCanvasSidebarDropOver] = useState(false)
@@ -185,7 +189,6 @@ export function ShotWorkbenchPage() {
   const [labelerFps, setLabelerFps] = useState(24)
   const [labelerVideoDur, setLabelerVideoDur] = useState(0)
   const [labelerSeeking, setLabelerSeeking] = useState(false)
-  const [labelerEnhance, setLabelerEnhance] = useState(true)
   const [autoChainPlay, setAutoChainPlay] = useState(false)
   const [submittingShotIds, setSubmittingShotIds] = useState<string[]>([])
 
@@ -787,8 +790,8 @@ export function ShotWorkbenchPage() {
     setLabelerSeeking(true)
 
     try {
-      // Primary: decode exact lossless RGB24 PNG directly from source MP4 via backend FFmpeg
-      const res = await api.extractShotFramePreview(projectId, currentShot.id, ts, labelerEnhance)
+      // Primary: decode exact lossless RGB24 PNG directly from source MP4 via backend FFmpeg (1x original frame)
+      const res = await api.extractShotFramePreview(projectId, currentShot.id, ts, false)
       setLabelerFrameUrl(res.image_data_url)
       setLabelerTimestamp(res.timestamp_sec)
       setLabelerFps(res.fps || 24)
@@ -821,12 +824,11 @@ export function ShotWorkbenchPage() {
     notify('截取当前帧失败，请确认视频已生成完毕', 'error')
   }
 
-  const handleSeekLabelerFrame = async (nextTs: number, enhanceOverride?: boolean) => {
+  const handleSeekLabelerFrame = async (nextTs: number) => {
     if (!projectId || !currentShot) return
-    const useEnhance = enhanceOverride !== undefined ? enhanceOverride : labelerEnhance
     setLabelerSeeking(true)
     try {
-      const res = await api.extractShotFramePreview(projectId, currentShot.id, nextTs, useEnhance)
+      const res = await api.extractShotFramePreview(projectId, currentShot.id, nextTs, false)
       setLabelerFrameUrl(res.image_data_url)
       setLabelerTimestamp(res.timestamp_sec)
       if (res.fps) setLabelerFps(res.fps)
@@ -1105,9 +1107,9 @@ export function ShotWorkbenchPage() {
             className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
               showSplitCanvas ? 'bg-[var(--accent)] text-white shadow-sm' : 'studio-btn'
             }`}
-            title="开启/关闭右侧本集专属分屏画布（左右一分为二，支持无损双向拖拽）"
+            title="开启/关闭右侧本项目通用画布分屏（本项目所有集共用同一画布，支持无损双向拖拽）"
           >
-            <LayoutGrid className="h-3.5 w-3.5" /> {showSplitCanvas ? '关闭画布' : '画布'}
+            <LayoutGrid className="h-3.5 w-3.5" /> {showSplitCanvas ? '关闭画布分屏' : '画布分屏'}
           </button>
           <button
             onClick={() => setShowExportModal(true)}
@@ -1863,18 +1865,15 @@ export function ShotWorkbenchPage() {
                     <div className="flex flex-wrap items-center gap-2">
                       {/* Concrete Live Video Model Selector */}
                       <div className="flex items-center gap-1">
-                        <select
-                          className="max-w-[300px] rounded-xl bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] focus:outline-none"
+                        <ModelSelect
+                          capability="video"
+                          models={videoCatalog}
+                          compact
+                          className="max-w-[300px] rounded-xl px-3 py-1.5 text-xs"
                           value={draftVideoModel}
-                          onChange={(e) => handleModelChange(e.target.value)}
+                          onChange={(nextKey) => handleModelChange(nextKey)}
                           title="选择具体视频生成模型"
-                        >
-                          {videoCatalog.map((m) => (
-                            <option key={m.key} value={m.key}>
-                              {m.name} · {m.price_label}
-                            </option>
-                          ))}
-                        </select>
+                        />
                         <button
                           type="button"
                           onClick={() => loadVideoCatalog(true)}
@@ -2313,6 +2312,36 @@ export function ShotWorkbenchPage() {
                               <span className="text-[10px]">
                                 {v.resolution} {v.is_selected ? '✓' : ''}
                               </span>
+                              <button
+                                type="button"
+                                onClick={async (e) => {
+                                  e.stopPropagation()
+                                  if (!projectId || !currentShot) return
+                                  const ok = await confirmDelete({
+                                    title: '删除视频版本',
+                                    message: `确定永久删除版本「${v.label}」吗？\n删除后会同步清理对应的本地视频文件，不可恢复。`,
+                                    confirmLabel: '确认删除',
+                                  })
+                                  if (!ok) return
+                                  try {
+                                    const updated = await api.deleteShotVersion(
+                                      projectId,
+                                      currentShot.id,
+                                      v.id,
+                                    )
+                                    setShots((p) =>
+                                      p.map((s) => (s.id === updated.id ? updated : s)),
+                                    )
+                                    notify(`已删除版本：${v.label}`, 'success')
+                                  } catch (err: any) {
+                                    notify(err?.message || '删除版本失败', 'error')
+                                  }
+                                }}
+                                className="rounded-md p-0.5 text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] transition cursor-pointer"
+                                title="删除该视频版本并释放硬盘空间"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
                             </div>
                           </div>
                         )
@@ -2622,11 +2651,10 @@ export function ShotWorkbenchPage() {
             className="w-1.5 shrink-0 cursor-col-resize bg-[var(--hairline)] hover:bg-[var(--accent)] transition"
           />
         )}
-        {showSplitCanvas && projectId && episodeId && (
+        {showSplitCanvas && projectId && (
           <div className="flex-1 min-w-0 h-full overflow-hidden">
             <InfiniteCanvasStudio
-              key={episodeId}
-              scope="episode"
+              scope="project"
               projectId={projectId}
               episodeId={episodeId}
               episodeNumber={currentEp?.episode_number}
@@ -2899,11 +2927,6 @@ export function ShotWorkbenchPage() {
           fps={labelerFps}
           videoDuration={labelerVideoDur}
           seekingFrame={labelerSeeking}
-          enhanceFrame={labelerEnhance}
-          onToggleEnhanceFrame={(next) => {
-            setLabelerEnhance(next)
-            return handleSeekLabelerFrame(labelerTimestamp, next)
-          }}
           onSeekFrame={handleSeekLabelerFrame}
           shotOrderIndex={currentShot.order_index}
           shotPrompt={draftPrompt}
@@ -3199,6 +3222,7 @@ export function ShotWorkbenchPage() {
           open={showQuickAddAssetModal}
           onClose={() => setShowQuickAddAssetModal(false)}
           projectId={projectId}
+          dockLeftPct={showSplitCanvas && !canvasMaximized ? splitLeftPct : null}
           episodeNumber={currentEp?.episode_number ?? null}
           allEpisodeNumbers={episodes.map((e) => e.episode_number)}
           sceneCode={(() => {
@@ -3227,6 +3251,7 @@ export function ShotWorkbenchPage() {
         <AssetsPage
           modalProjectId={projectId}
           modalAssetId={editingAssetId}
+          modalDockLeftPct={showSplitCanvas && !canvasMaximized ? splitLeftPct : null}
           onModalClose={() => {
             setEditingAssetId(null)
             loadData()
@@ -3242,6 +3267,7 @@ export function ShotWorkbenchPage() {
           open={Boolean(replacingAsset)}
           onClose={() => setReplacingAsset(null)}
           projectId={projectId}
+          dockLeftPct={showSplitCanvas && !canvasMaximized ? splitLeftPct : null}
           replaceAsset={replacingAsset}
           defaultCategory={(replacingAsset?.category as WorkbenchAssetCategory) || leftTab}
           defaultResolution={project?.image_resolution || '2K'}

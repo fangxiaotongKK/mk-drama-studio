@@ -1,5 +1,20 @@
 import { X } from 'lucide-react'
 import React, { useEffect, useState } from 'react'
+import { useLocation } from 'react-router-dom'
+import { useStudio } from '../context/StudioContext'
+
+/**
+ * Returns the left pane width percentage when the right-hand project split canvas is currently visible,
+ * so non-canvas workbench modals dock cleanly over the left pane without covering or blurring the canvas.
+ */
+export function useSplitCanvasDockPct(allowOverSplitCanvas = false): number | null {
+  const { splitCanvasOpen, splitCanvasMaximized, splitLeftPct } = useStudio()
+  const { pathname } = useLocation()
+  if (allowOverSplitCanvas) return null
+  if (!splitCanvasOpen || splitCanvasMaximized) return null
+  if (!/^\/projects\/[^/]+\/(script|assets|episodes)(\/|$)/.test(pathname)) return null
+  return splitLeftPct
+}
 
 interface ModalProps {
   open: boolean
@@ -8,6 +23,8 @@ interface ModalProps {
   subtitle?: string
   maxWidthClass?: string
   disableBackdropBlur?: boolean
+  dockLeftPct?: number | null
+  allowOverSplitCanvas?: boolean
   children: React.ReactNode
   footer?: React.ReactNode
 }
@@ -17,6 +34,7 @@ interface ModalProps {
  * - 柔和不过暗的磨砂遮罩（避免底层发黑闪烁）
  * - 入场/退场严格对称的 Q 弹曲线，支持随时打断
  * - 支持点击空白区域 + Escape 键关闭
+ * - 分屏画布开启时自动停靠在左侧工坊区域，不遮挡、不模糊右侧画布（画布自身弹窗可通过 allowOverSplitCanvas 放开）
  */
 export function Modal({
   open,
@@ -25,9 +43,13 @@ export function Modal({
   subtitle,
   maxWidthClass = 'max-w-lg',
   disableBackdropBlur = false,
+  dockLeftPct = null,
+  allowOverSplitCanvas = false,
   children,
   footer,
 }: ModalProps) {
+  const autoDockLeftPct = useSplitCanvasDockPct(allowOverSplitCanvas)
+  const effectiveDockLeftPct = dockLeftPct ?? autoDockLeftPct
   const [mounted, setMounted] = useState(open)
   const [visible, setVisible] = useState(false)
 
@@ -54,14 +76,21 @@ export function Modal({
 
   if (!mounted) return null
 
+  const isDockedLeft = Boolean(effectiveDockLeftPct && effectiveDockLeftPct > 0)
+
   return (
     <div
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
-      style={{ backgroundColor: 'var(--overlay-backdrop)' }}
-      className={`fixed inset-0 z-50 flex items-center justify-center p-5 ${
-        disableBackdropBlur ? '' : 'backdrop-blur-[6px]'
+      style={{
+        width: isDockedLeft ? `${effectiveDockLeftPct}%` : undefined,
+        backgroundColor: isDockedLeft ? 'rgba(15, 23, 42, 0.24)' : 'var(--overlay-backdrop)',
+      }}
+      className={`fixed z-50 flex items-center justify-center ${
+        isDockedLeft ? 'top-0 bottom-0 left-0 p-3' : 'inset-0 p-5'
+      } ${
+        disableBackdropBlur || isDockedLeft ? '' : 'backdrop-blur-[6px]'
       } overlay-fade ${
         visible ? 'opacity-100' : 'opacity-0'
       }`}

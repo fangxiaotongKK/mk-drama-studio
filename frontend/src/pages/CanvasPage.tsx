@@ -1,22 +1,33 @@
 import {
+  Activity,
   Check,
+  Cpu,
+  Home,
   LayoutGrid,
   Loader2,
+  Moon,
   Pencil,
   Plus,
   Sparkles,
-  Trash2,
+  Sun,
   X,
 } from 'lucide-react'
 import React, { useCallback, useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { api } from '../api/client'
-import { AppLayout } from '../components/AppLayout'
 import { InfiniteCanvasStudio } from '../components/InfiniteCanvasStudio'
 import { useStudio } from '../context/StudioContext'
 import type { CanvasDoc, CanvasSummary } from '../types'
 
+/**
+ * LibTV-inspired Full-Bleed Standalone Canvas Page (/canvas):
+ * - Opens in its own independent browser tab when clicked from the studio navbar.
+ * - Single sleek top tab bar: Brand | [画布 1 ×] [画布 2 ×] [+] | Task Queue | API | Theme | Back to Studio
+ * - 100% of remaining viewport goes directly to the Infinite Canvas + slim left vertical rail!
+ */
 export function CanvasPage() {
-  const { notify, confirmDelete } = useStudio()
+  const { notify, confirmDelete, theme, toggleTheme, activeTaskCount, setTaskDrawerOpen } =
+    useStudio()
   const [canvases, setCanvases] = useState<CanvasSummary[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
   const [loadingList, setLoadingList] = useState(true)
@@ -29,7 +40,7 @@ export function CanvasPage() {
       try {
         const list = await api.listCanvases('global')
         if (list.length === 0 && selectFirstIfEmpty) {
-          const created = await api.createCanvas({ name: '自由创作画布 #1', scope: 'global' })
+          const created = await api.createCanvas({ name: '画布 1', scope: 'global' })
           setCanvases([created])
           setActiveId(created.id)
           return
@@ -54,12 +65,12 @@ export function CanvasPage() {
     setCreating(true)
     try {
       const created = await api.createCanvas({
-        name: `自由创作画布 #${canvases.length + 1}`,
+        name: `画布 ${canvases.length + 1}`,
         scope: 'global',
       })
-      setCanvases((prev) => [created, ...prev])
+      setCanvases((prev) => [...prev, created])
       setActiveId(created.id)
-      notify(`已新建画布「${created.name}」`, 'success')
+      notify(`已新建「${created.name}」`, 'success')
     } catch (e: any) {
       notify(e?.message || '新建画布失败', 'error')
     } finally {
@@ -81,7 +92,7 @@ export function CanvasPage() {
 
   const handleDeleteCanvas = async (c: CanvasSummary) => {
     const ok = await confirmDelete({
-      title: `删除画布「${c.name}」？`,
+      title: `关闭并删除「${c.name}」？`,
       message: '删除后该画布的节点排版将被移除（不会删除工坊资产库里的原始资产）。',
       confirmLabel: '确认删除',
     })
@@ -93,7 +104,7 @@ export function CanvasPage() {
       if (activeId === c.id) {
         setActiveId(nextList[0]?.id || null)
       }
-      notify(`已删除画布「${c.name}」`, 'info')
+      notify(`已删除「${c.name}」`, 'info')
     } catch (e: any) {
       notify(e?.message || '删除画布失败', 'error')
     }
@@ -117,47 +128,33 @@ export function CanvasPage() {
   }, [])
 
   return (
-    <AppLayout>
-      <div className="flex h-full w-full overflow-hidden">
-        {/* Left Standalone Canvas Switcher */}
-        <aside
-          className="flex w-60 shrink-0 flex-col border-r border-[var(--hairline)] overflow-hidden"
-          style={{ backgroundColor: 'var(--bg-surface)' }}
-        >
-          <div className="flex items-center justify-between border-b border-[var(--hairline)] px-3.5 py-3">
-            <div className="flex items-center gap-1.5">
-              <LayoutGrid className="h-4 w-4 text-[var(--accent)]" />
-              <span className="text-xs font-semibold text-[var(--text-primary)]">独立无限画布</span>
-            </div>
-            <button
-              type="button"
-              disabled={creating}
-              onClick={handleCreateCanvas}
-              className="studio-btn-primary px-2.5 py-1 text-[11px] disabled:opacity-50"
-              title="新建一个不绑定任何项目的自由创作画布"
-            >
-              {creating ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
-              新建
-            </button>
-          </div>
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* LibTV-Style Single Sleek Top Tab Bar */}
+      <header
+        className="z-30 flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--hairline)] px-3.5"
+        style={{ backgroundColor: 'var(--bg-surface)' }}
+      >
+        {/* Left: Brand + Multi-Canvas Tabs + New Tab Button */}
+        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+          <Link
+            to="/"
+            className="flex shrink-0 items-center gap-2 rounded-lg px-1.5 py-1 transition hover:bg-[var(--bg-hover)]"
+            title="返回 MK 短剧工坊首页"
+          >
+            <img src="/logo.png?v=2" alt="MK" className="h-6 w-6 object-contain" />
+            <span className="hidden sm:inline text-xs font-semibold tracking-wide text-[var(--text-primary)]">
+              MK 无限画布
+            </span>
+          </Link>
 
-          <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+          <div className="h-4 w-px shrink-0 bg-[var(--hairline)]" />
+
+          {/* Canvas Tabs Strip */}
+          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-0.5">
             {loadingList ? (
-              <div className="flex items-center justify-center gap-1.5 py-10 text-xs text-[var(--text-muted)]">
-                <Loader2 className="h-4 w-4 animate-spin" /> 加载中…
-              </div>
-            ) : canvases.length === 0 ? (
-              <div className="py-10 text-center space-y-2 text-xs text-[var(--text-muted)]">
-                <Sparkles className="mx-auto h-6 w-6 opacity-40" />
-                <div>暂无独立画布</div>
-                <button
-                  type="button"
-                  onClick={handleCreateCanvas}
-                  className="studio-btn-primary text-xs px-3 py-1.5"
-                >
-                  <Plus className="h-3.5 w-3.5" /> 新建画布
-                </button>
-              </div>
+              <span className="inline-flex items-center gap-1.5 px-2 text-xs text-[var(--text-muted)]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> 加载画布…
+              </span>
             ) : (
               canvases.map((c) => {
                 const active = activeId === c.id
@@ -166,60 +163,55 @@ export function CanvasPage() {
                   <div
                     key={c.id}
                     onClick={() => !isRenaming && setActiveId(c.id)}
-                    className={`group flex items-center gap-2.5 rounded-xl p-2 transition cursor-pointer ${
+                    onDoubleClick={() => {
+                      setRenamingId(c.id)
+                      setRenameDraft(c.name)
+                    }}
+                    title="单击切换画布，双击重命名"
+                    className={`group flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs transition cursor-pointer ${
                       active
-                        ? 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/40'
-                        : 'hover:bg-[var(--bg-hover)]'
+                        ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] font-semibold ring-1 ring-[var(--hairline)] shadow-sm'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                     }`}
                   >
-                    <div className="h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-[var(--bg-media)] flex items-center justify-center">
-                      {c.cover_url ? (
-                        <img src={c.cover_url} alt={c.name} className="h-full w-full object-cover" />
-                      ) : (
-                        <Sparkles className="h-4 w-4 text-[var(--text-muted)] opacity-45" />
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      {isRenaming ? (
-                        <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                          <input
-                            autoFocus
-                            value={renameDraft}
-                            onChange={(e) => setRenameDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') handleRenameCommit(c.id)
-                              if (e.key === 'Escape') setRenamingId(null)
-                            }}
-                            className="studio-input py-0.5 px-1.5 text-xs"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleRenameCommit(c.id)}
-                            className="rounded p-0.5 text-emerald-600 hover:bg-emerald-500/10"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setRenamingId(null)}
-                            className="rounded p-0.5 text-[var(--text-muted)]"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                            {c.name}
-                          </div>
-                          <div className="text-[10px] text-[var(--text-muted)]">
-                            {c.node_count} 个节点
-                          </div>
-                        </>
-                      )}
-                    </div>
-                    {!isRenaming && (
-                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition">
+                    <LayoutGrid
+                      className={`h-3 w-3 shrink-0 ${
+                        active ? 'text-[var(--accent)]' : 'opacity-60'
+                      }`}
+                    />
+                    {isRenaming ? (
+                      <div
+                        className="flex items-center gap-1"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          autoFocus
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onBlur={() => handleRenameCommit(c.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleRenameCommit(c.id)
+                            if (e.key === 'Escape') setRenamingId(null)
+                          }}
+                          className="w-24 rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs outline-none ring-1 ring-[var(--accent)]"
+                        />
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => handleRenameCommit(c.id)}
+                          className="text-emerald-600"
+                        >
+                          <Check className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <span className="max-w-[130px] truncate">{c.name}</span>
+                        {c.node_count > 0 && (
+                          <span className="rounded bg-[var(--bg-surface)] px-1 text-[10px] font-mono text-[var(--text-muted)]">
+                            {c.node_count}
+                          </span>
+                        )}
                         <button
                           type="button"
                           onClick={(e) => {
@@ -227,48 +219,122 @@ export function CanvasPage() {
                             setRenamingId(c.id)
                             setRenameDraft(c.name)
                           }}
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                          title="重命名画布"
+                          className="hidden rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] group-hover:inline-flex"
+                          title="重命名"
                         >
-                          <Pencil className="h-3 w-3" />
+                          <Pencil className="h-2.5 w-2.5" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            handleDeleteCanvas(c)
-                          }}
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
-                          title="删除画布"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
+                        {canvases.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleDeleteCanvas(c)
+                            }}
+                            className="rounded p-0.5 text-[var(--text-muted)] opacity-60 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] hover:opacity-100"
+                            title="删除画布"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 )
               })
             )}
-          </div>
-        </aside>
 
-        {/* Main Full-Height Infinite Canvas */}
-        <div className="flex-1 min-w-0 overflow-hidden">
-          {activeId ? (
-            <InfiniteCanvasStudio
-              key={activeId}
-              canvasId={activeId}
-              scope="global"
-              onCanvasUpdated={handleCanvasUpdated}
-            />
-          ) : (
-            <div className="flex h-full flex-col items-center justify-center gap-3 text-xs text-[var(--text-muted)]">
-              <Sparkles className="h-8 w-8 opacity-40" />
-              <div>点击左侧「新建」开始你的无限画布创作</div>
-            </div>
-          )}
+            <button
+              type="button"
+              disabled={creating}
+              onClick={handleCreateCanvas}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition cursor-pointer disabled:opacity-40"
+              title="新建独立画布"
+            >
+              {creating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-4 w-4" />}
+            </button>
+          </div>
         </div>
+
+        {/* Right: Studio Shortcuts + Task Queue + Theme */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Link
+            to="/"
+            className="studio-btn px-2.5 py-1 text-xs"
+            title="回到短剧工坊项目列表"
+          >
+            <Home className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span className="hidden md:inline">返回工坊</span>
+          </Link>
+
+          <Link
+            to="/providers"
+            className="studio-btn px-2.5 py-1 text-xs"
+            title="模型渠道、高清增强与系统配置"
+          >
+            <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span className="hidden lg:inline">配置</span>
+          </Link>
+
+          <button
+            type="button"
+            onClick={() => setTaskDrawerOpen(true)}
+            className="studio-btn px-2.5 py-1 text-xs cursor-pointer"
+            title="查看生成任务队列"
+          >
+            <Activity
+              className={`h-3.5 w-3.5 ${
+                activeTaskCount > 0 ? 'text-[var(--accent)] animate-pulse' : 'text-[var(--text-muted)]'
+              }`}
+            />
+            <span className="hidden sm:inline">队列</span>
+            <span
+              className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
+                activeTaskCount > 0 ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-muted)]'
+              }`}
+            >
+              {activeTaskCount > 0 ? activeTaskCount : '空闲'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleTheme}
+            className="studio-icon-btn h-7 w-7 shrink-0 bg-[var(--bg-subtle)]"
+            title={theme === 'dark' ? '切换浅色画布' : '切换深色画布（LibTV 风格）'}
+          >
+            {theme === 'dark' ? (
+              <Sun className="h-3.5 w-3.5 text-[var(--warning)]" />
+            ) : (
+              <Moon className="h-3.5 w-3.5 text-[var(--accent)]" />
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Full-Height Infinite Canvas Workspace */}
+      <div className="flex-1 min-h-0 overflow-hidden">
+        {activeId ? (
+          <InfiniteCanvasStudio
+            key={activeId}
+            canvasId={activeId}
+            scope="global"
+            onCanvasUpdated={handleCanvasUpdated}
+          />
+        ) : (
+          <div className="flex h-full flex-col items-center justify-center gap-3 text-xs text-[var(--text-muted)]">
+            <Sparkles className="h-8 w-8 opacity-40" />
+            <div>点击顶部「+」新建你的独立无限画布</div>
+            <button
+              type="button"
+              onClick={handleCreateCanvas}
+              className="studio-btn-primary text-xs px-4 py-1.5"
+            >
+              <Plus className="h-3.5 w-3.5" /> 新建画布
+            </button>
+          </div>
+        )}
       </div>
-    </AppLayout>
+    </div>
   )
 }

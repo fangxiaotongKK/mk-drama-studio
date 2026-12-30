@@ -14,6 +14,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Asset } from '../types'
 import { buildDefaultVoiceName } from '../utils/assetDisplay'
+import { useSplitCanvasDockPct } from './OverlayPrimitives'
 
 interface VoiceExtractModalProps {
   open: boolean
@@ -47,6 +48,7 @@ export function VoiceExtractModal({
   onBound,
   onNotify,
 }: VoiceExtractModalProps) {
+  const dockLeftPct = useSplitCanvasDockPct()
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const trackRef = useRef<HTMLDivElement | null>(null)
   const draggingRef = useRef<'none' | 'start' | 'end' | 'range'>('none')
@@ -333,8 +335,14 @@ export function VoiceExtractModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'rgba(15, 23, 42, 0.56)', backdropFilter: 'blur(8px)' }}
+      className={`fixed z-50 flex items-center justify-center ${
+        dockLeftPct ? 'top-0 bottom-0 left-0 p-3' : 'inset-0 p-4'
+      }`}
+      style={{
+        width: dockLeftPct ? `${dockLeftPct}%` : undefined,
+        backgroundColor: dockLeftPct ? 'rgba(15, 23, 42, 0.24)' : 'rgba(15, 23, 42, 0.56)',
+        backdropFilter: dockLeftPct ? undefined : 'blur(8px)',
+      }}
     >
       <div
         className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-3xl"

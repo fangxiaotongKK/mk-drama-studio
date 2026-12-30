@@ -4,8 +4,10 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  Columns2,
   Download,
   Loader2,
+  MoveRight,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -13,13 +15,23 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  ZoomIn,
 } from 'lucide-react'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { api } from '../api/client'
 import { useStudio } from '../context/StudioContext'
 import type { Asset } from '../types'
+import {
+  endAssetDrag,
+  isAssetDragEvent,
+  isCanvasNodeDragEvent,
+  readCanvasNodeDragPayload,
+  startAssetDrag,
+} from '../utils/canvasDrag'
 import { ensureVisionEngine } from '../utils/visionEngine'
 import { extractClipboardImageFiles } from '../utils/clipboardImage'
-import { Modal } from './OverlayPrimitives'
+import { FrameCompareLightbox } from './FrameCompareLightbox'
+import { Modal, useSplitCanvasDockPct } from './OverlayPrimitives'
 
 const LABEL_COLORS = [
   '#E85D4C',
@@ -55,8 +67,6 @@ interface FrameLabelerModalProps {
   fps?: number
   videoDuration?: number
   seekingFrame?: boolean
-  enhanceFrame?: boolean
-  onToggleEnhanceFrame?: (next: boolean) => Promise<void> | void
   onSeekFrame?: (nextTs: number) => Promise<void> | void
   shotOrderIndex: number
   shotPrompt: string
@@ -301,8 +311,6 @@ export function FrameLabelerModal({
   fps = 24,
   videoDuration = 0,
   seekingFrame = false,
-  enhanceFrame = true,
-  onToggleEnhanceFrame,
   onSeekFrame,
   shotOrderIndex,
   shotPrompt,
@@ -325,9 +333,17 @@ export function FrameLabelerModal({
   const [saving, setSaving] = useState(false)
   const [customImageUrl, setCustomImageUrl] = useState<string | null>(null)
   const [customImageName, setCustomImageName] = useState('')
+  const [enhancedImageUrl, setEnhancedImageUrl] = useState<string | null>(null)
+  const [enhancedMeta, setEnhancedMeta] = useState('')
+  const [enhancing, setEnhancing] = useState(false)
+  const [showCompareLightbox, setShowCompareLightbox] = useState(false)
+  const [showAllQuickNames, setShowAllQuickNames] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const customFileInputRef = useRef<HTMLInputElement | null>(null)
-  const effectiveFrameUrl = customImageUrl || frameDataUrl
+  const imgClickTimerRef = useRef<number | null>(null)
+  // Always keep clean untagged original image separate from AI-enhanced image
+  const cleanBaseImageUrl = customImageUrl || frameDataUrl
+  const effectiveFrameUrl = enhancedImageUrl || cleanBaseImageUrl
 
   // Drag / Resize state
   const dragRef = useRef<{
@@ -376,22 +392,32 @@ export function FrameLabelerModal({
     return matched
   }, [shotPrompt, characters])
 
-  // Quick-fill character chips (current shot prompt characters FIRST, then current episode characters)
-  const quickNames = useMemo(() => {
-    const names: string[] = []
-    const add = (n: string) => {
-      const clean = cleanCharDisplayName(n.trim())
-      if (clean && !names.includes(clean)) names.push(clean)
+  // Quick-fill character chips: STRICTLY current shot + current episode characters by default
+  const { episodeQuickNames, allQuickNames } = useMemo(() => {
+    const epNames: string[] = []
+    const allNames: string[] = []
+    const pushUnique = (arr: string[], raw: string) => {
+      const clean = cleanCharDisplayName(raw.trim())
+      if (clean && !arr.includes(clean)) arr.push(clean)
     }
-    for (const c of promptReferencedChars) add(c.name)
+    for (const c of promptReferencedChars) {
+      pushUnique(epNames, c.name)
+      pushUnique(allNames, c.name)
+    }
     for (const c of characters) {
       if (!episodeNumber || c.episode_tags.includes(episodeNumber)) {
-        add(c.name)
+        pushUnique(epNames, c.name)
       }
+      pushUnique(allNames, c.name)
     }
-    for (const c of characters) add(c.name)
-    return names
+    return {
+      episodeQuickNames: epNames.length > 0 ? epNames : allNames,
+      allQuickNames: allNames,
+    }
   }, [promptReferencedChars, characters, episodeNumber])
+
+  const quickNames = showAllQuickNames ? allQuickNames : episodeQuickNames
+  const hasMoreQuickNames = allQuickNames.length > episodeQuickNames.length
 
   const runAutoDetect = async (dataUrl: string) => {
     setDetecting(true)
@@ -534,10 +560,59 @@ export function FrameLabelerModal({
   const frameStepSec = 1 / Math.max(1, fps || 24)
 
   const handleStepFrame = (deltaSec: number) => {
-    if (!onSeekFrame || seekingFrame) return
+    if (!onSeekFrame || seekingFrame || enhancing) return
     const upper = videoDuration > 0 ? Math.max(0, videoDuration - frameStepSec) : timestampSec + Math.abs(deltaSec)
     const nextTs = Math.max(0, Math.min(upper, timestampSec + deltaSec))
+    setEnhancedImageUrl(null)
+    setEnhancedMeta('')
     onSeekFrame(nextTs)
+  }
+
+  const handleAiHdEnhance = async () => {
+    if (!cleanBaseImageUrl || enhancing || seekingFrame) return
+    setEnhancing(true)
+    setStatusMsg('正在提交无标签原图至高清增强生图模型，请稍候（默认模型失败将自动切备选）...')
+    try {
+      // CRITICAL: ALWAYS submit cleanBaseImageUrl (pure untagged original image, never tagged composite!)
+      const res = await api.hdEnhanceImage({
+        image_data_url: cleanBaseImageUrl,
+      })
+      setEnhancedImageUrl(res.image_data_url)
+      setEnhancedMeta(`${res.model_used} · ${res.width}×${res.height}`)
+      setImgDims({ w: res.width, h: res.height })
+      setTags([])
+      setSelectedId(null)
+      setEditingId(null)
+      if (res.used_fallback) {
+        notify(
+          `默认模型失败，已自动切换备选模型「${res.model_used}」完成高清增强，正在重新识别标人…`,
+          'info',
+        )
+      } else {
+        notify(
+          `高清增强完成（${res.model_used} · ${res.width}×${res.height}），正在重新识别人物打标…`,
+          'success',
+        )
+      }
+      await runAutoDetect(res.image_data_url)
+    } catch (e: any) {
+      const msg = e?.message || 'AI 高清增强失败'
+      setStatusMsg(`高清增强失败：${msg}`)
+      notify(msg, 'error')
+    } finally {
+      setEnhancing(false)
+    }
+  }
+
+  const handleRestoreOriginalBeforeEnhance = () => {
+    setEnhancedImageUrl(null)
+    setEnhancedMeta('')
+    if (cleanBaseImageUrl) {
+      setTags([])
+      setSelectedId(null)
+      setEditingId(null)
+      runAutoDetect(cleanBaseImageUrl)
+    }
   }
 
   const handleCustomImageFile = (file: File | null | undefined) => {
@@ -554,6 +629,8 @@ export function FrameLabelerModal({
         notify('读取自定义图片失败', 'error')
         return
       }
+      setEnhancedImageUrl(null)
+      setEnhancedMeta('')
       setCustomImageUrl(dataUrl)
       setCustomImageName(stem)
       setTags([])
@@ -566,6 +643,8 @@ export function FrameLabelerModal({
   }
 
   const handleRestoreVideoFrame = () => {
+    setEnhancedImageUrl(null)
+    setEnhancedMeta('')
     setCustomImageUrl(null)
     setCustomImageName('')
     if (frameDataUrl) {
@@ -581,6 +660,11 @@ export function FrameLabelerModal({
       autoDetectedSessionRef.current = false
       setCustomImageUrl(null)
       setCustomImageName('')
+      setEnhancedImageUrl(null)
+      setEnhancedMeta('')
+      setEnhancing(false)
+      setShowCompareLightbox(false)
+      setShowAllQuickNames(false)
       setDragOver(false)
       return
     }
@@ -821,9 +905,10 @@ export function FrameLabelerModal({
 
       const canvas = await canvasPromise
       const pngDataUrl = canvas.toDataURL('image/png')
+      const epPrefix = episodeNumber ? `EP${episodeNumber}-` : ''
       const nameTag = customImageUrl
-        ? `标人站位 · ${customImageName || `片段${shotOrderIndex}`}`
-        : `标人站位 · 片段${shotOrderIndex} (${timestampSec.toFixed(1)}s)`
+        ? `${epPrefix}标人站位-${customImageName || `片段${shotOrderIndex}`}`
+        : `${epPrefix}标人站位-片段${shotOrderIndex}（${timestampSec.toFixed(1)}s）`
 
       const [copied] = await Promise.all([
         copyPromise,
@@ -850,9 +935,10 @@ export function FrameLabelerModal({
       const pngDataUrl = await compositeFullResPng()
       const a = document.createElement('a')
       a.href = pngDataUrl
+      const epPrefix = episodeNumber ? `EP${episodeNumber}-` : ''
       a.download = customImageUrl
-        ? `标人站位_${customImageName || `片段${shotOrderIndex}`}.png`
-        : `标人站位_片段${shotOrderIndex}_${timestampSec.toFixed(1)}s.png`
+        ? `${epPrefix}标人站位-${customImageName || `片段${shotOrderIndex}`}.png`
+        : `${epPrefix}标人站位-片段${shotOrderIndex}（${timestampSec.toFixed(1)}s）.png`
       a.click()
       notify('已下载高清标人 PNG', 'success')
     } catch (e: any) {
@@ -861,8 +947,51 @@ export function FrameLabelerModal({
   }
 
   const selectedTag = tags.find((t) => t.id === selectedId) || null
+  const splitDockPct = useSplitCanvasDockPct()
+  const dragFrameName = (() => {
+    const epPrefix = episodeNumber ? `EP${episodeNumber}-` : ''
+    return customImageUrl
+      ? `${epPrefix}截帧-${customImageName || `片段${shotOrderIndex}`}`
+      : `${epPrefix}截帧-片段${shotOrderIndex}（${timestampSec.toFixed(1)}s）`
+  })()
+
+  const handleDragFrameToCanvas = (e: React.DragEvent) => {
+    if (!effectiveFrameUrl) return
+    e.stopPropagation()
+    startAssetDrag(e, {
+      kind: 'image',
+      name: dragFrameName,
+      mediaUrl: effectiveFrameUrl,
+    })
+  }
+
+  const handleDropIntoFrameLabeler = async (e: React.DragEvent) => {
+    e.preventDefault()
+    setDragOver(false)
+    // Ignore self-drags initiated from the frame image heading out to the canvas
+    if (isAssetDragEvent(e)) return
+    if (isCanvasNodeDragEvent(e)) {
+      const payload = readCanvasNodeDragPayload(e)
+      if (payload && payload.kind === 'image' && payload.mediaUrl) {
+        try {
+          const resp = await fetch(payload.mediaUrl)
+          const blob = await resp.blob()
+          const ext = (blob.type || 'image/png').includes('jpeg') ? 'jpg' : 'png'
+          const safeName = (payload.name || '画布图片').replace(/[\\/:*?"<>|]/g, '_')
+          const file = new File([blob], `${safeName}.${ext}`, { type: blob.type || 'image/png' })
+          handleCustomImageFile(file)
+        } catch (err: any) {
+          notify(err?.message || '从画布载入图片失败', 'error')
+        }
+      }
+      return
+    }
+    const f = e.dataTransfer.files?.[0]
+    if (f) handleCustomImageFile(f)
+  }
 
   return (
+    <>
     <Modal
       open={open}
       onClose={onClose}
@@ -985,27 +1114,49 @@ export function FrameLabelerModal({
                       </button>
                     </div>
                   )}
-                  {onToggleEnhanceFrame && (
-                    <button
-                      type="button"
-                      disabled={seekingFrame}
-                      onClick={() => onToggleEnhanceFrame(!enhanceFrame)}
-                      className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1 text-[11px] font-medium transition cursor-pointer disabled:opacity-50 ${
-                        enhanceFrame
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent)]/35'
-                          : 'studio-btn text-[var(--text-secondary)]'
-                      }`}
-                      title="开启 2× 超分锐化增强（弥补浏览器视频超分与静态帧的清晰度落差）；点击可切换原片 1× 帧"
-                    >
-                      <Sparkles className="h-3 w-3" />
-                      {enhanceFrame ? '高清增强 2×' : '原片 1×'}
-                    </button>
-                  )}
                 </>
               )}
               <button
                 type="button"
-                disabled={detecting || seekingFrame}
+                disabled={enhancing || seekingFrame || !cleanBaseImageUrl}
+                onClick={handleAiHdEnhance}
+                className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1 text-[11px] font-medium transition cursor-pointer disabled:opacity-50 ${
+                  enhancedImageUrl
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent)]/35'
+                    : 'studio-btn text-[var(--accent-text)]'
+                }`}
+                title="使用「配置 → 高清增强」设定的生图模型重绘无标签原图（失败自动切换备选），高清完成后自动重新识别贴标签"
+              >
+                {enhancing ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3 w-3" />
+                )}
+                {enhancing ? '高清增强中…' : '高清增强'}
+              </button>
+              {enhancedImageUrl && !enhancing && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowCompareLightbox(true)}
+                    className="inline-flex items-center gap-1 rounded-xl bg-indigo-500/15 px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-text)] hover:bg-indigo-500/25 transition cursor-pointer"
+                    title="打开原图与高清增强后图片 1:1 并排/卷帘同步放大对比"
+                  >
+                    <Columns2 className="h-3 w-3" /> 1:1 对比
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRestoreOriginalBeforeEnhance}
+                    className="studio-btn text-[11px] py-1 px-2 text-[var(--text-secondary)] cursor-pointer"
+                    title={`当前为高清图（${enhancedMeta}），点击恢复原图`}
+                  >
+                    <RotateCcw className="h-3 w-3" /> 原图
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                disabled={detecting || seekingFrame || enhancing}
                 onClick={() => customFileInputRef.current?.click()}
                 className="studio-btn text-[11px] py-1 px-2.5 text-[var(--accent-text)] cursor-pointer disabled:opacity-50"
                 title="上传自己做好的站位图（也支持直接拖拽图片到画面或 Ctrl+V 粘贴），自动识别打姓名标签"
@@ -1024,7 +1175,7 @@ export function FrameLabelerModal({
               />
               <button
                 onClick={() => effectiveFrameUrl && runAutoDetect(effectiveFrameUrl)}
-                disabled={detecting || seekingFrame || !effectiveFrameUrl}
+                disabled={detecting || seekingFrame || enhancing || !effectiveFrameUrl}
                 className="studio-btn text-[11px] py-1 px-2.5"
               >
                 <RefreshCw className="h-3 w-3" /> 重新识别
@@ -1034,6 +1185,7 @@ export function FrameLabelerModal({
 
           <div
             onDragOver={(e) => {
+              if (isAssetDragEvent(e)) return
               e.preventDefault()
               if (!dragOver) setDragOver(true)
             }}
@@ -1042,12 +1194,7 @@ export function FrameLabelerModal({
                 setDragOver(false)
               }
             }}
-            onDrop={(e) => {
-              e.preventDefault()
-              setDragOver(false)
-              const f = e.dataTransfer.files?.[0]
-              if (f) handleCustomImageFile(f)
-            }}
+            onDrop={handleDropIntoFrameLabeler}
             className={`relative flex flex-1 items-center justify-center rounded-2xl p-3 overflow-hidden transition ${
               dragOver ? 'ring-2 ring-[var(--accent)]' : ''
             }`}
@@ -1056,14 +1203,36 @@ export function FrameLabelerModal({
             {dragOver && (
               <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-[var(--accent)]/15 backdrop-blur-[2px]">
                 <div className="rounded-2xl bg-[var(--bg-elevated)] px-5 py-3 text-xs font-semibold text-[var(--accent-text)] shadow-lg inline-flex items-center gap-2">
-                  <Upload className="h-4 w-4" /> 松手载入自定义站位图并自动打名
+                  <Upload className="h-4 w-4" /> 松手载入图片并自动打名
+                </div>
+              </div>
+            )}
+            {enhancing && (
+              <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 bg-black/45 backdrop-blur-[2px]">
+                <div className="rounded-2xl bg-[var(--bg-elevated)] px-5 py-3.5 text-xs font-semibold text-[var(--text-primary)] shadow-xl inline-flex items-center gap-2.5 border border-[var(--hairline)]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                  <span>AI 高清增强重绘中（提交无标签原图），完成后自动重新识别标人…</span>
                 </div>
               </div>
             )}
             {effectiveFrameUrl && (
               <div
                 ref={stageRef}
+                onClick={(e) => {
+                  if (e.target !== e.currentTarget && (e.target as HTMLElement).tagName !== 'IMG') {
+                    return
+                  }
+                  if (imgClickTimerRef.current) window.clearTimeout(imgClickTimerRef.current)
+                  imgClickTimerRef.current = window.setTimeout(() => {
+                    imgClickTimerRef.current = null
+                    setShowCompareLightbox(true)
+                  }, 210)
+                }}
                 onDoubleClick={(e) => {
+                  if (imgClickTimerRef.current) {
+                    window.clearTimeout(imgClickTimerRef.current)
+                    imgClickTimerRef.current = null
+                  }
                   if (e.target !== e.currentTarget && (e.target as HTMLElement).tagName !== 'IMG') {
                     return
                   }
@@ -1073,12 +1242,15 @@ export function FrameLabelerModal({
                     (e.clientY - rect.top) / rect.height,
                   )
                 }}
-                className="relative inline-block max-h-[60vh] select-none overflow-hidden rounded-xl shadow-lg"
+                className="group/frame relative inline-block max-h-[60vh] select-none overflow-hidden rounded-xl shadow-lg cursor-grab active:cursor-grabbing"
+                title="按住图片可直接拖到右侧画布编辑 · 单击放大查看原图 · 双击添加手动姓名标签"
               >
                 <img
                   src={effectiveFrameUrl}
                   alt="Captured frame"
-                  draggable={false}
+                  draggable
+                  onDragStart={handleDragFrameToCanvas}
+                  onDragEnd={endAssetDrag}
                   onLoad={(e) => {
                     const nw = e.currentTarget.naturalWidth
                     const nh = e.currentTarget.naturalHeight
@@ -1092,6 +1264,51 @@ export function FrameLabelerModal({
                   }}
                   className="block max-h-[60vh] max-w-full w-auto object-contain"
                 />
+
+                {/* Top-Left Drag-to-Canvas Handle Badge (Lossless Original Frame) */}
+                {splitDockPct != null && (
+                  <div
+                    draggable
+                    onDragStart={handleDragFrameToCanvas}
+                    onDragEnd={endAssetDrag}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute left-2 top-2 z-20 inline-flex items-center gap-1 rounded-lg bg-[var(--accent)]/90 px-2 py-1 text-[11px] font-medium text-white shadow-md backdrop-blur-sm transition hover:bg-[var(--accent)] cursor-grab active:cursor-grabbing"
+                    title="按住此按钮或直接拖住截帧图片，拖到右侧画布中无损编辑（编辑完可再拖回此处标人）"
+                  >
+                    <MoveRight className="h-3.5 w-3.5" /> 拖到画布
+                  </div>
+                )}
+
+                {/* Top-Right Quick Full-Res Viewer / 1:1 Compare Button */}
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    if (imgClickTimerRef.current) {
+                      window.clearTimeout(imgClickTimerRef.current)
+                      imgClickTimerRef.current = null
+                    }
+                    setShowCompareLightbox(true)
+                  }}
+                  className="absolute right-2 top-2 z-20 inline-flex items-center gap-1 rounded-lg bg-black/60 px-2 py-1 text-[11px] font-medium text-white backdrop-blur-sm opacity-85 transition hover:bg-black/80 hover:opacity-100 cursor-pointer"
+                  title={
+                    enhancedImageUrl
+                      ? '放大查看并与原图进行 1:1 细节对比'
+                      : '点击查看无损原图（支持放大缩小与拖动）'
+                  }
+                >
+                  {enhancedImageUrl ? (
+                    <>
+                      <Columns2 className="h-3.5 w-3.5" /> 1:1 对比
+                    </>
+                  ) : (
+                    <>
+                      <ZoomIn className="h-3.5 w-3.5" /> 查看原图
+                    </>
+                  )}
+                </button>
 
                 {tags.map((tag) => {
                   const isSel = tag.id === selectedId
@@ -1216,15 +1433,32 @@ export function FrameLabelerModal({
         </div>
 
         {/* Right Controls: Quick Character Chips, Tag List & Colors */}
-        <div className="flex w-full lg:w-80 shrink-0 flex-col gap-2.5 min-h-0 overflow-hidden">
+        <div
+          className={`flex w-full shrink-0 flex-col gap-2.5 min-h-0 overflow-hidden ${
+            splitDockPct != null ? 'lg:w-60 xl:w-72' : 'lg:w-80'
+          }`}
+        >
           {/* Quick Character Name Chips */}
           {quickNames.length > 0 && (
             <div className="card-subtle shrink-0 p-2.5 space-y-1.5">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
-                <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-                点击秒填选中标签名字
+              <div className="flex items-center justify-between gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  {episodeNumber && !showAllQuickNames
+                    ? `本集人物候选（第${episodeNumber}集）`
+                    : '点击秒填选中标签名字'}
+                </span>
+                {hasMoreQuickNames && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllQuickNames((v) => !v)}
+                    className="text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer shrink-0"
+                  >
+                    {showAllQuickNames ? '仅看本集' : `全部(${allQuickNames.length})`}
+                  </button>
+                )}
               </div>
-              <div className="flex max-h-20 flex-wrap gap-1.5 overflow-y-auto pr-0.5">
+              <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto pr-0.5">
                 {quickNames.map((qn) => (
                   <button
                     key={qn}
@@ -1351,5 +1585,18 @@ export function FrameLabelerModal({
         </div>
       </div>
     </Modal>
+    <FrameCompareLightbox
+      open={showCompareLightbox}
+      originalUrl={cleanBaseImageUrl}
+      enhancedUrl={enhancedImageUrl}
+      enhancedMeta={enhancedMeta}
+      title={
+        enhancedImageUrl
+          ? `片段 #${shotOrderIndex} · 原图 vs 高清增强 1:1 对比`
+          : `片段 #${shotOrderIndex} · 查看无损原图`
+      }
+      onClose={() => setShowCompareLightbox(false)}
+    />
+    </>
   )
 }

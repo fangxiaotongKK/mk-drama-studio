@@ -1,5 +1,6 @@
-import { CheckCircle2, Clock, Download, Loader2, RefreshCw, Trash2, Volume2, VolumeX, XCircle } from 'lucide-react'
+import { CheckCircle2, Clock, Download, Gauge, Loader2, RefreshCw, Trash2, Volume2, VolumeX, XCircle } from 'lucide-react'
 import { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import { useStudio } from '../context/StudioContext'
 import type { StudioTask } from '../types'
@@ -32,6 +33,7 @@ function formatTaskDuration(startIso?: string | null, endIso?: string | null): s
 }
 
 export function TaskDrawer() {
+  const navigate = useNavigate()
   const {
     tasks,
     taskDrawerOpen,
@@ -110,6 +112,17 @@ export function TaskDrawer() {
       subtitle="批量生成进度、一键追回与失败重试"
       headerRight={
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              setTaskDrawerOpen(false)
+              navigate('/providers?tab=concurrency')
+            }}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition cursor-pointer"
+            title="前往「配置 → 并发控制」实时调整生图与视频并发数"
+          >
+            <Gauge className="h-3.5 w-3.5 text-[var(--accent)]" /> 并发设置
+          </button>
           <button
             type="button"
             onClick={() => {

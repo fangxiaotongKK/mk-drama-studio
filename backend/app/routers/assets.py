@@ -54,6 +54,7 @@ class GenerateAssetBody(BaseModel):
     prompt: str | None = None
     resolution: str | None = None
     quality: str = "标准画质"
+    output_format: str = ""
     ratio: str | None = None
     mode: str = "auto"
     reference_asset_ids: list[str] = Field(default_factory=list)
@@ -480,6 +481,7 @@ def generate_asset_image(project_id: str, asset_id: str, body: GenerateAssetBody
             "prompt": body.prompt,
             "resolution": body.resolution,
             "quality": body.quality,
+            "output_format": body.output_format,
             "ratio": body.ratio,
             "mode": body.mode,
             "reference_paths": ref_paths,
@@ -498,6 +500,8 @@ def batch_generate_assets(
     provider_id: str | None = None,
     ratio: str | None = None,
     resolution: str | None = None,
+    quality: str | None = None,
+    output_format: str | None = None,
     body: BatchGenerateAssetsBody | None = None,
 ):
     with db_session() as conn:
@@ -522,6 +526,10 @@ def batch_generate_assets(
         extra_payload["ratio"] = ratio
     if resolution:
         extra_payload["resolution"] = resolution
+    if quality:
+        extra_payload["quality"] = quality
+    if output_format:
+        extra_payload["output_format"] = output_format
     tasks = [
         task_manager.enqueue(
             project_id=project_id,

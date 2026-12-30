@@ -4,17 +4,19 @@ import {
   Edit3,
   FileText,
   History,
+  LayoutGrid,
   Plus,
   RotateCcw,
   Search,
   Sparkles,
   Trash2,
 } from 'lucide-react'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { AppLayout } from '../components/AppLayout'
 import { ExportModal } from '../components/ExportModal'
+import { InfiniteCanvasStudio } from '../components/InfiniteCanvasStudio'
 import { Drawer, Modal } from '../components/OverlayPrimitives'
 import { useStudio } from '../context/StudioContext'
 import type { Episode, Project, Shot } from '../types'
@@ -22,7 +24,37 @@ import type { Episode, Project, Shot } from '../types'
 export function EpisodesPage() {
   const { projectId } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
-  const { notify, confirmDelete, taskVersion, assetSyncVersion, dataSyncVersion } = useStudio()
+  const {
+    notify,
+    confirmDelete,
+    taskVersion,
+    assetSyncVersion,
+    dataSyncVersion,
+    splitCanvasOpen: showSplitCanvas,
+    setSplitCanvasOpen: setShowSplitCanvas,
+    splitCanvasMaximized: canvasMaximized,
+    setSplitCanvasMaximized: setCanvasMaximized,
+    splitLeftPct,
+    setSplitLeftPct,
+  } = useStudio()
+  const splitContainerRef = useRef<HTMLDivElement | null>(null)
+
+  const handleStartSplitResize = (e: React.PointerEvent) => {
+    e.preventDefault()
+    const el = splitContainerRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const onMove = (ev: PointerEvent) => {
+      const pct = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100
+      setSplitLeftPct(Math.max(26, Math.min(74, Math.round(pct))))
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
 
   const [project, setProject] = useState<Project | null>(null)
   const [episodes, setEpisodes] = useState<Episode[]>([])
@@ -98,6 +130,21 @@ export function EpisodesPage() {
       }}
       topRight={
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setShowSplitCanvas((v) => !v)
+              setCanvasMaximized(false)
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+              showSplitCanvas
+                ? 'bg-[var(--accent)] text-white shadow-sm'
+                : 'studio-btn'
+            }`}
+            title="开启/关闭右侧无限画布分屏"
+          >
+            <LayoutGrid className="h-3.5 w-3.5" /> {showSplitCanvas ? '关闭画布分屏' : '画布分屏'}
+          </button>
           {deletedEpisodes.length > 0 && (
             <button onClick={() => setShowTrash(true)} className="studio-btn text-xs">
               <History className="h-3.5 w-3.5" /> 找回 ({deletedEpisodes.length})
@@ -116,25 +163,36 @@ export function EpisodesPage() {
         </div>
       }
     >
-      <div className="flex h-full flex-col overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--hairline)] px-6 py-3">
-          <div className="flex items-center gap-3">
-            <span className="text-xs text-[var(--text-secondary)]">共 {episodes.length} 集</span>
-          </div>
-          <div className="relative w-60">
-            <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
-            <input
-              className="studio-input py-1.5 pl-9 text-xs"
-              placeholder="搜索剧集..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
-        </div>
+      <div ref={splitContainerRef} className="flex h-full w-full overflow-hidden">
+        {(!showSplitCanvas || !canvasMaximized) && (
+          <div
+            style={showSplitCanvas ? { width: `${splitLeftPct}%` } : undefined}
+            className={`${showSplitCanvas ? 'shrink-0' : 'flex-1'} flex h-full min-w-0 flex-col overflow-hidden`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--hairline)] px-6 py-3">
+              <div className="flex items-center gap-3">
+                <span className="text-xs text-[var(--text-secondary)]">共 {episodes.length} 集</span>
+              </div>
+              <div className="relative w-60">
+                <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <input
+                  className="studio-input py-1.5 pl-9 text-xs"
+                  placeholder="搜索剧集..."
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+            </div>
 
-        {/* High-Density Compact Episode Grid (up to 6 columns, ~30–36 episodes per screen) */}
-        <div className="flex-1 overflow-y-auto px-5 py-4">
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+            {/* High-Density Compact Episode Grid (adapts smoothly when split canvas is open) */}
+            <div className="flex-1 overflow-y-auto px-5 py-4">
+              <div
+                className={
+                  showSplitCanvas
+                    ? 'grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3'
+                    : 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6'
+                }
+              >
             {filtered.map((ep) => {
               const pct =
                 ep.shots_total > 0 ? Math.round((ep.shots_ready / ep.shots_total) * 100) : 0
@@ -303,8 +361,34 @@ export function EpisodesPage() {
                 </div>
               )
             })}
+              </div>
+            </div>
           </div>
-        </div>
+        )}
+
+        {showSplitCanvas && !canvasMaximized && (
+          <div
+            onPointerDown={handleStartSplitResize}
+            title="拖动调整左右分屏宽度"
+            className="w-1.5 shrink-0 cursor-col-resize bg-[var(--hairline)] hover:bg-[var(--accent)]/60 transition"
+          />
+        )}
+
+        {showSplitCanvas && projectId && (
+          <div className="flex-1 h-full min-w-0 overflow-hidden">
+            <InfiniteCanvasStudio
+              scope="project"
+              projectId={projectId}
+              isSplit
+              isMaximized={canvasMaximized}
+              onToggleMaximize={() => setCanvasMaximized((v) => !v)}
+              onClose={() => {
+                setShowSplitCanvas(false)
+                setCanvasMaximized(false)
+              }}
+            />
+          </div>
+        )}
       </div>
 
       <Modal

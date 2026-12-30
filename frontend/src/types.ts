@@ -179,6 +179,8 @@ export interface CatalogModelItem {
   name: string
   resolutions: string[]
   resolution_options: Array<{ value: string; price: number }>
+  quality_options?: Array<{ value: string; label: string }>
+  format_options?: Array<{ value: string; label: string }>
   allowed_durations: number[]
   allowed_ratios: string[]
   max_images: number
@@ -186,6 +188,12 @@ export interface CatalogModelItem {
   billing_mode: string
   price_label: string
   reference_mode: string
+  is_pinned?: boolean
+}
+
+export interface PinnedModelsMap {
+  image: string[]
+  video: string[]
 }
 
 export interface StudioTask {
@@ -259,12 +267,30 @@ export interface ScheduledVideoJob {
   triggered_at?: string | null
 }
 
-export type CanvasNodeType = 'image' | 'video' | 'image_gen' | 'video_gen'
+export type CanvasNodeType = 'image' | 'video' | 'image_gen' | 'video_gen' | 'text'
 
 export interface CanvasViewport {
   x: number
   y: number
   zoom: number
+}
+
+export interface CanvasNodeVersion {
+  id: string
+  mediaUrl: string
+  mediaPath?: string | null
+  naturalWidth?: number
+  naturalHeight?: number
+  w?: number
+  h?: number
+  prompt?: string
+  modelKey?: string
+  modelName?: string
+  ratio?: string
+  resolution?: string
+  duration?: number
+  taskId?: string | null
+  createdAt?: string
 }
 
 export interface CanvasNode {
@@ -283,6 +309,9 @@ export interface CanvasNode {
   mediaPath?: string
   naturalWidth?: number
   naturalHeight?: number
+  // Version history for regenerated nodes
+  versions?: CanvasNodeVersion[]
+  activeVersionId?: string
   // Provenance for assets dragged from project library
   assetId?: string
   assetProjectId?: string
@@ -297,6 +326,7 @@ export interface CanvasNode {
   ratio?: string
   resolution?: string
   quality?: string
+  outputFormat?: string
   count?: number
   duration?: number
   excludedVoiceAssetIds?: string[]
@@ -343,4 +373,52 @@ export interface CanvasBrowseAsset {
   sample_audio_url?: string | null
   status: string
   updated_at: string
+}
+
+export interface HDEnhanceConfig {
+  primary_model_key: string
+  fallback_model_key: string
+  use_fallback: boolean
+  ratio: string
+  resolution: string
+  prompt: string
+  default_prompt: string
+}
+
+export interface HDEnhanceImageResult {
+  image_data_url: string
+  width: number
+  height: number
+  ratio_used: string
+  resolution_used: string
+  model_key_used: string
+  model_used: string
+  used_fallback: boolean
+  primary_error?: string | null
+}
+
+export interface TaskConcurrencyConfig {
+  image: number
+  video: number
+  other: number
+  active: {
+    image: number
+    video: number
+    other: number
+  }
+  queued: {
+    image: number
+    video: number
+    other: number
+  }
+  limits: {
+    image: [number, number]
+    video: [number, number]
+    other: [number, number]
+  }
+  defaults: {
+    image: number
+    video: number
+    other: number
+  }
 }

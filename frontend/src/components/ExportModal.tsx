@@ -33,8 +33,6 @@ export function ExportModal({
   const { notify } = useStudio()
   // Multi-select version IDs across all shots (supports selecting multiple versions per shot)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
-  const [includeScript, setIncludeScript] = useState(true)
-  const [includeAudio, setIncludeAudio] = useState(true)
   const [targetDir, setTargetDir] = useState<string>(() => {
     try {
       return localStorage.getItem(LAST_EXPORT_DIR_KEY) || ''
@@ -139,8 +137,8 @@ export function ExportModal({
     try {
       const res = await api.exportEpisodePackage(projectId, episode.id, {
         items: selectedItems.map(({ shot_id, version_id }) => ({ shot_id, version_id })),
-        include_script_table: includeScript,
-        include_audio: includeAudio,
+        include_script_table: false,
+        include_audio: false,
         target_dir: chosenDir,
         skip_zip: true,
       })
@@ -187,8 +185,8 @@ export function ExportModal({
     try {
       const res = await api.exportEpisodePackage(projectId, episode.id, {
         items: selectedItems.map(({ shot_id, version_id }) => ({ shot_id, version_id })),
-        include_script_table: includeScript,
-        include_audio: includeAudio,
+        include_script_table: false,
+        include_audio: false,
         target_dir: chosenZipPath ? null : chosenDir,
         zip_only: true,
         target_zip_path: chosenZipPath,
@@ -387,29 +385,8 @@ export function ExportModal({
           )
         })}
 
-        {/* Options + Native Windows Folder Picker */}
+        {/* Native Windows Folder Picker */}
         <div className="card-subtle p-4 space-y-3">
-          <div className="flex flex-wrap items-center gap-5 text-xs text-[var(--text-secondary)]">
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeScript}
-                onChange={(e) => setIncludeScript(e.target.checked)}
-                className="rounded accent-[var(--accent)]"
-              />
-              附带分镜台本表 (CSV / JSON)
-            </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeAudio}
-                onChange={(e) => setIncludeAudio(e.target.checked)}
-                className="rounded accent-[var(--accent)]"
-              />
-              附带配音音频
-            </label>
-          </div>
-
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">

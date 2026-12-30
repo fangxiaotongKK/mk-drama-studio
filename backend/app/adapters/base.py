@@ -32,6 +32,7 @@ class ImageGenRequest:
     ratio: str = "9:16"
     resolution: str = "2K"
     quality: str = "标准画质"
+    output_format: str = ""
     style_prompt: str = ""
     reference_paths: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)

@@ -1,4 +1,5 @@
 import shutil
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -7,7 +8,7 @@ from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from ..config import DATA_DIR, get_canvas_dir, get_project_dir, to_media_url
+from ..config import CANVASES_DIR, DATA_DIR, get_canvas_dir, get_project_dir, to_media_url
 from ..database import db_session, dumps, loads, now_iso
 from ..services.media_service import (
     capture_video_frame,
@@ -143,8 +144,11 @@ class CanvasGenerateImageBody(BaseModel):
     ratio: str = "auto"
     resolution: str = "2K"
     quality: str = "标准画质"
+    output_format: str = ""
     count: int = 1
+    in_place: bool | None = None
     reference_items: list[CanvasRefItem] = Field(default_factory=list)
+    reference_node_ids: list[str] | None = None
 
 
 class CanvasGenerateVideoBody(BaseModel):
@@ -155,7 +159,9 @@ class CanvasGenerateVideoBody(BaseModel):
     ratio: str = "9:16"
     resolution: str = "720P"
     duration: int = 5
+    in_place: bool | None = None
     reference_items: list[CanvasRefItem] = Field(default_factory=list)
+    reference_node_ids: list[str] | None = None
     excluded_voice_asset_ids: list[str] = Field(default_factory=list)
 
 
@@ -226,6 +232,137 @@ def create_canvas(body: CreateCanvasBody):
     return _serialize_canvas(row, include_body=True)
 
 
+def _collect_referenced_canvas_files(conn: Any) -> set[str]:
+    """Collect normalized lowercase absolute paths of all files under CANVASES_DIR still referenced
+    by any active canvas node, node version history, or running/queued background task."""
+    refs: set[str] = set()
+    canvases_root = CANVASES_DIR.resolve()
+
+    def _add_candidate(raw_path: str | None, raw_url: str | None) -> None:
+        if raw_path:
+            try:
+                p = Path(str(raw_path)).resolve()
+                if canvases_root in p.parents:
+                    refs.add(str(p).lower())
+            except Exception:
+                pass
+        if raw_url and "/media/canvases/" in str(raw_url):
+            try:
+                rel = str(raw_url).split("/media/canvases/", 1)[1].split("?")[0].split("#")[0].lstrip("/")
+                p = (canvases_root / rel).resolve()
+                if canvases_root in p.parents:
+                    refs.add(str(p).lower())
+            except Exception:
+                pass
+
+    for row in conn.execute("SELECT nodes_json FROM canvases WHERE deleted_at IS NULL").fetchall():
+        nodes = loads(row["nodes_json"], [])
+        if not isinstance(nodes, list):
+            continue
+        for n in nodes:
+            if not isinstance(n, dict):
+                continue
+            _add_candidate(n.get("mediaPath"), n.get("mediaUrl"))
+            vers = n.get("versions")
+            if isinstance(vers, list):
+                for v in vers:
+                    if isinstance(v, dict):
+                        _add_candidate(v.get("mediaPath"), v.get("mediaUrl"))
+
+    # Also protect any file referenced by an in-flight background task
+    def _scan_any(obj: Any) -> None:
+        if isinstance(obj, str):
+            if "/media/canvases/" in obj:
+                _add_candidate(None, obj)
+            elif "canvases" in obj.lower():
+                _add_candidate(obj, None)
+        elif isinstance(obj, dict):
+            for val in obj.values():
+                _scan_any(val)
+        elif isinstance(obj, list):
+            for val in obj:
+                _scan_any(val)
+
+    for trow in conn.execute(
+        "SELECT payload_json, result_json FROM tasks WHERE status IN ('running', 'queued')"
+    ).fetchall():
+        _scan_any(loads(trow["payload_json"], {}))
+        _scan_any(loads(trow["result_json"], {}))
+
+    return refs
+
+
+def _scan_canvas_orphan_files(min_age_sec: float = 0.0) -> tuple[int, int, list[tuple[Path, int]]]:
+    if not CANVASES_DIR.exists():
+        return 0, 0, []
+    with db_session() as conn:
+        referenced = _collect_referenced_canvas_files(conn)
+
+    now_ts = time.time()
+    total_files = 0
+    total_bytes = 0
+    orphans: list[tuple[Path, int]] = []
+    for p in CANVASES_DIR.rglob("*"):
+        if not p.is_file():
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        sz = st.st_size
+        total_files += 1
+        total_bytes += sz
+        key = str(p.resolve()).lower()
+        if key not in referenced and (min_age_sec <= 0 or (now_ts - st.st_mtime) >= min_age_sec):
+            orphans.append((p, sz))
+    return total_files, total_bytes, orphans
+
+
+def cleanup_canvas_orphan_files(min_age_sec: float = 8.0) -> dict[str, Any]:
+    """Safely delete orphaned files under CANVASES_DIR no longer referenced by any active canvas/version/task."""
+    total_files, total_bytes, orphans = _scan_canvas_orphan_files(min_age_sec=min_age_sec)
+    deleted_files = 0
+    freed_bytes = 0
+    for p, sz in orphans:
+        try:
+            p.unlink(missing_ok=True)
+            deleted_files += 1
+            freed_bytes += sz
+        except OSError:
+            pass
+
+    remaining_files = max(0, total_files - deleted_files)
+    remaining_bytes = max(0, total_bytes - freed_bytes)
+    return {
+        "ok": True,
+        "deleted_files": deleted_files,
+        "freed_bytes": freed_bytes,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        "remaining_files": remaining_files,
+        "remaining_bytes": remaining_bytes,
+        "remaining_mb": round(remaining_bytes / (1024 * 1024), 2),
+    }
+
+
+@router.get("/cache/stats")
+def get_canvas_cache_stats():
+    total_files, total_bytes, orphans = _scan_canvas_orphan_files(min_age_sec=8.0)
+    orphan_bytes = sum(sz for _, sz in orphans)
+    return {
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 2),
+        "orphan_files": len(orphans),
+        "orphan_bytes": orphan_bytes,
+        "orphan_mb": round(orphan_bytes / (1024 * 1024), 2),
+    }
+
+
+@router.post("/cache/cleanup")
+def post_cleanup_canvas_cache():
+    return cleanup_canvas_orphan_files(min_age_sec=8.0)
+
+
 @router.get("/scoped")
 def get_or_create_scoped_canvas(
     scope: str = Query(...),  # project | episode
@@ -250,6 +387,8 @@ def get_or_create_scoped_canvas(
             ).fetchone()
 
         if row:
+            _reconcile_canvas_generating_nodes(conn, row)
+            row = conn.execute("SELECT * FROM canvases WHERE id = ?", (row["id"],)).fetchone()
             return _serialize_canvas(row, include_body=True)
 
         # Auto-create dedicated scoped canvas with clean human-readable title
@@ -472,12 +611,242 @@ def import_canvas_media_to_asset(body: ImportCanvasMediaToAssetBody):
         return {"ok": True, "mode": "create", "asset": _serialize_asset_row(conn, row)}
 
 
+def _snapshot_node_version(node: dict[str, Any], ts: str | None = None) -> dict[str, Any] | None:
+    murl = (node.get("mediaUrl") or "").strip()
+    if not murl:
+        return None
+    return {
+        "id": f"ver_{uuid.uuid4().hex[:8]}",
+        "mediaUrl": murl,
+        "mediaPath": node.get("mediaPath"),
+        "naturalWidth": node.get("naturalWidth"),
+        "naturalHeight": node.get("naturalHeight"),
+        "w": node.get("w"),
+        "h": node.get("h"),
+        "prompt": node.get("prompt"),
+        "modelKey": node.get("modelKey"),
+        "modelName": node.get("modelName"),
+        "ratio": node.get("ratio"),
+        "resolution": node.get("resolution"),
+        "duration": node.get("duration"),
+        "taskId": node.get("taskId"),
+        "createdAt": ts or now_iso(),
+    }
+
+
+def _merge_versions_list(
+    base_versions: list[dict[str, Any]] | None,
+    extra_versions: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen_urls: dict[str, int] = {}
+    for src in (base_versions or [], extra_versions or []):
+        if not isinstance(src, list):
+            continue
+        for v in src:
+            if not isinstance(v, dict):
+                continue
+            murl = (v.get("mediaUrl") or "").strip()
+            if not murl:
+                continue
+            if murl in seen_urls:
+                idx = seen_urls[murl]
+                prev = out[idx]
+                out[idx] = {
+                    **v,
+                    **{k: prev[k] for k in prev if prev[k] is not None and prev[k] != ""},
+                }
+            else:
+                if not v.get("id"):
+                    v = {**v, "id": f"ver_{uuid.uuid4().hex[:8]}"}
+                seen_urls[murl] = len(out)
+                out.append(v)
+    return out[-50:]
+
+
+def _dedupe_canvas_nodes(nodes: list[dict[str, Any]], ts: str | None = None) -> tuple[list[dict[str, Any]], bool]:
+    """Deduplicate nodes sharing the same id, preserving every distinct mediaUrl in versions."""
+    by_id: dict[str, int] = {}
+    out: list[dict[str, Any]] = []
+    changed = False
+    stamp = ts or now_iso()
+
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        nid = n.get("id")
+        if not nid:
+            out.append(n)
+            continue
+        if nid not in by_id:
+            by_id[nid] = len(out)
+            out.append(n)
+            continue
+
+        changed = True
+        idx = by_id[nid]
+        prev = out[idx]
+        vers = _merge_versions_list(
+            prev.get("versions") if isinstance(prev.get("versions"), list) else [],
+            n.get("versions") if isinstance(n.get("versions"), list) else [],
+        )
+        prev_snap = _snapshot_node_version(prev, stamp)
+        if prev_snap:
+            vers = _merge_versions_list(vers, [prev_snap])
+        cur_snap = _snapshot_node_version(n, stamp)
+        if cur_snap:
+            vers = _merge_versions_list(vers, [cur_snap])
+
+        prev_is_stub = prev.get("type") in ("image_gen", "video_gen") and not prev.get("mediaUrl")
+        cur_is_stub = n.get("type") in ("image_gen", "video_gen") and not n.get("mediaUrl")
+        winner = prev if (cur_is_stub and not prev_is_stub) else n
+        merged_node = {**prev, **winner} if winner is n else {**n, **prev}
+        if vers:
+            merged_node["versions"] = vers
+            active_url = (merged_node.get("mediaUrl") or "").strip()
+            active_v = next((v for v in vers if v.get("mediaUrl") == active_url), vers[-1])
+            if active_v:
+                merged_node["activeVersionId"] = active_v.get("id")
+        out[idx] = merged_node
+
+    return out, changed
+
+
+def _reconcile_canvas_generating_nodes(conn: Any, row: Any) -> bool:
+    """Self-heal any 'generating' canvas nodes whose background task already succeeded or failed,
+    and deduplicate any stacked duplicate node IDs into version history."""
+    nodes: list[dict[str, Any]] = loads(row["nodes_json"], [])
+    if not isinstance(nodes, list):
+        return False
+    ts = now_iso()
+    nodes, changed = _dedupe_canvas_nodes(nodes, ts)
+    for idx, n in enumerate(nodes):
+        if not isinstance(n, dict) or n.get("status") != "generating":
+            continue
+        tid = n.get("taskId")
+        if not tid:
+            continue
+        trow = conn.execute(
+            "SELECT status, result_json, error_message FROM tasks WHERE id = ?",
+            (tid,),
+        ).fetchone()
+        if not trow:
+            continue
+        tstatus = trow["status"]
+        if tstatus == "succeeded":
+            res = loads(trow["result_json"], {})
+            murl = res.get("media_url") if isinstance(res, dict) else None
+            if murl:
+                local_p = _resolve_local_media_path(None, murl)
+                patch: dict[str, Any] = {
+                    "status": "ready",
+                    "error": None,
+                    "mediaUrl": murl,
+                }
+                if local_p and local_p.is_file():
+                    patch["mediaPath"] = str(local_p)
+                    if n.get("type") == "image":
+                        nw, nh = _probe_image_dims(local_p)
+                        patch["naturalWidth"] = nw
+                        patch["naturalHeight"] = nh
+                        import math as _math
+                        _aspect = max(1, nw) / max(1, nh)
+                        _w = _math.sqrt(73000.0 * _aspect)
+                        _h = _w / _aspect
+                        if _w > 420.0:
+                            _w = 420.0
+                            _h = _w / _aspect
+                        if _h > 420.0:
+                            _h = 420.0
+                            _w = _h * _aspect
+                        patch["w"] = max(80, round(_w))
+                        patch["h"] = max(80, round(_h))
+                if isinstance(res, dict) and res.get("model_used"):
+                    patch["modelName"] = res["model_used"]
+                updated_node = {**n, **patch}
+                vers = _merge_versions_list(
+                    n.get("versions") if isinstance(n.get("versions"), list) else [],
+                    [s for s in (_snapshot_node_version(n, ts), _snapshot_node_version(updated_node, ts)) if s],
+                )
+                if vers:
+                    updated_node["versions"] = vers
+                    active_v = next((v for v in vers if v.get("mediaUrl") == murl), vers[-1])
+                    updated_node["activeVersionId"] = active_v.get("id")
+                nodes[idx] = updated_node
+                changed = True
+        elif tstatus == "failed":
+            nodes[idx] = {
+                **n,
+                "status": "failed",
+                "error": (trow["error_message"] or "生成失败")[:260],
+            }
+            changed = True
+    if changed:
+        conn.execute(
+            "UPDATE canvases SET nodes_json = ?, updated_at = ? WHERE id = ?",
+            (dumps(nodes), ts, row["id"]),
+        )
+    return changed
+
+
+def _merge_protect_completed_nodes(
+    conn: Any, existing_nodes: list[dict[str, Any]], incoming_nodes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Prevent stale frontend auto-save or Undo snapshots from regressing completed nodes back to 'generating',
+    and deduplicate node IDs while preserving version history."""
+    deduped_existing, _ = _dedupe_canvas_nodes(existing_nodes)
+    deduped_incoming, _ = _dedupe_canvas_nodes(incoming_nodes)
+    db_map = {
+        n["id"]: n
+        for n in deduped_existing
+        if isinstance(n, dict) and n.get("id")
+    }
+    merged: list[dict[str, Any]] = []
+    for n in deduped_incoming:
+        if not isinstance(n, dict):
+            continue
+        nid = n.get("id")
+        db_n = db_map.get(nid) if nid else None
+        if (
+            db_n
+            and n.get("status") == "generating"
+            and db_n.get("status") in ("ready", "failed")
+            and db_n.get("taskId") == n.get("taskId")
+        ):
+            safe = {
+                **n,
+                "status": db_n.get("status"),
+                "error": db_n.get("error"),
+                "mediaUrl": db_n.get("mediaUrl") or n.get("mediaUrl"),
+                "mediaPath": db_n.get("mediaPath") or n.get("mediaPath"),
+                "naturalWidth": db_n.get("naturalWidth") or n.get("naturalWidth"),
+                "naturalHeight": db_n.get("naturalHeight") or n.get("naturalHeight"),
+                "modelName": db_n.get("modelName") or n.get("modelName"),
+            }
+            vers = _merge_versions_list(
+                db_n.get("versions") if isinstance(db_n.get("versions"), list) else [],
+                n.get("versions") if isinstance(n.get("versions"), list) else [],
+            )
+            if vers:
+                safe["versions"] = vers
+                safe["activeVersionId"] = db_n.get("activeVersionId") or n.get("activeVersionId")
+            if db_n.get("status") == "ready" and db_n.get("h"):
+                safe["w"] = db_n.get("w") or n.get("w")
+                safe["h"] = db_n.get("h") or n.get("h")
+            merged.append(safe)
+        else:
+            merged.append(n)
+    return merged
+
+
 @router.get("/{canvas_id}")
 def get_canvas(canvas_id: str):
     with db_session() as conn:
         row = conn.execute("SELECT * FROM canvases WHERE id = ? AND deleted_at IS NULL", (canvas_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="画布不存在")
+        if _reconcile_canvas_generating_nodes(conn, row):
+            row = conn.execute("SELECT * FROM canvases WHERE id = ?", (canvas_id,)).fetchone()
         return _serialize_canvas(row, include_body=True)
 
 
@@ -497,14 +866,18 @@ def update_canvas(canvas_id: str, body: UpdateCanvasBody):
             fields.append("viewport_json = ?")
             params.append(dumps(body.viewport))
         if body.nodes is not None:
+            existing_nodes = loads(row["nodes_json"], [])
+            safe_nodes = _merge_protect_completed_nodes(conn, existing_nodes, body.nodes)
             fields.append("nodes_json = ?")
-            params.append(dumps(body.nodes))
+            params.append(dumps(safe_nodes))
         if body.edges is not None:
             fields.append("edges_json = ?")
             params.append(dumps(body.edges))
         params.append(canvas_id)
         conn.execute(f"UPDATE canvases SET {', '.join(fields)} WHERE id = ?", params)
         updated = conn.execute("SELECT * FROM canvases WHERE id = ?", (canvas_id,)).fetchone()
+        if _reconcile_canvas_generating_nodes(conn, updated):
+            updated = conn.execute("SELECT * FROM canvases WHERE id = ?", (canvas_id,)).fetchone()
         return _serialize_canvas(updated, include_body=True)
 
 
@@ -647,6 +1020,72 @@ def _resolve_canvas_refs(conn: Any, ref_items: list[CanvasRefItem], excluded_voi
     return ref_paths, audio_refs
 
 
+def _resolve_generation_parent_ids(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    source_node_id: str,
+    reference_node_ids: list[str] | None,
+    allow_in_place: bool,
+) -> list[str]:
+    """Return the exact upstream canvas node IDs that generated node(s) should connect from.
+
+    Golden rule: connect ONLY to the actual reference image node(s) used for this generation—
+    never chain sibling #2 off sibling #1, and never invent a wire when no image was referenced.
+    """
+    node_map = {n.get("id"): n for n in nodes if isinstance(n, dict) and n.get("id")}
+    parent_ids: list[str] = []
+    seen: set[str] = set()
+
+    if reference_node_ids is not None:
+        for rid in reference_node_ids:
+            if not rid or rid in seen or rid not in node_map:
+                continue
+            if allow_in_place and rid == source_node_id:
+                continue
+            seen.add(rid)
+            parent_ids.append(rid)
+        return parent_ids
+
+    # Legacy fallback when client does not pass explicit reference_node_ids
+    if allow_in_place:
+        for e in edges:
+            if e.get("target") != source_node_id:
+                continue
+            sid = e.get("source")
+            if not sid or sid == source_node_id or sid in seen:
+                continue
+            snode = node_map.get(sid)
+            if snode and snode.get("type") == "image" and snode.get("mediaUrl"):
+                seen.add(sid)
+                parent_ids.append(sid)
+        return parent_ids
+
+    if source_node_id in node_map:
+        return [source_node_id]
+    return []
+
+
+def _append_unique_edges(
+    edges: list[dict[str, Any]],
+    parent_ids: list[str],
+    target_id: str,
+) -> list[dict[str, Any]]:
+    existing_pairs = {(e.get("source"), e.get("target")) for e in edges}
+    added: list[dict[str, Any]] = []
+    for pid in parent_ids:
+        if not pid or pid == target_id or (pid, target_id) in existing_pairs:
+            continue
+        edge_obj = {
+            "id": f"edge_{uuid.uuid4().hex[:10]}",
+            "source": pid,
+            "target": target_id,
+        }
+        edges.append(edge_obj)
+        added.append(edge_obj)
+        existing_pairs.add((pid, target_id))
+    return added
+
+
 @router.post("/{canvas_id}/generate-image")
 def generate_canvas_image(canvas_id: str, body: CanvasGenerateImageBody):
     prompt_text = (body.prompt or "").strip()
@@ -659,22 +1098,10 @@ def generate_canvas_image(canvas_id: str, body: CanvasGenerateImageBody):
         if not row:
             raise HTTPException(status_code=404, detail="画布不存在")
 
-        nodes: list[dict[str, Any]] = loads(row["nodes_json"], [])
+        nodes, _ = _dedupe_canvas_nodes(loads(row["nodes_json"], []))
         edges: list[dict[str, Any]] = loads(row["edges_json"], [])
-        src_node = next((n for n in nodes if n.get("id") == body.source_node_id), None)
-        base_x = float(src_node.get("x", 200)) + float(src_node.get("w", 340)) + 90 if src_node else 620.0
-        base_y = float(src_node.get("y", 160)) if src_node else 160.0
-
-        # Offset vertically if previous result nodes already sit on the right of this generator
-        existing_children = [e.get("target") for e in edges if e.get("source") == body.source_node_id]
-        if existing_children:
-            child_ys = [
-                float(n.get("y", 0)) + float(n.get("h", 340))
-                for n in nodes
-                if n.get("id") in existing_children
-            ]
-            if child_ys:
-                base_y = max(child_ys) + 36.0
+        node_map = {n.get("id"): n for n in nodes if isinstance(n, dict) and n.get("id")}
+        src_node = node_map.get(body.source_node_id)
 
         ref_paths, _ = _resolve_canvas_refs(conn, body.reference_items)
         new_nodes: list[dict[str, Any]] = []
@@ -682,13 +1109,87 @@ def generate_canvas_image(canvas_id: str, body: CanvasGenerateImageBody):
         tasks: list[dict[str, Any]] = []
 
         ratio_str = (body.ratio or "auto").strip()
-        card_w = 300
-        card_h = 380 if ratio_str in ("9:16", "3:4", "2:3") else (220 if ratio_str in ("16:9", "21:9", "3:2", "4:3") else 300)
+        if ratio_str.lower() == "auto" and ref_paths:
+            from .providers import _match_closest_standard_ratio
+            matched_ratios: list[str] = []
+            for rp in ref_paths:
+                rw, rh = _probe_image_dims(Path(rp))
+                if rw > 0 and rh > 0:
+                    mr = _match_closest_standard_ratio(rw, rh)
+                    if mr not in matched_ratios:
+                        matched_ratios.append(mr)
+            if len(matched_ratios) == 1:
+                ratio_str = matched_ratios[0]
+            elif len(matched_ratios) > 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"多张参考图比例不一致（{' / '.join(matched_ratios)}），请先手动选择生成比例",
+                )
+        is_empty_gen = bool(src_node and src_node.get("type") in ("image_gen", "video_gen"))
+        allow_in_place = bool(src_node and (is_empty_gen or body.in_place))
+        parent_ids = _resolve_generation_parent_ids(
+            nodes, edges, body.source_node_id, body.reference_node_ids, allow_in_place
+        )
+        parent_nodes = [node_map[pid] for pid in parent_ids if pid in node_map]
+
+        card_w = int(src_node.get("w", 300)) if allow_in_place and src_node else 300
+        card_h = (
+            int(src_node.get("h", 220))
+            if allow_in_place and src_node
+            else (380 if ratio_str in ("9:16", "3:4", "2:3") else (220 if ratio_str in ("16:9", "21:9", "3:2", "4:3") else 300))
+        )
+
+        # Compute clean vertical fan-out placement so sibling wires never cross through cards
+        row_gap = 72.0
+        if allow_in_place and src_node:
+            sibling_x = float(src_node.get("x", 200))
+            col_bottom = float(src_node.get("y", 160)) + card_h
+            for n in nodes:
+                if n.get("id") == src_node["id"]:
+                    continue
+                if abs(float(n.get("x", 0)) - sibling_x) < card_w * 0.75:
+                    ny_top = float(n.get("y", 0))
+                    ny_end = ny_top + float(n.get("h", 220))
+                    if ny_top >= float(src_node.get("y", 160)) - 20 and ny_end > col_bottom:
+                        col_bottom = ny_end
+            base_x = sibling_x
+            base_y = col_bottom + row_gap
+        else:
+            anchor_nodes = parent_nodes if parent_nodes else ([src_node] if src_node else [])
+            if anchor_nodes:
+                base_x = max(float(n.get("x", 200)) + float(n.get("w", 340)) for n in anchor_nodes) + 96.0
+                base_y = min(float(n.get("y", 160)) for n in anchor_nodes)
+            else:
+                base_x = 620.0
+                base_y = 160.0
+            # Offset vertically below existing children in the target column
+            parent_id_set = set(parent_ids) if parent_ids else {body.source_node_id}
+            existing_children = [e.get("target") for e in edges if e.get("source") in parent_id_set]
+            child_ys = [
+                float(n.get("y", 0)) + float(n.get("h", 240))
+                for n in nodes
+                if n.get("id") in existing_children and abs(float(n.get("x", 0)) - base_x) < card_w * 1.1
+            ]
+            if child_ys:
+                base_y = max(child_ys) + row_gap
+
+        archived_versions: list[dict[str, Any]] = []
+        if allow_in_place and src_node:
+            archived_versions = _merge_versions_list(
+                src_node.get("versions") if isinstance(src_node.get("versions"), list) else [],
+                [s for s in (_snapshot_node_version(src_node),) if s],
+            )
+
+        existing_sibling_count = len(
+            {e.get("target") for e in edges if e.get("source") in (set(parent_ids) if parent_ids else {body.source_node_id})}
+        )
 
         for idx in range(count):
-            res_node_id = f"node_{uuid.uuid4().hex[:10]}"
-            nx = base_x + idx * (card_w + 28)
-            ny = base_y
+            in_place = allow_in_place and idx == 0 and src_node is not None
+            res_node_id = src_node["id"] if in_place else f"node_{uuid.uuid4().hex[:10]}"
+            slot_idx = idx - 1 if allow_in_place else idx
+            nx = float(src_node.get("x", 200)) if in_place else base_x
+            ny = float(src_node.get("y", 160)) if in_place else base_y + slot_idx * (card_h + row_gap)
             task = task_manager.enqueue(
                 project_id=row["project_id"],
                 episode_id=row["episode_id"],
@@ -705,33 +1206,40 @@ def generate_canvas_image(canvas_id: str, body: CanvasGenerateImageBody):
                     "ratio": ratio_str,
                     "resolution": body.resolution,
                     "quality": body.quality,
+                    "output_format": body.output_format,
                     "reference_paths": ref_paths,
                 },
             )
             node_obj = {
+                **(src_node if in_place else {}),
                 "id": res_node_id,
                 "type": "image",
                 "x": round(nx),
                 "y": round(ny),
                 "w": card_w,
                 "h": card_h,
-                "title": f"画布生成图 #{len(existing_children) + idx + 1}",
+                "title": (src_node.get("title") or "画布生成图") if in_place else f"画布生成图 #{existing_sibling_count + idx + 1}",
                 "status": "generating",
+                "error": None,
                 "taskId": task["id"],
                 "prompt": prompt_text,
                 "modelKey": body.provider_id or "",
                 "ratio": ratio_str,
                 "resolution": body.resolution,
             }
-            edge_obj = {
-                "id": f"edge_{uuid.uuid4().hex[:10]}",
-                "source": body.source_node_id,
-                "target": res_node_id,
-            }
-            nodes.append(node_obj)
-            edges.append(edge_obj)
+            if in_place and archived_versions:
+                node_obj["versions"] = archived_versions
+            if in_place:
+                nodes = [node_obj if n.get("id") == res_node_id else n for n in nodes]
+                # Ensure any newly added extra reference nodes also get connected to this node
+                added_edges = _append_unique_edges(edges, parent_ids, res_node_id)
+                new_edges.extend(added_edges)
+            else:
+                nodes.append(node_obj)
+                # Connect sibling directly from the actual reference node(s) — NEVER from sibling #1
+                added_edges = _append_unique_edges(edges, parent_ids, res_node_id)
+                new_edges.extend(added_edges)
             new_nodes.append(node_obj)
-            new_edges.append(edge_obj)
             tasks.append(task)
 
         conn.execute(
@@ -739,7 +1247,13 @@ def generate_canvas_image(canvas_id: str, body: CanvasGenerateImageBody):
             (dumps(nodes), dumps(edges), now_iso(), canvas_id),
         )
 
-    return {"ok": True, "tasks": tasks, "result_nodes": new_nodes, "new_edges": new_edges}
+    return {
+        "ok": True,
+        "tasks": tasks,
+        "result_nodes": new_nodes,
+        "new_edges": new_edges,
+        "replaced_in_place": allow_in_place,
+    }
 
 
 @router.post("/{canvas_id}/generate-video")
@@ -753,21 +1267,10 @@ def generate_canvas_video(canvas_id: str, body: CanvasGenerateVideoBody):
         if not row:
             raise HTTPException(status_code=404, detail="画布不存在")
 
-        nodes: list[dict[str, Any]] = loads(row["nodes_json"], [])
+        nodes, _ = _dedupe_canvas_nodes(loads(row["nodes_json"], []))
         edges: list[dict[str, Any]] = loads(row["edges_json"], [])
-        src_node = next((n for n in nodes if n.get("id") == body.source_node_id), None)
-        base_x = float(src_node.get("x", 200)) + float(src_node.get("w", 360)) + 90 if src_node else 640.0
-        base_y = float(src_node.get("y", 160)) if src_node else 160.0
-
-        existing_children = [e.get("target") for e in edges if e.get("source") == body.source_node_id]
-        if existing_children:
-            child_ys = [
-                float(n.get("y", 0)) + float(n.get("h", 400))
-                for n in nodes
-                if n.get("id") in existing_children
-            ]
-            if child_ys:
-                base_y = max(child_ys) + 36.0
+        node_map = {n.get("id"): n for n in nodes if isinstance(n, dict) and n.get("id")}
+        src_node = node_map.get(body.source_node_id)
 
         ref_paths, audio_refs = _resolve_canvas_refs(
             conn,
@@ -775,10 +1278,51 @@ def generate_canvas_video(canvas_id: str, body: CanvasGenerateVideoBody):
             excluded_voice_ids=set(body.excluded_voice_asset_ids or []),
         )
 
-        res_node_id = f"node_{uuid.uuid4().hex[:10]}"
+        is_empty_gen = bool(src_node and src_node.get("type") in ("image_gen", "video_gen"))
+        allow_in_place = bool(src_node and (is_empty_gen or body.in_place))
+        parent_ids = _resolve_generation_parent_ids(
+            nodes, edges, body.source_node_id, body.reference_node_ids, allow_in_place
+        )
+        parent_nodes = [node_map[pid] for pid in parent_ids if pid in node_map]
+
+        anchor_nodes = parent_nodes if parent_nodes else ([src_node] if src_node else [])
+        if anchor_nodes:
+            base_x = max(float(n.get("x", 200)) + float(n.get("w", 360)) for n in anchor_nodes) + 96.0
+            base_y = min(float(n.get("y", 160)) for n in anchor_nodes)
+        else:
+            base_x = 640.0
+            base_y = 160.0
+
+        parent_id_set = set(parent_ids) if parent_ids else {body.source_node_id}
+        existing_children = [e.get("target") for e in edges if e.get("source") in parent_id_set]
+        if existing_children:
+            child_ys = [
+                float(n.get("y", 0)) + float(n.get("h", 400))
+                for n in nodes
+                if n.get("id") in existing_children and abs(float(n.get("x", 0)) - base_x) < 360
+            ]
+            if child_ys:
+                base_y = max(child_ys) + 72.0
+
+        res_node_id = src_node["id"] if allow_in_place and src_node else f"node_{uuid.uuid4().hex[:10]}"
         ratio_str = (body.ratio or "9:16").strip()
-        card_w = 290 if ratio_str in ("9:16", "3:4") else 380
-        card_h = 460 if ratio_str in ("9:16", "3:4") else 260
+        card_w = (
+            int(src_node.get("w", 290))
+            if allow_in_place and src_node
+            else (290 if ratio_str in ("9:16", "3:4") else 380)
+        )
+        card_h = (
+            int(src_node.get("h", 400))
+            if allow_in_place and src_node
+            else (460 if ratio_str in ("9:16", "3:4") else 260)
+        )
+
+        archived_versions: list[dict[str, Any]] = []
+        if allow_in_place and src_node:
+            archived_versions = _merge_versions_list(
+                src_node.get("versions") if isinstance(src_node.get("versions"), list) else [],
+                [s for s in (_snapshot_node_version(src_node),) if s],
+            )
 
         task = task_manager.enqueue(
             project_id=row["project_id"],
@@ -801,20 +1345,119 @@ def generate_canvas_video(canvas_id: str, body: CanvasGenerateVideoBody):
             },
         )
         node_obj = {
+            **(src_node if allow_in_place and src_node else {}),
             "id": res_node_id,
             "type": "video",
-            "x": round(base_x),
-            "y": round(base_y),
+            "x": round(float(src_node.get("x", 200))) if allow_in_place and src_node else round(base_x),
+            "y": round(float(src_node.get("y", 160))) if allow_in_place and src_node else round(base_y),
             "w": card_w,
             "h": card_h,
-            "title": f"画布生成视频 #{len(existing_children) + 1}",
+            "title": (src_node.get("title") or "画布生成视频") if allow_in_place and src_node else f"画布生成视频 #{len(existing_children) + 1}",
             "status": "generating",
+            "error": None,
             "taskId": task["id"],
             "prompt": prompt_text,
             "modelKey": body.provider_id or "",
             "ratio": ratio_str,
             "resolution": body.resolution,
             "duration": int(body.duration or 5),
+        }
+        if allow_in_place and archived_versions:
+            node_obj["versions"] = archived_versions
+        if allow_in_place and src_node:
+            nodes = [node_obj if n.get("id") == res_node_id else n for n in nodes]
+            added_edges = _append_unique_edges(edges, parent_ids, res_node_id)
+        else:
+            nodes.append(node_obj)
+            added_edges = _append_unique_edges(edges, parent_ids, res_node_id)
+        edge_obj = added_edges[0] if added_edges else None
+        conn.execute(
+            "UPDATE canvases SET nodes_json = ?, edges_json = ?, updated_at = ? WHERE id = ?",
+            (dumps(nodes), dumps(edges), now_iso(), canvas_id),
+        )
+
+    return {
+        "ok": True,
+        "task": task,
+        "result_node": node_obj,
+        "new_edge": edge_obj,
+        "new_edges": added_edges,
+        "replaced_in_place": allow_in_place,
+    }
+
+
+class CanvasHdEnhanceBody(BaseModel):
+    source_node_id: str
+    media_url: str | None = None
+    media_path: str | None = None
+    title: str | None = None
+
+
+@router.post("/{canvas_id}/hd-enhance")
+def hd_enhance_canvas_node(canvas_id: str, body: CanvasHdEnhanceBody):
+    from .providers import _load_hd_enhance_config
+
+    src_file = _resolve_local_media_path(body.media_path, body.media_url)
+    if not src_file or not src_file.is_file():
+        raise HTTPException(status_code=404, detail="未找到需要高清增强的原图文件")
+
+    hd_cfg = _load_hd_enhance_config()
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM canvases WHERE id = ? AND deleted_at IS NULL", (canvas_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="画布不存在")
+
+        nodes: list[dict[str, Any]] = loads(row["nodes_json"], [])
+        edges: list[dict[str, Any]] = loads(row["edges_json"], [])
+        src_node = next((n for n in nodes if n.get("id") == body.source_node_id), None)
+        base_x = float(src_node.get("x", 200)) + float(src_node.get("w", 280)) + 88 if src_node else 600.0
+        base_y = float(src_node.get("y", 160)) if src_node else 160.0
+        card_w = int(src_node.get("w", 280)) if src_node else 280
+        card_h = int(src_node.get("h", 200)) if src_node else 200
+
+        existing_children = [e.get("target") for e in edges if e.get("source") == body.source_node_id]
+        if existing_children:
+            child_ys = [
+                float(n.get("y", 0)) + float(n.get("h", 220))
+                for n in nodes
+                if n.get("id") in existing_children
+            ]
+            if child_ys:
+                base_y = max(child_ys) + 32.0
+
+        res_node_id = f"node_{uuid.uuid4().hex[:10]}"
+        label_src = (body.title or (src_node.get("title") if src_node else "") or "画布图")[:16]
+        task = task_manager.enqueue(
+            project_id=row["project_id"],
+            episode_id=row["episode_id"],
+            target_type="canvas_node",
+            target_id=res_node_id,
+            task_type="hd_enhance_canvas_node",
+            title=f"画布高清增强 · {label_src}",
+            provider_id=hd_cfg.get("primary_model_key") or None,
+            payload={
+                "canvas_id": canvas_id,
+                "node_id": res_node_id,
+                "source_path": str(src_file),
+                "primary_model_key": hd_cfg.get("primary_model_key") or "",
+                "fallback_model_key": hd_cfg.get("fallback_model_key") or "",
+                "use_fallback": bool(hd_cfg.get("use_fallback", True)),
+                "ratio": hd_cfg.get("ratio") or "original",
+                "resolution": hd_cfg.get("resolution") or "2K",
+                "prompt": hd_cfg.get("prompt") or "",
+            },
+        )
+        node_obj = {
+            "id": res_node_id,
+            "type": "image",
+            "x": round(base_x),
+            "y": round(base_y),
+            "w": card_w,
+            "h": card_h,
+            "title": "高清",
+            "status": "generating",
+            "taskId": task["id"],
+            "modelKey": hd_cfg.get("primary_model_key") or "",
         }
         edge_obj = {
             "id": f"edge_{uuid.uuid4().hex[:10]}",

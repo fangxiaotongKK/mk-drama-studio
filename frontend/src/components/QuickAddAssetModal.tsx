@@ -18,6 +18,7 @@ import { api } from '../api/client'
 import { useStudio } from '../context/StudioContext'
 import type { Asset, AssetVersion, CatalogModelItem, Episode } from '../types'
 import { ImageLightboxModal } from './ImageLightboxModal'
+import { ModelSelect } from './ModelSelect'
 import { Modal } from './OverlayPrimitives'
 import {
   extractAssetIdsFromPrompt,
@@ -31,6 +32,7 @@ import {
   resolvePreferredCatalogKey,
   setLastImageModelKey,
 } from '../utils/modelPreferences'
+import { isCanvasNodeDragEvent, readCanvasNodeDragPayload } from '../utils/canvasDrag'
 
 function getAssetEntityKey(asset: Pick<Asset, 'category' | 'name'>): string {
   const raw = (asset.name || '').trim()
@@ -95,6 +97,7 @@ interface QuickAddAssetModalProps {
   defaultEpisodeTags?: number[]
   defaultResolution?: string
   replaceAsset?: Asset | null
+  dockLeftPct?: number | null
   assets: Asset[]
   onAssetsChanged?: () => Promise<void> | void
   onSuccess: (targetCategory: WorkbenchAssetCategory, created: Asset) => Promise<void> | void
@@ -118,6 +121,7 @@ export function QuickAddAssetModal({
   defaultEpisodeTags,
   defaultResolution = '2K',
   replaceAsset = null,
+  dockLeftPct = null,
   assets,
   onAssetsChanged,
   onSuccess,
@@ -170,6 +174,7 @@ export function QuickAddAssetModal({
   const [refDragging, setRefDragging] = useState(false)
   const [refUploading, setRefUploading] = useState(false)
   const [uploadDragging, setUploadDragging] = useState(false)
+  const [canvasDropOver, setCanvasDropOver] = useState(false)
   const [hoverRefPreview, setHoverRefPreview] = useState<{
     src: string
     name: string
@@ -862,11 +867,54 @@ export function QuickAddAssetModal({
     }
   }
 
+  const handleCanvasDropOnModal = async (e: React.DragEvent) => {
+    if (!isCanvasNodeDragEvent(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    setCanvasDropOver(false)
+    setUploadDragging(false)
+    const payload = readCanvasNodeDragPayload(e)
+    if (!payload || !payload.mediaUrl) return
+    if (category === 'audio') {
+      notify('当前分区为音频，请上传音频文件', 'error')
+      return
+    }
+    if (payload.kind !== 'image') {
+      notify('请从右侧画布拖入图片节点', 'error')
+      return
+    }
+    try {
+      const resp = await fetch(payload.mediaUrl)
+      if (!resp.ok) throw new Error('读取画布原图失败')
+      const blob = await resp.blob()
+      const ext =
+        blob.type.includes('jpeg') || blob.type.includes('jpg')
+          ? '.jpg'
+          : blob.type.includes('webp')
+            ? '.webp'
+            : '.png'
+      const rawTitle = (payload.name || 'canvas_image').replace(/[\\/:*?"<>|]/g, '_').trim()
+      const fileName = rawTitle.endsWith(ext) ? rawTitle : `${rawTitle}${ext}`
+      const f = new File([blob], fileName, { type: blob.type || 'image/png' })
+      setMode('upload')
+      handleFileSelect(f)
+      notify(
+        isReplaceMode
+          ? '已从画布无损拖入原图，点击「确认替换」即可保存'
+          : '已从画布无损拖入原图，点击「上传」即可保存到子形态',
+        'success',
+      )
+    } catch (err: any) {
+      notify(err?.message || '拖入画布原图失败', 'error')
+    }
+  }
+
   return (
     <>
       <Modal
         open={open}
         onClose={handleRequestClose}
+        dockLeftPct={dockLeftPct}
         title={
           title ||
           (replaceAsset
@@ -876,11 +924,13 @@ export function QuickAddAssetModal({
               : '新增资产 / 素材')
         }
         maxWidthClass={
-          mode === 'generate'
-            ? 'max-w-5xl'
-            : mode === 'from_other_ep'
-              ? 'max-w-3xl'
-              : 'max-w-2xl'
+          dockLeftPct
+            ? 'max-w-full'
+            : mode === 'generate'
+              ? 'max-w-5xl'
+              : mode === 'from_other_ep'
+                ? 'max-w-3xl'
+                : 'max-w-2xl'
         }
         footer={
           <div className="flex w-full items-center justify-between gap-2">
@@ -981,14 +1031,45 @@ export function QuickAddAssetModal({
         }
       >
         <div
-          className={
+          onDragOver={(e) => {
+            if (isCanvasNodeDragEvent(e)) {
+              e.preventDefault()
+              e.stopPropagation()
+              e.dataTransfer.dropEffect = 'copy'
+              if (!canvasDropOver) setCanvasDropOver(true)
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setCanvasDropOver(false)
+            }
+          }}
+          onDrop={handleCanvasDropOnModal}
+          className={`relative ${
             mode === 'generate'
-              ? 'grid grid-cols-1 gap-5 lg:grid-cols-12'
+              ? dockLeftPct
+                ? 'grid grid-cols-1 gap-4 xl:grid-cols-12'
+                : 'grid grid-cols-1 gap-5 lg:grid-cols-12'
               : 'space-y-4'
-          }
+          }`}
         >
+          {canvasDropOver && (
+            <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-[var(--accent)] bg-[var(--accent-soft)]/70 backdrop-blur-[2px]">
+              <div className="rounded-xl bg-[var(--bg-elevated)] px-4 py-2.5 text-xs font-semibold text-[var(--accent-text)] shadow-lg">
+                松开即可将画布无损原图上传为当前{categoryLabel}
+              </div>
+            </div>
+          )}
           {/* Left Form Column */}
-          <div className={mode === 'generate' ? 'lg:col-span-7 space-y-3.5' : 'space-y-4'}>
+          <div
+            className={
+              mode === 'generate'
+                ? dockLeftPct
+                  ? 'xl:col-span-7 space-y-3.5'
+                  : 'lg:col-span-7 space-y-3.5'
+                : 'space-y-4'
+            }
+          >
             {/* Step 1: Mode Switch */}
             <div>
               <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">
@@ -1381,25 +1462,16 @@ export function QuickAddAssetModal({
                     <label className="mb-1 block text-xs text-[var(--text-secondary)]">
                       生图模型
                     </label>
-                    <select
-                      className="studio-input text-xs"
+                    <ModelSelect
+                      capability="image"
+                      models={imageCatalog}
                       value={modelKey}
-                      onChange={(e) => {
-                        setModelKey(e.target.value)
-                        setLastImageModelKey(e.target.value)
+                      placeholder="暂无可用生图模型（请先在「配置」中设置）"
+                      onChange={(nextKey) => {
+                        setModelKey(nextKey)
+                        setLastImageModelKey(nextKey)
                       }}
-                    >
-                      {imageCatalog.length === 0 ? (
-                        <option value="">暂无可用生图模型（请先在模型与API配置）</option>
-                      ) : (
-                        imageCatalog.map((m) => (
-                          <option key={m.key} value={m.key}>
-                            {m.name}
-                            {m.price_label ? ` · ${m.price_label}` : ''}
-                          </option>
-                        ))
-                      )}
-                    </select>
+                    />
                   </div>
                   <div>
                     <label className="mb-1 block text-xs text-[var(--text-secondary)]">
@@ -1708,6 +1780,10 @@ export function QuickAddAssetModal({
                     }
                   }}
                   onDrop={(e) => {
+                    if (isCanvasNodeDragEvent(e)) {
+                      void handleCanvasDropOnModal(e)
+                      return
+                    }
                     e.preventDefault()
                     e.stopPropagation()
                     setUploadDragging(false)
@@ -1828,7 +1904,7 @@ export function QuickAddAssetModal({
 
           {/* Right Preview & Multi-Version Picker Column (Generate mode only) */}
           {mode === 'generate' && (
-            <div className="lg:col-span-5 flex flex-col gap-3">
+            <div className={`${dockLeftPct ? 'xl:col-span-5' : 'lg:col-span-5'} flex flex-col gap-3`}>
               <div className="text-xs font-medium text-[var(--text-secondary)]">预览</div>
 
               {/* Main Preview Canvas */}
@@ -1865,6 +1941,11 @@ export function QuickAddAssetModal({
                   <div className="flex flex-col items-center justify-center gap-2 px-6 text-center text-[var(--text-muted)]">
                     <ImagePlus className="h-8 w-8 opacity-40" />
                     <div className="text-xs">暂无预览图</div>
+                    {dockLeftPct ? (
+                      <div className="text-[11px] text-[var(--accent-text)]">
+                        可直接从右侧画布拖入图片到此弹窗无损上传
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
 

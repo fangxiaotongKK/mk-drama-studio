@@ -33,11 +33,15 @@ import { api } from '../api/client'
 import type { Asset, CatalogModelItem } from '../types'
 import { ensureVisionEngine } from '../utils/visionEngine'
 import { extractClipboardImageFiles } from '../utils/clipboardImage'
+import { useSplitCanvasDockPct } from './OverlayPrimitives'
 import {
+  getDefaultImageModelParams,
   getLastImageModelKey,
+  isDapengyouImageModel,
   resolvePreferredCatalogKey,
   setLastImageModelKey,
 } from '../utils/modelPreferences'
+import { ModelSelect } from './ModelSelect'
 import {
   RichPromptEditor,
   type RichPromptEditorHandle,
@@ -504,6 +508,7 @@ export function AssetImageEditorModal({
   defaultQuality = '标准画质',
   onRegenerateSubmitted,
 }: Props) {
+  const dockLeftPct = useSplitCanvasDockPct()
   const [tool, setTool] = useState<EditorTool>('fillRect')
   const [hoverCursor, setHoverCursor] = useState<string>('crosshair')
   const lastDrawToolRef = useRef<Exclude<EditorTool, 'eyedropper' | 'crop'>>('fillRect')
@@ -542,6 +547,7 @@ export function AssetImageEditorModal({
   const [aiRes, setAiRes] = useState<string>(defaultRes)
   const [aiRatio, setAiRatio] = useState<string>(defaultRatio)
   const [aiQuality, setAiQuality] = useState<string>(defaultQuality)
+  const [aiFormat, setAiFormat] = useState<string>('png')
   const [aiSubmitting, setAiSubmitting] = useState<boolean>(false)
   const [localRefAssets, setLocalRefAssets] = useState<Asset[]>([])
   const [localRefUploading, setLocalRefUploading] = useState<boolean>(false)
@@ -565,9 +571,15 @@ export function AssetImageEditorModal({
     const raw = (activeAiModel?.allowed_ratios || []).filter((r) => r && r !== 'auto')
     return raw.length > 0 ? raw : ['16:9', '9:16', '1:1', '3:4', '4:3', '21:9']
   }, [activeAiModel])
-  const showAiQuality = ['zhenzhen-image-g-v2.6-lowprice', 'tt-image-2.5', 'tt-image-2.6'].includes(
-    activeAiModel?.model_id || '',
-  )
+  const aiQualityOpts = activeAiModel?.quality_options || []
+  const aiFormatOpts = activeAiModel?.format_options || []
+  const effAiQuality =
+    aiQualityOpts.find((o) => o.value === aiQuality)?.value ||
+    aiQualityOpts.find((o) => o.value === 'medium' || o.value === '标准画质')?.value ||
+    aiQualityOpts[0]?.value ||
+    ''
+  const effAiFormat =
+    aiFormatOpts.find((o) => o.value === aiFormat)?.value || aiFormatOpts[0]?.value || ''
   const mentionableAssets = useMemo(() => {
     const base = assets.filter(
       (a) => a.category !== 'audio' && (a.category as string) !== '__draft__' && Boolean(a.image_url),
@@ -2000,7 +2012,8 @@ export function AssetImageEditorModal({
         provider_id: aiModelKey || undefined,
         prompt: promptText,
         resolution: aiRes,
-        quality: aiQuality,
+        quality: effAiQuality || aiQuality,
+        output_format: effAiFormat,
         ratio: aiRatio,
         mode: 'edit_ref',
         reference_asset_ids: refIds,
@@ -2064,9 +2077,20 @@ export function AssetImageEditorModal({
   ]
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ backgroundColor: 'rgba(15, 23, 42, 0.56)', backdropFilter: 'blur(8px)' }}>
+    <div
+      className={`fixed z-50 flex items-center justify-center ${
+        dockLeftPct ? 'top-0 bottom-0 left-0 p-3' : 'inset-0 p-4'
+      }`}
+      style={{
+        width: dockLeftPct ? `${dockLeftPct}%` : undefined,
+        backgroundColor: dockLeftPct ? 'rgba(15, 23, 42, 0.24)' : 'rgba(15, 23, 42, 0.56)',
+        backdropFilter: dockLeftPct ? undefined : 'blur(8px)',
+      }}
+    >
       <div
-        className="flex h-[92vh] w-[95vw] max-w-[1440px] flex-col overflow-hidden rounded-3xl"
+        className={`flex h-[92vh] flex-col overflow-hidden rounded-3xl ${
+          dockLeftPct ? 'w-full' : 'w-[95vw] max-w-[1440px]'
+        }`}
         style={{
           backgroundColor: 'var(--bg-surface)',
           boxShadow: 'var(--shadow-modal)',
@@ -2778,33 +2802,43 @@ export function AssetImageEditorModal({
                       </span>
                     )}
                   </div>
-                  <select
-                    className="studio-input text-xs"
+                  <ModelSelect
+                    capability="image"
+                    models={imageCatalog}
                     value={aiModelKey}
-                    onChange={(e) => {
-                      const nextKey = e.target.value
+                    onChange={(nextKey) => {
                       setAiModelKey(nextKey)
                       setLastImageModelKey(nextKey)
                       const m = imageCatalog.find((x) => x.key === nextKey)
-                      if (m && m.resolutions.length > 0 && !m.resolutions.includes(aiRes)) {
-                        setAiRes(m.resolutions[0])
+                      const defs = getDefaultImageModelParams(m)
+                      const forceDp = isDapengyouImageModel(m)
+                      if (forceDp || (m && m.resolutions.length > 0 && !m.resolutions.includes(aiRes))) {
+                        setAiRes(defs.resolution)
+                      }
+                      const qOpts = m?.quality_options || []
+                      if (forceDp || (qOpts.length > 0 && !qOpts.some((o) => o.value === aiQuality))) {
+                        setAiQuality(defs.quality)
+                      }
+                      const fOpts = m?.format_options || []
+                      if (forceDp || (fOpts.length > 0 && !fOpts.some((o) => o.value === aiFormat))) {
+                        setAiFormat(defs.outputFormat || 'png')
                       }
                       const validRatios = (m?.allowed_ratios || []).filter((r) => r && r !== 'auto')
                       if (aiRatio !== 'auto' && validRatios.length > 0 && !validRatios.includes(aiRatio)) {
                         setAiRatio('auto')
                       }
                     }}
-                  >
-                    {imageCatalog.map((m) => (
-                      <option key={m.key} value={m.key}>
-                        {m.name} · {m.price_label}
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </div>
 
-                {/* Ratio / Resolution / Quality */}
-                <div className={`grid gap-2 ${showAiQuality ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                {/* Ratio / Resolution / Quality / Format */}
+                <div
+                  className={`grid gap-2 ${
+                    2 + (aiQualityOpts.length > 0 ? 1 : 0) + (aiFormatOpts.length > 0 ? 1 : 0) === 3
+                      ? 'grid-cols-3'
+                      : 'grid-cols-2'
+                  }`}
+                >
                   <div>
                     <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">尺寸比例</label>
                     <select
@@ -2834,17 +2868,33 @@ export function AssetImageEditorModal({
                       ))}
                     </select>
                   </div>
-                  {showAiQuality && (
+                  {aiQualityOpts.length > 0 && (
                     <div>
-                      <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">画质</label>
+                      <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">生成质量</label>
                       <select
                         className="studio-input text-xs"
-                        value={aiQuality}
+                        value={effAiQuality}
                         onChange={(e) => setAiQuality(e.target.value)}
                       >
-                        {['低画质', '标准画质', '高清画质'].map((q) => (
-                          <option key={q} value={q}>
-                            {q}
+                        {aiQualityOpts.map((q) => (
+                          <option key={q.value} value={q.value}>
+                            {q.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  {aiFormatOpts.length > 0 && (
+                    <div>
+                      <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">输出格式</label>
+                      <select
+                        className="studio-input text-xs"
+                        value={effAiFormat}
+                        onChange={(e) => setAiFormat(e.target.value)}
+                      >
+                        {aiFormatOpts.map((f) => (
+                          <option key={f.value} value={f.value}>
+                            {f.label}
                           </option>
                         ))}
                       </select>

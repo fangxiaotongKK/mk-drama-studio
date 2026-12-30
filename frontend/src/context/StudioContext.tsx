@@ -1,7 +1,7 @@
 import { AlertTriangle, Bell, CheckCircle2, X, XCircle } from 'lucide-react'
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
-import type { ModelProvider, StudioTask } from '../types'
+import type { ModelProvider, PinnedModelsMap, StudioTask } from '../types'
 import { subscribeStudioSync } from '../utils/crossTabSync'
 import {
   isSoundAlertEnabled,
@@ -41,6 +41,9 @@ interface StudioContextValue {
   soundAlertEnabled: boolean
   toggleSoundAlert: () => void
   providers: ModelProvider[]
+  pinnedModels: PinnedModelsMap
+  togglePinModel: (capability: 'image' | 'video', modelKey: string) => Promise<boolean>
+  refreshPinnedModels: () => Promise<void>
   tasks: StudioTask[]
   activeTaskCount: number
   taskDrawerOpen: boolean
@@ -52,6 +55,12 @@ interface StudioContextValue {
   taskVersion: number
   assetSyncVersion: number
   dataSyncVersion: number
+  splitCanvasOpen: boolean
+  setSplitCanvasOpen: React.Dispatch<React.SetStateAction<boolean>>
+  splitCanvasMaximized: boolean
+  setSplitCanvasMaximized: React.Dispatch<React.SetStateAction<boolean>>
+  splitLeftPct: number
+  setSplitLeftPct: React.Dispatch<React.SetStateAction<number>>
 }
 
 function formatPopupElapsed(startIso?: string | null, endIso?: string | null): string {
@@ -77,6 +86,7 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
   const soundAlertRef = useRef<boolean>(soundAlertEnabled)
   soundAlertRef.current = soundAlertEnabled
   const [providers, setProviders] = useState<ModelProvider[]>([])
+  const [pinnedModels, setPinnedModels] = useState<PinnedModelsMap>({ image: [], video: [] })
   const [tasks, setTasks] = useState<StudioTask[]>([])
   const [taskDrawerOpen, setTaskDrawerOpen] = useState(false)
   const [toasts, setToasts] = useState<ToastItem[]>([])
@@ -84,6 +94,39 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
   const [taskVersion, setTaskVersion] = useState(0)
   const [assetSyncVersion, setAssetSyncVersion] = useState(0)
   const [dataSyncVersion, setDataSyncVersion] = useState(0)
+  const [splitCanvasOpen, setSplitCanvasOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('mk_split_canvas_open') === '1'
+    } catch {
+      return false
+    }
+  })
+  const [splitCanvasMaximized, setSplitCanvasMaximized] = useState<boolean>(false)
+  const [splitLeftPct, setSplitLeftPct] = useState<number>(() => {
+    try {
+      const raw = Number(localStorage.getItem('mk_split_left_pct'))
+      if (Number.isFinite(raw) && raw >= 26 && raw <= 74) return Math.round(raw)
+    } catch {
+      // ignore
+    }
+    return 50
+  })
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('mk_split_canvas_open', splitCanvasOpen ? '1' : '0')
+    } catch {
+      // ignore
+    }
+  }, [splitCanvasOpen])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('mk_split_left_pct', String(splitLeftPct))
+    } catch {
+      // ignore
+    }
+  }, [splitLeftPct])
   const [confirmState, setConfirmState] = useState<ConfirmDeleteOptions | null>(null)
   const confirmResolverRef = useRef<((ok: boolean) => void) | null>(null)
   const prevTaskStatusRef = useRef<Map<string, string>>(new Map())
@@ -191,6 +234,45 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     }
   }, [])
 
+  const refreshPinnedModels = useCallback(async () => {
+    try {
+      const res = await api.getPinnedModels()
+      setPinnedModels({
+        image: Array.isArray(res?.image) ? res.image : [],
+        video: Array.isArray(res?.video) ? res.video : [],
+      })
+    } catch {
+      // ignore during startup
+    }
+  }, [])
+
+  const togglePinModel = useCallback(
+    async (capability: 'image' | 'video', modelKey: string): Promise<boolean> => {
+      if (!modelKey) return false
+      let optimisticPinned = false
+      setPinnedModels((prev) => {
+        const cur = prev[capability] || []
+        const exists = cur.includes(modelKey)
+        optimisticPinned = !exists
+        const next = exists ? cur.filter((k) => k !== modelKey) : [...cur, modelKey]
+        return { ...prev, [capability]: next }
+      })
+      try {
+        const res = await api.togglePinnedModel(capability, modelKey)
+        setPinnedModels({
+          image: Array.isArray(res?.image) ? res.image : [],
+          video: Array.isArray(res?.video) ? res.video : [],
+        })
+        return Boolean(res?.pinned)
+      } catch (e: any) {
+        await refreshPinnedModels()
+        notify(e?.message || '更新置顶状态失败', 'error')
+        return !optimisticPinned
+      }
+    },
+    [notify, refreshPinnedModels],
+  )
+
   const refreshTasks = useCallback(async () => {
     try {
       const list = await api.listTasks()
@@ -288,8 +370,9 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     refreshProviders()
+    refreshPinnedModels()
     refreshTasks()
-  }, [refreshProviders, refreshTasks])
+  }, [refreshProviders, refreshPinnedModels, refreshTasks])
 
   const activeTaskCount = tasks.filter((t) => t.status === 'queued' || t.status === 'running').length
 
@@ -323,8 +406,13 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     }
 
     const unsub = subscribeStudioSync((evt) => {
+      if (evt.scope === 'canvas') {
+        // Handled directly by InfiniteCanvasStudio per canvasId without reloading shot lists
+        return
+      }
       if (evt.scope === 'providers') {
         refreshProviders()
+        refreshPinnedModels()
         return
       }
       if (evt.scope === 'assets') {
@@ -347,6 +435,7 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       if (blurredAt > 0 && Date.now() - blurredAt >= 1200) {
         blurredAt = 0
         bumpAssets()
+        refreshPinnedModels()
       }
     }
     window.addEventListener('blur', onBlur)
@@ -361,7 +450,7 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('focus', onFocusOrVisible)
       document.removeEventListener('visibilitychange', onFocusOrVisible)
     }
-  }, [refreshProviders])
+  }, [refreshProviders, refreshPinnedModels])
 
   const contextValue = useMemo<StudioContextValue>(
     () => ({
@@ -370,6 +459,9 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       soundAlertEnabled,
       toggleSoundAlert,
       providers,
+      pinnedModels,
+      togglePinModel,
+      refreshPinnedModels,
       tasks,
       activeTaskCount,
       taskDrawerOpen,
@@ -381,6 +473,12 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       taskVersion,
       assetSyncVersion,
       dataSyncVersion,
+      splitCanvasOpen,
+      setSplitCanvasOpen,
+      splitCanvasMaximized,
+      setSplitCanvasMaximized,
+      splitLeftPct,
+      setSplitLeftPct,
     }),
     [
       theme,
@@ -388,6 +486,9 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       soundAlertEnabled,
       toggleSoundAlert,
       providers,
+      pinnedModels,
+      togglePinModel,
+      refreshPinnedModels,
       tasks,
       activeTaskCount,
       taskDrawerOpen,
@@ -398,6 +499,9 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       taskVersion,
       assetSyncVersion,
       dataSyncVersion,
+      splitCanvasOpen,
+      splitCanvasMaximized,
+      splitLeftPct,
     ],
   )
 

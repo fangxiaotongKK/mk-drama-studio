@@ -512,6 +512,124 @@ def select_shot_version(project_id: str, shot_id: str, version_id: str):
         return _serialize_shot(conn, row)
 
 
+@router.delete("/shots/{shot_id}/versions/{version_id}")
+def delete_shot_version(project_id: str, shot_id: str, version_id: str):
+    """删除单个分镜版本（如不需要的抽卡或超清版本），同步释放对应本地文件并在需要时自动切换到剩余最新版本。"""
+    ts = now_iso()
+    file_to_remove: Path | None = None
+    with db_session() as conn:
+        shot = conn.execute(
+            "SELECT * FROM shots WHERE id = ? AND project_id = ?",
+            (shot_id, project_id),
+        ).fetchone()
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        ver = conn.execute(
+            "SELECT * FROM shot_versions WHERE id = ? AND shot_id = ?",
+            (version_id, shot_id),
+        ).fetchone()
+        if not ver:
+            raise HTTPException(status_code=404, detail="版本不存在")
+
+        kind = ver["kind"]
+        was_selected = bool(ver["is_selected"])
+        mpath = ver["media_path"]
+
+        conn.execute("DELETE FROM shot_versions WHERE id = ?", (version_id,))
+
+        # Only unlink disk file if no other shot_version still references the exact same path
+        if mpath:
+            still_used = conn.execute(
+                "SELECT 1 FROM shot_versions WHERE media_path = ? LIMIT 1",
+                (mpath,),
+            ).fetchone()
+            if not still_used:
+                cand = Path(mpath)
+                if cand.is_file():
+                    file_to_remove = cand
+
+        if was_selected:
+            if kind in ("video", "upscale", "de_subtitle"):
+                nxt = conn.execute(
+                    """
+                    SELECT * FROM shot_versions
+                    WHERE shot_id = ? AND kind IN ('video', 'upscale', 'de_subtitle')
+                    ORDER BY created_at DESC, version_number DESC LIMIT 1
+                    """,
+                    (shot_id,),
+                ).fetchone()
+                if nxt:
+                    conn.execute("UPDATE shot_versions SET is_selected = 1 WHERE id = ?", (nxt["id"],))
+                    conn.execute(
+                        """
+                        UPDATE shots
+                        SET video_url = ?, video_path = ?,
+                            video_model_id = COALESCE(NULLIF(?, ''), video_model_id),
+                            resolution = COALESCE(NULLIF(?, ''), resolution),
+                            duration = COALESCE(?, duration),
+                            status = 'ready', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            nxt["media_url"],
+                            nxt["media_path"],
+                            nxt["model_id"],
+                            nxt["resolution"],
+                            nxt["duration"],
+                            ts,
+                            shot_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE shots SET video_url = NULL, video_path = NULL, status = 'idle', updated_at = ? WHERE id = ?",
+                        (ts, shot_id),
+                    )
+            elif kind == "first_frame":
+                nxt = conn.execute(
+                    "SELECT * FROM shot_versions WHERE shot_id = ? AND kind = 'first_frame' ORDER BY created_at DESC, version_number DESC LIMIT 1",
+                    (shot_id,),
+                ).fetchone()
+                if nxt:
+                    conn.execute("UPDATE shot_versions SET is_selected = 1 WHERE id = ?", (nxt["id"],))
+                    conn.execute(
+                        "UPDATE shots SET first_frame_url = ?, first_frame_path = ?, updated_at = ? WHERE id = ?",
+                        (nxt["media_url"], nxt["media_path"], ts, shot_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE shots SET first_frame_url = NULL, first_frame_path = NULL, updated_at = ? WHERE id = ?",
+                        (ts, shot_id),
+                    )
+            elif kind == "last_frame":
+                nxt = conn.execute(
+                    "SELECT * FROM shot_versions WHERE shot_id = ? AND kind = 'last_frame' ORDER BY created_at DESC, version_number DESC LIMIT 1",
+                    (shot_id,),
+                ).fetchone()
+                if nxt:
+                    conn.execute("UPDATE shot_versions SET is_selected = 1 WHERE id = ?", (nxt["id"],))
+                    conn.execute(
+                        "UPDATE shots SET last_frame_url = ?, last_frame_path = ?, updated_at = ? WHERE id = ?",
+                        (nxt["media_url"], nxt["media_path"], ts, shot_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE shots SET last_frame_url = NULL, last_frame_path = NULL, updated_at = ? WHERE id = ?",
+                        (ts, shot_id),
+                    )
+
+        row = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
+        serialized = _serialize_shot(conn, row)
+
+    if file_to_remove:
+        try:
+            file_to_remove.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return serialized
+
+
 @router.post("/shots/{shot_id}/staging")
 def save_shot_staging(project_id: str, shot_id: str, body: StagingSaveBody):
     header, b64 = body.image_data_url.split(",", 1) if "," in body.image_data_url else ("", body.image_data_url)
@@ -632,7 +750,8 @@ def capture_shot_frame(project_id: str, shot_id: str, body: FrameCaptureBody):
         ep_tags_json = dumps([int(ep_row["episode_number"])]) if ep_row else "[]"
 
         aid = f"ast_{uuid.uuid4().hex[:10]}"
-        mat_name = body.name.strip() or f"截帧 · 片段{shot['order_index']} ({body.timestamp_sec:.1f}s)"
+        ep_prefix = f"EP{int(ep_row['episode_number'])}-" if ep_row else ""
+        mat_name = body.name.strip() or f"{ep_prefix}截帧-片段{shot['order_index']}（{body.timestamp_sec:.1f}s）"
         conn.execute(
             """
             INSERT INTO assets (id, project_id, category, parent_id, name, description, prompt,
@@ -692,7 +811,8 @@ def save_labeled_frame(project_id: str, shot_id: str, body: SaveLabeledFrameBody
         ep_tags_json = dumps([int(ep_row["episode_number"])]) if ep_row else "[]"
 
         aid = f"ast_{uuid.uuid4().hex[:10]}"
-        mat_name = body.name.strip() or f"标人站位 · 片段{shot['order_index']}"
+        ep_prefix = f"EP{int(ep_row['episode_number'])}-" if ep_row else ""
+        mat_name = body.name.strip() or f"{ep_prefix}标人站位-片段{shot['order_index']}"
         conn.execute(
             """
             INSERT INTO assets (id, project_id, category, parent_id, name, description, prompt,

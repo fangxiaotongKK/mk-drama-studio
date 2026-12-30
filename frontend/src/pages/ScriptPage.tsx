@@ -4,15 +4,17 @@ import {
   FilePlus2,
   FileText,
   FileUp,
+  LayoutGrid,
   Save,
   Sparkles,
   X,
 } from 'lucide-react'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { AppLayout } from '../components/AppLayout'
 import { GeminiBridgeModal } from '../components/GeminiBridgeModal'
+import { InfiniteCanvasStudio } from '../components/InfiniteCanvasStudio'
 import { Modal } from '../components/OverlayPrimitives'
 import { useStudio } from '../context/StudioContext'
 import type { Episode, Project } from '../types'
@@ -27,7 +29,36 @@ function countWordStyle(text: string): number {
 export function ScriptPage() {
   const { projectId } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
-  const { notify, refreshTasks, taskVersion, dataSyncVersion } = useStudio()
+  const {
+    notify,
+    refreshTasks,
+    taskVersion,
+    dataSyncVersion,
+    splitCanvasOpen: showSplitCanvas,
+    setSplitCanvasOpen: setShowSplitCanvas,
+    splitCanvasMaximized: canvasMaximized,
+    setSplitCanvasMaximized: setCanvasMaximized,
+    splitLeftPct,
+    setSplitLeftPct,
+  } = useStudio()
+  const splitContainerRef = useRef<HTMLDivElement | null>(null)
+
+  const handleStartSplitResize = (e: React.PointerEvent) => {
+    e.preventDefault()
+    const el = splitContainerRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const onMove = (ev: PointerEvent) => {
+      const pct = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100
+      setSplitLeftPct(Math.max(26, Math.min(74, Math.round(pct))))
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
 
   const [project, setProject] = useState<Project | null>(null)
   const [episodes, setEpisodes] = useState<Episode[]>([])
@@ -156,8 +187,30 @@ export function ScriptPage() {
         const p = await api.updateProject(projectId, { video_ratio: ratio })
         setProject(p)
       }}
+      topRight={
+        <button
+          type="button"
+          onClick={() => {
+            setShowSplitCanvas((v) => !v)
+            setCanvasMaximized(false)
+          }}
+          className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+            showSplitCanvas
+              ? 'bg-[var(--accent)] text-white shadow-sm'
+              : 'studio-btn'
+          }`}
+          title="开启/关闭右侧无限画布分屏"
+        >
+          <LayoutGrid className="h-3.5 w-3.5" /> {showSplitCanvas ? '关闭画布分屏' : '画布分屏'}
+        </button>
+      }
     >
-      <div className="flex h-full overflow-hidden">
+      <div ref={splitContainerRef} className="flex h-full w-full overflow-hidden">
+        {(!showSplitCanvas || !canvasMaximized) && (
+          <div
+            style={showSplitCanvas ? { width: `${splitLeftPct}%` } : undefined}
+            className={`${showSplitCanvas ? 'shrink-0' : 'flex-1'} flex h-full min-w-0 overflow-hidden`}
+          >
         {/* Left Directory */}
         <aside className="flex w-64 shrink-0 flex-col border-r border-[var(--hairline)] bg-[var(--bg-surface)]/55">
           <div className="flex items-center justify-between px-4 py-3.5">
@@ -364,6 +417,32 @@ export function ScriptPage() {
             </div>
           </div>
         </div>
+          </div>
+        )}
+
+        {showSplitCanvas && !canvasMaximized && (
+          <div
+            onPointerDown={handleStartSplitResize}
+            title="拖动调整左右分屏宽度"
+            className="w-1.5 shrink-0 cursor-col-resize bg-[var(--hairline)] hover:bg-[var(--accent)]/60 transition"
+          />
+        )}
+
+        {showSplitCanvas && projectId && (
+          <div className="flex-1 h-full min-w-0 overflow-hidden">
+            <InfiniteCanvasStudio
+              scope="project"
+              projectId={projectId}
+              isSplit
+              isMaximized={canvasMaximized}
+              onToggleMaximize={() => setCanvasMaximized((v) => !v)}
+              onClose={() => {
+                setShowSplitCanvas(false)
+                setCanvasMaximized(false)
+              }}
+            />
+          </div>
+        )}
       </div>
 
       <Modal

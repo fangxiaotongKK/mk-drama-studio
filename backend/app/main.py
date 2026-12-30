@@ -17,14 +17,19 @@ from .services.task_runner import task_manager
 async def lifespan(app: FastAPI):
     init_db()
     seed_initial_data()
-    task_manager.start(concurrency=3)
+    # Auto-clean orphaned deleted canvas files older than 3 days on startup (never touches active nodes/versions/assets)
+    try:
+        canvases.cleanup_canvas_orphan_files(min_age_sec=3 * 86400)
+    except Exception:
+        pass
+    task_manager.start()
     yield
     await task_manager.stop()
 
 
 app = FastAPI(
     title="MK 短剧工坊 API",
-    version="1.0.0",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
